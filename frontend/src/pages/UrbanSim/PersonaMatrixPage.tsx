@@ -20,14 +20,17 @@ import {
     Grid,
     Input,
     InputNumber,
+    Modal,
     Popconfirm,
     Row,
     Segmented,
     Select,
+    Slider,
     Space,
     Spin,
     Switch,
     Table,
+    Tabs,
     Tag,
     Typography,
     message,
@@ -37,6 +40,8 @@ import React, { useCallback, useEffect, useState } from "react";
 import { useNavigate, useParams } from "react-router";
 import {
     PersonaProfileTraits,
+    PersonaPsychConfig,
+    PersonaSocialHouseholdConfig,
     urbanSimApi,
     UrbanSimPersona,
     UrbanSimProjectSummary,
@@ -44,8 +49,74 @@ import {
     UrbanSimZone,
 } from "../../services/urbanSimApi";
 
+function defaultSocialHouseholdConfig(agentId?: number, homeZone?: string): PersonaSocialHouseholdConfig {
+    return {
+        household_id: agentId ? `HH-${homeZone || "LOBBY"}-${agentId}` : "",
+        household_role: "HEAD",
+        dependents: [],
+        wallet: {
+            balance_vnd: 15000000,
+            credit_limit_vnd: 5000000,
+            monthly_income_vnd: 20000000,
+            daily_expense_vnd: 250000,
+        },
+        relationships: [],
+    };
+}
+
+const BIG_FIVE_META = [
+    { key: "openness", label: "Cởi mở (Openness)" },
+    { key: "conscientiousness", label: "Tận tâm (Conscientiousness)" },
+    { key: "extraversion", label: "Hướng ngoại (Extraversion)" },
+    { key: "agreeableness", label: "Hòa nhã (Agreeableness)" },
+    { key: "neuroticism", label: "Nhạy cảm / Lo âu (Neuroticism)" },
+] as const;
+
+const CAPABILITY_META = [
+    { key: "digital_literacy", label: "Kỹ năng số (Digital)" },
+    { key: "reading_literacy", label: "Đọc hiểu văn bản" },
+    { key: "language_proficiency", label: "Diễn đạt ngôn ngữ" },
+    { key: "trust_in_bql", label: "Tin cậy BQL" },
+    { key: "risk_perception", label: "Nhận thức rủi ro" },
+] as const;
+
+const INFO_CHANNEL_OPTS = [
+    { value: "loa_phuong", label: "Loa khu đô thị" },
+    { value: "bang_tin", label: "Bảng tin sảnh / thang máy" },
+    { value: "nhom_chat_toa", label: "Nhóm chat tòa nhà" },
+    { value: "app_cu_dan", label: "Ứng dụng cư dân" },
+    { value: "bao_chi", label: "Báo chí / Mạng XH" },
+    { value: "truyen_mieng", label: "Truyền miệng hàng xóm" },
+];
+
+function defaultPsychConfig(): PersonaPsychConfig {
+    return {
+        big_five: {
+            openness: 0.5,
+            conscientiousness: 0.55,
+            extraversion: 0.5,
+            agreeableness: 0.55,
+            neuroticism: 0.45,
+        },
+        capabilities: {
+            digital_literacy: 0.6,
+            reading_literacy: 0.65,
+            language_proficiency: 0.7,
+            trust_in_bql: 0.55,
+            risk_perception: 0.5,
+        },
+        info_channels: ["nhom_chat_toa", "bang_tin"],
+        provenance: {},
+        calibration_label: "UNVERIFIED_EXPLORATORY",
+    };
+}
+
 const { Title, Text } = Typography;
 const { TextArea } = Input;
+
+const LEGACY_WEB_SKILL_ID = "env:DemegoWebPortalEnv@bql-qltn-ops-vn";
+const CANONICAL_WEB_SKILL_ID = "env:WebAppBrowserEnv@web-app-closed-loop-ops";
+const WEB_APP_SKILL_IDS = new Set([LEGACY_WEB_SKILL_ID, CANONICAL_WEB_SKILL_ID]);
 
 const PERSONALITY_TAG_SUGGESTIONS = [
     "Cẩn thận",
@@ -136,6 +207,14 @@ export default function PersonaMatrixPage() {
     const [editing, setEditing] = useState<UrbanSimPersona | null>(null);
     const [saving, setSaving] = useState(false);
     const [syncingAccounting, setSyncingAccounting] = useState(false);
+    const [sampleModalOpen, setSampleModalOpen] = useState(false);
+    const [sampleSeed, setSampleSeed] = useState<number>(42);
+    const [sampleOverwriteManual, setSampleOverwriteManual] = useState(false);
+    const [samplingPsych, setSamplingPsych] = useState(false);
+    const [drawerPsych, setDrawerPsych] = useState<PersonaPsychConfig>(defaultPsychConfig());
+    const [psychTouched, setPsychTouched] = useState(false);
+    const [drawerHousehold, setDrawerHousehold] = useState<PersonaSocialHouseholdConfig>(defaultSocialHouseholdConfig());
+    const [householdTouched, setHouseholdTouched] = useState(false);
     const [form] = Form.useForm<PersonaFormValues>();
 
     const reloadData = useCallback(async () => {
@@ -173,12 +252,38 @@ export default function PersonaMatrixPage() {
 
     const openEditDrawer = (persona: UrbanSimPersona | null) => {
         setEditing(persona);
+        setPsychTouched(false);
+        setHouseholdTouched(false);
         if (persona) {
+            const defHh = defaultSocialHouseholdConfig(persona.agent_id, persona.home_zone);
+            const curHh = persona.social_household;
+            setDrawerHousehold(
+                curHh
+                    ? {
+                          ...defHh,
+                          ...curHh,
+                          wallet: { ...defHh.wallet, ...(curHh.wallet || {}) },
+                          dependents: [...(curHh.dependents || [])],
+                          relationships: [...(curHh.relationships || [])],
+                      }
+                    : defHh
+            );
+            setDrawerPsych(
+                persona.persona_psych
+                    ? {
+                          ...defaultPsychConfig(),
+                          ...persona.persona_psych,
+                          big_five: { ...defaultPsychConfig().big_five, ...persona.persona_psych.big_five },
+                          capabilities: { ...defaultPsychConfig().capabilities, ...persona.persona_psych.capabilities },
+                          provenance: { ...(persona.persona_psych.provenance || {}) },
+                      }
+                    : defaultPsychConfig()
+            );
             const traits = persona.profile_traits || {};
             const defaultActivated =
                 persona.default_activated_skill_ids ??
                 (persona.group_type === "BQL" && persona.software_access_enabled
-                    ? ["env:DemegoWebPortalEnv@bql-qltn-ops-vn"]
+                    ? [CANONICAL_WEB_SKILL_ID]
                     : ["env:UrbanCommAndIncidentEnv@urban-resident-vn"]);
             form.setFieldsValue({
                 agent_id: persona.agent_id,
@@ -211,6 +316,8 @@ export default function PersonaMatrixPage() {
                 trait_background_story: traits.background_story || "",
             });
         } else {
+            setDrawerPsych(defaultPsychConfig());
+            setDrawerHousehold(defaultSocialHouseholdConfig(undefined, zones[0]?.zone_key));
             form.setFieldsValue({
                 full_name: "",
                 role_code: "BQL_STAFF",
@@ -228,7 +335,7 @@ export default function PersonaMatrixPage() {
                 clear_password: false,
                 domain_knowledge_prompt: "",
                 initial_tasks_text: "",
-                default_activated_skill_ids: ["env:DemegoWebPortalEnv@bql-qltn-ops-vn"],
+                default_activated_skill_ids: [CANONICAL_WEB_SKILL_ID],
                 disabled_skill_ids: [],
                 trait_age: null,
                 trait_gender: undefined,
@@ -251,7 +358,7 @@ export default function PersonaMatrixPage() {
             .filter(Boolean);
         const swEnabled = values.group_type === "RESIDENT" ? false : Boolean(values.software_access_enabled);
         const activatedSkills = (values.default_activated_skill_ids || []).filter(
-            (sid) => swEnabled || sid !== "env:DemegoWebPortalEnv@bql-qltn-ops-vn"
+            (sid) => swEnabled || !WEB_APP_SKILL_IDS.has(sid)
         );
         const disabledSkills = (values.disabled_skill_ids || []).filter(
             (sid) => !activatedSkills.includes(sid)
@@ -298,6 +405,12 @@ export default function PersonaMatrixPage() {
             disabled_skill_ids: disabledSkills,
             profile_traits: Object.keys(profileTraits).length > 0 ? profileTraits : {},
         };
+        if (psychTouched || editing?.persona_psych) {
+            payload.persona_psych = drawerPsych;
+        }
+        if (householdTouched || editing?.social_household) {
+            payload.social_household = drawerHousehold;
+        }
         if (values.clear_password) {
             payload.clear_password = true;
         } else if (values.login_password && values.login_password.trim()) {
@@ -340,6 +453,26 @@ export default function PersonaMatrixPage() {
             message.success("Đã xóa Persona.");
         } catch (err) {
             message.error(err instanceof Error ? err.message : "Xóa Persona thất bại");
+        }
+    };
+
+    const handleSamplePsych = async () => {
+        if (!projectId) return;
+        setSamplingPsych(true);
+        try {
+            const res = await urbanSimApi.samplePersonasPsych(projectId, {
+                seed: Number.isFinite(sampleSeed) ? sampleSeed : 42,
+                overwrite_manual: sampleOverwriteManual,
+            });
+            message.success(
+                `Đã sinh tâm lý theo seed ${res.seed} cho ${res.sampled_count} Persona (hash: ${res.population_hash.slice(0, 10)}…).`
+            );
+            setSampleModalOpen(false);
+            await reloadData();
+        } catch (err) {
+            message.error(err instanceof Error ? err.message : "Sinh tâm lý thất bại");
+        } finally {
+            setSamplingPsych(false);
         }
     };
 
@@ -432,13 +565,16 @@ export default function PersonaMatrixPage() {
             },
         },
         {
-            title: "Phần mềm QLTN & Tài khoản",
+            title: "Ứng dụng Web & Tài khoản",
             key: "portal",
             render: (_, p) => {
+                if (project?.web_app_profile?.enabled === false) {
+                    return <Tag color="default">Tắt Web App (no_web_app)</Tag>;
+                }
                 if (!p.software_access_enabled || p.group_type === "RESIDENT") {
                     return (
                         <Tag icon={<LockOutlined />} color="default">
-                            Không dùng phần mềm (Chỉ giao tiếp Lễ tân)
+                            Không dùng phần mềm (Chỉ giao tiếp trực tiếp)
                         </Tag>
                     );
                 }
@@ -532,9 +668,14 @@ export default function PersonaMatrixPage() {
                             </div>
                         </Col>
                         <Col xs={24} md={8} style={{ display: "flex", justifyContent: "flex-end" }}>
-                            <Button type="primary" icon={<PlusOutlined />} onClick={() => openEditDrawer(null)}>
-                                Thêm Persona
-                            </Button>
+                            <Space wrap>
+                                <Button icon={<ThunderboltOutlined />} onClick={() => setSampleModalOpen(true)}>
+                                    Sinh tâm lý theo Seed
+                                </Button>
+                                <Button type="primary" icon={<PlusOutlined />} onClick={() => openEditDrawer(null)}>
+                                    Thêm Persona
+                                </Button>
+                            </Space>
                         </Col>
                     </Row>
                 </Card>
@@ -543,10 +684,12 @@ export default function PersonaMatrixPage() {
                     type="info"
                     showIcon
                     message="Nguyên tắc bảo mật mật khẩu & Phân quyền"
-                    description="Mật khẩu QLTN của từng nhân sự BQL được mã hóa bằng Fernet AES trước khi lưu SQLite và luôn hiển thị dạng ẩn (••••••). Cư dân Chủ hộ mặc định bị khóa quyền phần mềm BQL ở cả Prompt lẫn tầng Tool ACL."
+                    description="Mật khẩu đăng nhập của từng nhân sự được mã hóa bằng Fernet AES trước khi lưu SQLite và luôn hiển thị dạng ẩn (••••••). Nhóm ngoài quyền (RESIDENT) bị khóa kỹ năng Web App ở cả Prompt lẫn tầng Tool ACL."
                 />
 
-                {!hasAccountantPersona && (
+                {!hasAccountantPersona &&
+                    (project?.web_app_profile?.preset_key === "demego_qltn_pilot" ||
+                        project?.slug === "mulberrylane") && (
                     <Alert
                         type="warning"
                         showIcon
@@ -616,6 +759,14 @@ export default function PersonaMatrixPage() {
                 }
             >
                 <Form form={form} layout="vertical" onFinish={handleSubmit}>
+                    <Tabs
+                        defaultActiveKey="profile"
+                        items={[
+                            {
+                                key: "profile",
+                                label: "Hồ sơ & Kỹ năng",
+                                children: (
+                                    <>
                     {!editing && (
                         <Form.Item name="agent_id" label="Mã Agent ID (để trống tự tăng)">
                             <InputNumber min={1} style={{ width: "100%" }} />
@@ -636,7 +787,7 @@ export default function PersonaMatrixPage() {
                             <Form.Item name="group_type" label="Nhóm vai trò">
                                 <Select
                                     options={[
-                                        { value: "BQL", label: "Ban Quản lý (Dùng QLTN + Hỏi Atlas)" },
+                                        { value: "BQL", label: "Ban Quản lý / Điều hành (Dùng Web App + Cổng hỗ trợ)" },
                                         { value: "RESIDENT", label: "Cư dân Chủ hộ (Chỉ giao tiếp Lễ tân)" },
                                     ]}
                                 />
@@ -692,21 +843,21 @@ export default function PersonaMatrixPage() {
                                 );
                             }
                             return (
-                                <Card size="small" title="Tài khoản đăng nhập Phần mềm QLTN" style={{ marginBottom: 12 }}>
-                                    <Form.Item name="software_access_enabled" label="Cho phép truy cập QLTN" valuePropName="checked">
+                                <Card size="small" title="Tài khoản đăng nhập Web App (nếu có)" style={{ marginBottom: 12 }}>
+                                    <Form.Item name="software_access_enabled" label="Cho phép truy cập Web App" valuePropName="checked">
                                         <Switch />
                                     </Form.Item>
-                                    <Form.Item name="portal_url" label="Link đích QLTN riêng (để trống dùng link mặc định dự án)">
-                                        <Input placeholder="https://mulberrylane.sandbox.demego.vn" />
+                                    <Form.Item name="portal_url" label="URL Web App riêng (để trống dùng WebAppProfile dự án)">
+                                        <Input placeholder="https://app.example.com" />
                                     </Form.Item>
-                                    <Form.Item name="login_username" label="Tên đăng nhập / Email QLTN">
-                                        <Input autoComplete="off" placeholder="vd: letan.mulberry@demego.vn" />
+                                    <Form.Item name="login_username" label="Tên đăng nhập / Email">
+                                        <Input autoComplete="off" placeholder="vd: operator@example.com" />
                                     </Form.Item>
                                     <Form.Item
                                         name="login_password"
-                                        label="Mật khẩu QLTN (để trống nếu giữ nguyên mật khẩu cũ)"
+                                        label="Mật khẩu (để trống nếu giữ nguyên mật khẩu cũ)"
                                     >
-                                        <Input.Password autoComplete="new-password" placeholder={editing?.has_password ? "•••••• (đã lưu)" : "Nhập mật khẩu QLTN"} />
+                                        <Input.Password autoComplete="new-password" placeholder={editing?.has_password ? "•••••• (đã lưu)" : "Nhập mật khẩu"} />
                                     </Form.Item>
                                     {editing?.has_password && (
                                         <Form.Item name="clear_password" valuePropName="checked" style={{ marginBottom: 0 }}>
@@ -749,11 +900,18 @@ export default function PersonaMatrixPage() {
                         <Form.Item noStyle shouldUpdate={(prev, cur) => prev.group_type !== cur.group_type || prev.software_access_enabled !== cur.software_access_enabled}>
                             {({ getFieldValue }) => {
                                 const isSwAllowed = getFieldValue("group_type") !== "RESIDENT" && Boolean(getFieldValue("software_access_enabled"));
-                                const skillOpts = availableSkills.map((sk) => ({
-                                    value: sk.skill_id,
-                                    label: `${sk.name} [${sk.source_label}]${sk.requires_software_access && !isSwAllowed ? " (Khóa — cần quyền QLTN)" : ""}`,
-                                    disabled: sk.requires_software_access && !isSwAllowed,
-                                }));
+                                const skillOpts = availableSkills.map((sk) => {
+                                    const requiresSw = sk.requires_software_access || WEB_APP_SKILL_IDS.has(sk.skill_id);
+                                    const legacySuffix =
+                                        sk.skill_id === LEGACY_WEB_SKILL_ID
+                                            ? " (v2 legacy — tự nâng cấp sang WebAppBrowserEnv)"
+                                            : "";
+                                    return {
+                                        value: sk.skill_id,
+                                        label: `${sk.name} [${sk.source_label}]${legacySuffix}${requiresSw && !isSwAllowed ? " (Khóa — cần quyền Web App)" : ""}`,
+                                        disabled: requiresSw && !isSwAllowed,
+                                    };
+                                });
                                 return (
                                     <>
                                         <Form.Item
@@ -853,8 +1011,429 @@ export default function PersonaMatrixPage() {
                     <Form.Item name="initial_tasks_text" label="Các nhiệm vụ / tình huống khởi đầu (mỗi dòng 1 ý)">
                         <TextArea rows={4} />
                     </Form.Item>
+                                    </>
+                                ),
+                            },
+                            {
+                                key: "psych",
+                                label: "Tâm lý & Năng lực",
+                                children: (
+                                    <Space direction="vertical" size="middle" style={{ width: "100%" }}>
+                                        <Alert
+                                            type="warning"
+                                            showIcon
+                                            message="Khám phá kịch bản — chưa hiệu chỉnh dữ liệu thật"
+                                            description="Trường được bạn chỉnh tay sẽ gắn nhãn MANUAL và được giữ nguyên khi chạy 'Sinh tâm lý theo Seed' (trừ khi bật tùy chọn ghi đè)."
+                                        />
+                                        <Card size="small" title="Big Five (Nhân cách định lượng)">
+                                            {BIG_FIVE_META.map((item) => {
+                                                const val = drawerPsych.big_five[item.key];
+                                                const prov = drawerPsych.provenance?.[`big_five.${item.key}`] || (psychTouched ? "MANUAL" : "SAMPLED");
+                                                return (
+                                                    <div key={item.key} style={{ marginBottom: 10 }}>
+                                                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                                                            <Text>{item.label}</Text>
+                                                            <Space size={6}>
+                                                                <Tag color={prov === "MANUAL" ? "blue" : "purple"}>{prov}</Tag>
+                                                                <Text strong>{val.toFixed(2)}</Text>
+                                                            </Space>
+                                                        </div>
+                                                        <Slider
+                                                            min={0}
+                                                            max={1}
+                                                            step={0.05}
+                                                            value={val}
+                                                            onChange={(v) => {
+                                                                setPsychTouched(true);
+                                                                setDrawerPsych((prev) => ({
+                                                                    ...prev,
+                                                                    big_five: { ...prev.big_five, [item.key]: Number(v) },
+                                                                    provenance: { ...(prev.provenance || {}), [`big_five.${item.key}`]: "MANUAL" },
+                                                                }));
+                                                            }}
+                                                        />
+                                                    </div>
+                                                );
+                                            })}
+                                        </Card>
+                                        <Card size="small" title="Năng lực tiếp nhận thông tin & Niềm tin">
+                                            {CAPABILITY_META.map((item) => {
+                                                const val = drawerPsych.capabilities[item.key];
+                                                const prov = drawerPsych.provenance?.[`capabilities.${item.key}`] || (psychTouched ? "MANUAL" : "SAMPLED");
+                                                return (
+                                                    <div key={item.key} style={{ marginBottom: 10 }}>
+                                                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                                                            <Text>{item.label}</Text>
+                                                            <Space size={6}>
+                                                                <Tag color={prov === "MANUAL" ? "blue" : "purple"}>{prov}</Tag>
+                                                                <Text strong>{val.toFixed(2)}</Text>
+                                                            </Space>
+                                                        </div>
+                                                        <Slider
+                                                            min={0}
+                                                            max={1}
+                                                            step={0.05}
+                                                            value={val}
+                                                            onChange={(v) => {
+                                                                setPsychTouched(true);
+                                                                setDrawerPsych((prev) => ({
+                                                                    ...prev,
+                                                                    capabilities: { ...prev.capabilities, [item.key]: Number(v) },
+                                                                    provenance: { ...(prev.provenance || {}), [`capabilities.${item.key}`]: "MANUAL" },
+                                                                }));
+                                                            }}
+                                                        />
+                                                    </div>
+                                                );
+                                            })}
+                                            <div style={{ marginTop: 8 }}>
+                                                <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 6 }}>
+                                                    <Text>Kênh tiếp nhận thông tin ưu tiên</Text>
+                                                    <Tag color={(drawerPsych.provenance?.info_channels || "SAMPLED") === "MANUAL" ? "blue" : "purple"}>
+                                                        {drawerPsych.provenance?.info_channels || "SAMPLED"}
+                                                    </Tag>
+                                                </div>
+                                                <Select
+                                                    mode="multiple"
+                                                    style={{ width: "100%" }}
+                                                    value={drawerPsych.info_channels}
+                                                    options={INFO_CHANNEL_OPTS}
+                                                    onChange={(vals) => {
+                                                        setPsychTouched(true);
+                                                        setDrawerPsych((prev) => ({
+                                                            ...prev,
+                                                            info_channels: vals,
+                                                            provenance: { ...(prev.provenance || {}), info_channels: "MANUAL" },
+                                                        }));
+                                                    }}
+                                                />
+                                            </div>
+                                        </Card>
+                                    </Space>
+                                ),
+                            },
+                            {
+                                key: "household",
+                                label: "Hộ & Quan hệ",
+                                children: (
+                                    <Space direction="vertical" size="middle" style={{ width: "100%" }}>
+                                        <Card size="small" title="Hộ gia đình & Sơ tán đồng bộ">
+                                            <Row gutter={12}>
+                                                <Col xs={24} sm={12}>
+                                                    <div style={{ marginBottom: 8 }}>
+                                                        <Text>Mã Hộ gia đình</Text>
+                                                        <Input
+                                                            value={drawerHousehold.household_id || ""}
+                                                            placeholder="vd: HH-TOWER_A-1"
+                                                            onChange={(e) => {
+                                                                setHouseholdTouched(true);
+                                                                setDrawerHousehold((prev) => ({ ...prev, household_id: e.target.value }));
+                                                            }}
+                                                        />
+                                                    </div>
+                                                </Col>
+                                                <Col xs={24} sm={12}>
+                                                    <div style={{ marginBottom: 8 }}>
+                                                        <Text>Vai trò trong hộ</Text>
+                                                        <Select
+                                                            style={{ width: "100%" }}
+                                                            value={drawerHousehold.household_role || "HEAD"}
+                                                            options={[
+                                                                { value: "HEAD", label: "Chủ hộ (HEAD)" },
+                                                                { value: "MEMBER", label: "Thành viên (MEMBER)" },
+                                                                { value: "DEPENDENT", label: "Phụ thuộc (DEPENDENT)" },
+                                                            ]}
+                                                            onChange={(val) => {
+                                                                setHouseholdTouched(true);
+                                                                setDrawerHousehold((prev) => ({ ...prev, household_role: val }));
+                                                            }}
+                                                        />
+                                                    </div>
+                                                </Col>
+                                            </Row>
+                                            <div style={{ marginTop: 6 }}>
+                                                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
+                                                    <Text strong>Người phụ thuộc đi cùng ({(drawerHousehold.dependents || []).length})</Text>
+                                                    <Button
+                                                        size="small"
+                                                        icon={<PlusOutlined />}
+                                                        onClick={() => {
+                                                            setHouseholdTouched(true);
+                                                            setDrawerHousehold((prev) => ({
+                                                                ...prev,
+                                                                dependents: [...(prev.dependents || []), { name: "Thành viên nhỏ", relation: "child", age: 8 }],
+                                                            }));
+                                                        }}
+                                                    >
+                                                        Thêm
+                                                    </Button>
+                                                </div>
+                                                {(drawerHousehold.dependents || []).map((dep, dIdx) => (
+                                                    <Row gutter={8} key={dIdx} style={{ marginBottom: 6 }} align="middle">
+                                                        <Col xs={10}>
+                                                            <Input
+                                                                size="small"
+                                                                value={dep.name}
+                                                                placeholder="Tên"
+                                                                onChange={(e) => {
+                                                                    setHouseholdTouched(true);
+                                                                    const next = [...(drawerHousehold.dependents || [])];
+                                                                    next[dIdx] = { ...dep, name: e.target.value };
+                                                                    setDrawerHousehold((prev) => ({ ...prev, dependents: next }));
+                                                                }}
+                                                            />
+                                                        </Col>
+                                                        <Col xs={7}>
+                                                            <Input
+                                                                size="small"
+                                                                value={dep.relation}
+                                                                placeholder="Quan hệ"
+                                                                onChange={(e) => {
+                                                                    setHouseholdTouched(true);
+                                                                    const next = [...(drawerHousehold.dependents || [])];
+                                                                    next[dIdx] = { ...dep, relation: e.target.value };
+                                                                    setDrawerHousehold((prev) => ({ ...prev, dependents: next }));
+                                                                }}
+                                                            />
+                                                        </Col>
+                                                        <Col xs={4}>
+                                                            <InputNumber
+                                                                size="small"
+                                                                min={1}
+                                                                max={100}
+                                                                style={{ width: "100%" }}
+                                                                value={dep.age ?? undefined}
+                                                                onChange={(v) => {
+                                                                    setHouseholdTouched(true);
+                                                                    const next = [...(drawerHousehold.dependents || [])];
+                                                                    next[dIdx] = { ...dep, age: typeof v === "number" ? v : null };
+                                                                    setDrawerHousehold((prev) => ({ ...prev, dependents: next }));
+                                                                }}
+                                                            />
+                                                        </Col>
+                                                        <Col xs={3}>
+                                                            <Button
+                                                                size="small"
+                                                                danger
+                                                                icon={<DeleteOutlined />}
+                                                                onClick={() => {
+                                                                    setHouseholdTouched(true);
+                                                                    const next = (drawerHousehold.dependents || []).filter((_, i) => i !== dIdx);
+                                                                    setDrawerHousehold((prev) => ({ ...prev, dependents: next }));
+                                                                }}
+                                                            />
+                                                        </Col>
+                                                    </Row>
+                                                ))}
+                                            </div>
+                                        </Card>
+
+                                        <Card size="small" title="Ví tài chính tối thiểu (VND)">
+                                            <Row gutter={12}>
+                                                <Col xs={24} sm={12}>
+                                                    <div style={{ marginBottom: 8 }}>
+                                                        <Text>Số dư hiện tại</Text>
+                                                        <InputNumber
+                                                            style={{ width: "100%" }}
+                                                            step={500000}
+                                                            value={drawerHousehold.wallet?.balance_vnd ?? 15000000}
+                                                            onChange={(v) => {
+                                                                setHouseholdTouched(true);
+                                                                setDrawerHousehold((prev) => ({
+                                                                    ...prev,
+                                                                    wallet: { ...(prev.wallet || {}), balance_vnd: typeof v === "number" ? v : 0 },
+                                                                }));
+                                                            }}
+                                                        />
+                                                    </div>
+                                                </Col>
+                                                <Col xs={24} sm={12}>
+                                                    <div style={{ marginBottom: 8 }}>
+                                                        <Text>Hạn mức tín dụng tối đa</Text>
+                                                        <InputNumber
+                                                            style={{ width: "100%" }}
+                                                            min={0}
+                                                            step={500000}
+                                                            value={drawerHousehold.wallet?.credit_limit_vnd ?? 5000000}
+                                                            onChange={(v) => {
+                                                                setHouseholdTouched(true);
+                                                                setDrawerHousehold((prev) => ({
+                                                                    ...prev,
+                                                                    wallet: { ...(prev.wallet || {}), credit_limit_vnd: typeof v === "number" ? v : 0 },
+                                                                }));
+                                                            }}
+                                                        />
+                                                    </div>
+                                                </Col>
+                                                <Col xs={24} sm={12}>
+                                                    <div>
+                                                        <Text>Thu nhập / tháng</Text>
+                                                        <InputNumber
+                                                            style={{ width: "100%" }}
+                                                            min={0}
+                                                            step={1000000}
+                                                            value={drawerHousehold.wallet?.monthly_income_vnd ?? 20000000}
+                                                            onChange={(v) => {
+                                                                setHouseholdTouched(true);
+                                                                setDrawerHousehold((prev) => ({
+                                                                    ...prev,
+                                                                    wallet: { ...(prev.wallet || {}), monthly_income_vnd: typeof v === "number" ? v : 0 },
+                                                                }));
+                                                            }}
+                                                        />
+                                                    </div>
+                                                </Col>
+                                                <Col xs={24} sm={12}>
+                                                    <div>
+                                                        <Text>Chi tiêu cố định / ngày</Text>
+                                                        <InputNumber
+                                                            style={{ width: "100%" }}
+                                                            min={0}
+                                                            step={50000}
+                                                            value={drawerHousehold.wallet?.daily_expense_vnd ?? 250000}
+                                                            onChange={(v) => {
+                                                                setHouseholdTouched(true);
+                                                                setDrawerHousehold((prev) => ({
+                                                                    ...prev,
+                                                                    wallet: { ...(prev.wallet || {}), daily_expense_vnd: typeof v === "number" ? v : 0 },
+                                                                }));
+                                                            }}
+                                                        />
+                                                    </div>
+                                                </Col>
+                                            </Row>
+                                        </Card>
+
+                                        <Card
+                                            size="small"
+                                            title={`Quan hệ xã hội tường minh (${(drawerHousehold.relationships || []).length})`}
+                                            extra={
+                                                <Button
+                                                    size="small"
+                                                    icon={<PlusOutlined />}
+                                                    onClick={() => {
+                                                        const firstOther = personas.find((x) => x.agent_id !== editing?.agent_id);
+                                                        if (!firstOther) return;
+                                                        setHouseholdTouched(true);
+                                                        setDrawerHousehold((prev) => ({
+                                                            ...prev,
+                                                            relationships: [
+                                                                ...(prev.relationships || []),
+                                                                { target_agent_id: firstOther.agent_id, relation: "neighbor", strength: 0.7 },
+                                                            ],
+                                                        }));
+                                                    }}
+                                                >
+                                                    Thêm quan hệ
+                                                </Button>
+                                            }
+                                        >
+                                            {(drawerHousehold.relationships || []).map((rel, rIdx) => (
+                                                <Row gutter={8} key={rIdx} style={{ marginBottom: 6 }} align="middle">
+                                                    <Col xs={12}>
+                                                        <Select
+                                                            size="small"
+                                                            style={{ width: "100%" }}
+                                                            value={rel.target_agent_id}
+                                                            options={personas
+                                                                .filter((x) => x.agent_id !== editing?.agent_id)
+                                                                .map((x) => ({ value: x.agent_id, label: `#${x.agent_id} ${x.full_name}` }))}
+                                                            onChange={(val) => {
+                                                                setHouseholdTouched(true);
+                                                                const next = [...(drawerHousehold.relationships || [])];
+                                                                next[rIdx] = { ...rel, target_agent_id: Number(val) };
+                                                                setDrawerHousehold((prev) => ({ ...prev, relationships: next }));
+                                                            }}
+                                                        />
+                                                    </Col>
+                                                    <Col xs={8}>
+                                                        <Select
+                                                            size="small"
+                                                            style={{ width: "100%" }}
+                                                            value={rel.relation}
+                                                            options={[
+                                                                { value: "household", label: "Cùng hộ" },
+                                                                { value: "neighbor", label: "Hàng xóm" },
+                                                                { value: "friend", label: "Bạn bè" },
+                                                                { value: "colleague", label: "Đồng nghiệp" },
+                                                            ]}
+                                                            onChange={(val) => {
+                                                                setHouseholdTouched(true);
+                                                                const next = [...(drawerHousehold.relationships || [])];
+                                                                next[rIdx] = { ...rel, relation: val };
+                                                                setDrawerHousehold((prev) => ({ ...prev, relationships: next }));
+                                                            }}
+                                                        />
+                                                    </Col>
+                                                    <Col xs={4}>
+                                                        <Button
+                                                            size="small"
+                                                            danger
+                                                            icon={<DeleteOutlined />}
+                                                            onClick={() => {
+                                                                setHouseholdTouched(true);
+                                                                const next = (drawerHousehold.relationships || []).filter((_, i) => i !== rIdx);
+                                                                setDrawerHousehold((prev) => ({ ...prev, relationships: next }));
+                                                            }}
+                                                        />
+                                                    </Col>
+                                                </Row>
+                                            ))}
+                                            {(drawerHousehold.relationships || []).length === 0 && (
+                                                <Text type="secondary" style={{ fontSize: 12 }}>
+                                                    Hệ thống sẽ tự động bổ sung quan hệ hàng xóm cùng tòa và đồng nghiệp BQL khi chạy mô phỏng.
+                                                </Text>
+                                            )}
+                                        </Card>
+                                    </Space>
+                                ),
+                            },
+                        ]}
+                    />
                 </Form>
             </Drawer>
+
+            <Modal
+                title="Sinh tâm lý & năng lực theo Seed"
+                open={sampleModalOpen}
+                onCancel={() => setSampleModalOpen(false)}
+                onOk={() => void handleSamplePsych()}
+                confirmLoading={samplingPsych}
+                okText="Thực hiện sinh ngẫu nhiên"
+                cancelText="Hủy"
+            >
+                <Space direction="vertical" size="middle" style={{ width: "100%" }}>
+                    <Alert
+                        type="info"
+                        showIcon
+                        message="Cùng Seed + cùng danh sách Persona sẽ tạo ra phân bố giống hệt nhau (100% tái lập)."
+                    />
+                    <div>
+                        <Text strong>Seed mô phỏng:</Text>
+                        <InputNumber
+                            min={0}
+                            max={2147483647}
+                            value={sampleSeed}
+                            onChange={(v) => setSampleSeed(typeof v === "number" ? v : 42)}
+                            style={{ width: "100%", marginTop: 6 }}
+                        />
+                    </div>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                        <div>
+                            <Text strong>Giữ nguyên các trường chỉnh tay (MANUAL)</Text>
+                            <div>
+                                <Text type="secondary" style={{ fontSize: 12 }}>
+                                    Tắt tùy chọn này nếu bạn muốn ghi đè lại cả các trường đã sửa tay.
+                                </Text>
+                            </div>
+                        </div>
+                        <Switch
+                            checked={!sampleOverwriteManual}
+                            onChange={(keepManual) => setSampleOverwriteManual(!keepManual)}
+                        />
+                    </div>
+                </Space>
+            </Modal>
         </div>
     );
 }

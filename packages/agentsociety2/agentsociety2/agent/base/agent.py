@@ -552,6 +552,19 @@ class AgentBase(ABC):
             json.dumps(initial_agent, ensure_ascii=False, indent=2, default=str),
             encoding="utf-8",
         )
+        initial_todos = (config or {}).get("initial_todos")
+        if bool((config or {}).get("enable_todo_list", True)) and isinstance(
+            initial_todos, list
+        ):
+            valid_todos = [
+                item
+                for item in initial_todos
+                if isinstance(item, dict) and str(item.get("title") or "").strip()
+            ]
+            if valid_todos:
+                todo_store = TodoStateStore(workspace_path)
+                if not todo_store.exists():
+                    todo_store.save({"todos": valid_todos})
 
     @classmethod
     async def from_workspace(
@@ -2019,7 +2032,7 @@ The constructor ``__init__`` is arg-less.
                         {"instruction": instruction, "readonly": True},
                     )
                 _span = self._current_trace_span
-                _, answer = await self.ask_env(
+                env_res, answer = await self.ask_env(
                     ctx,
                     instruction,
                     readonly=env_readonly,
@@ -2027,10 +2040,24 @@ The constructor ``__init__`` is arg-less.
                     trace_id=_span.trace_id if _span else None,
                     parent_span_id=_span.span_id if _span else None,
                 )
+                env_status = (
+                    str(env_res.get("status") or "").strip().lower()
+                    if isinstance(env_res, dict)
+                    else ""
+                )
+                env_ok = env_status not in {"fail", "error"}
+                extra_meta: dict[str, Any] = {
+                    "instruction": instruction,
+                    "template_mode": True,
+                }
+                if not env_ok:
+                    extra_meta["env_status"] = env_status
+                    if isinstance(env_res, dict) and env_res.get("error"):
+                        extra_meta["env_error"] = str(env_res.get("error"))
                 return ReactToolResult(
-                    True,
+                    env_ok,
                     str(answer or ""),
-                    {"instruction": instruction, "template_mode": True},
+                    extra_meta,
                 )
             if action == "update_config":
                 return await self._update_config_tool(
@@ -2398,6 +2425,7 @@ The constructor ``__init__`` is arg-less.
             "llm.completion",
             attributes={
                 "operation.type": "llm",
+                "llm.role": "default",
                 "llm.model": self._model_name or "",
                 "input.message_count": len(messages),
             },
@@ -2463,11 +2491,14 @@ The constructor ``__init__`` is arg-less.
         :returns: ``(turn, appended)``——``appended`` 表示 ``messages``
             是否增长。
         """
-        response = await self._complete_react_once(
-            messages,
-            readonly=readonly,
-            allow_env_tools=allow_env_tools,
-        )
+        if allow_env_tools:
+            response = await self._complete_react_once(messages, readonly=readonly)
+        else:
+            response = await self._complete_react_once(
+                messages,
+                readonly=readonly,
+                allow_env_tools=False,
+            )
         self._record_llm_usage(span, response)
         turn = self._parse_react_turn(response, readonly=readonly)
         if not turn.error:

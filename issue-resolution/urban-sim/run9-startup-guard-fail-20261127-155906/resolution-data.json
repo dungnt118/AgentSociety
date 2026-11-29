@@ -1,0 +1,147 @@
+{
+  "schemaVersion": "1.0.0",
+  "projectName": "AgentSociety",
+  "businessDomain": "urban-sim",
+  "moduleSlug": "urban-sim",
+  "issueId": "run9-startup-guard-fail",
+  "issueTitle": "Run #9 FAILED ngay 0/20 tick do compiler tạo trước thư mục agents/ xung đột _guard_fresh_run",
+  "sessionFolderName": "run9-startup-guard-fail-20261127-155906",
+  "createdAt": "2026-11-27T08:59:06.085Z",
+  "resolvedAt": "2026-11-27T09:15:00.000Z",
+  "verdict": "VERIFIED_DOD_LEVEL_1",
+  "dockerEnvironment": {
+    "composeFile": "docker-compose.local.yml",
+    "containers": [
+      "agentsociety-backend-1 (agentsociety2-runtime:local, healthy)",
+      "agentsociety-gateway-1 (agentsociety-gateway, port 5173/8001)",
+      "agentsociety-mobility-dashboard-1 (port 8765)"
+    ],
+    "appBaseUrl": "http://127.0.0.1:5173",
+    "apiBaseUrl": "http://127.0.0.1:8001"
+  },
+  "reproScript": {
+    "relativePath": "repro-scenario.mjs",
+    "executionCommand": "node repro-scenario.mjs",
+    "sha256AtStep1": "56099b7ff4554b28343fe7989a14033c89ca5e56d33aac94d155bbd83be64271",
+    "lockedAt": "2026-11-27T09:00:39.119Z"
+  },
+  "rootCause": {
+    "expectedBehavior": "Khi bấm khởi chạy một Run mới, compile_run_from_db() chỉ xuất cấu hình sạch vào init/ và kho bí mật, KHÔNG tạo sẵn run_dir/agents/; CLI agentsociety2.society.cli vượt qua _guard_fresh_run(), tự khởi tạo workspace từng agent via AgentBase.create() kèm initial_todos trong TODO.json và chạy trọn vẹn các tick. Nếu có SystemExit hoặc lỗi subprocess sớm, thông báo lỗi phải được ghi rõ vào output.log/stderr.log/pid.json và hiển thị lên UI.",
+    "actualBuggyBehavior": "compile_run_from_db() tạo sẵn thư mục run_dir/agents/agent_XXXX/TODO.json ngay ở pha compile. Khi CLI khởi chạy Run mới (resume=False, overwrite=False), _guard_fresh_run() phát hiện thư mục agents/ đã tồn tại nên ném SystemExit('run_dir already contains previous run artifacts (agents)...') và thoát với exit=1 ngay tại 0/20 tick ($0.0000, 0 tokens). Đồng thời SystemExit kế thừa BaseException nên không bị khối except (Exception, asyncio.CancelledError) bắt, còn lifecycle._spawn_cli đặt stderr=DEVNULL làm thông báo lỗi biến mất khỏi cả output.log lẫn UI.",
+    "technicalExplanation": "1) compiler.py:869-890 tạo trực tiếp agents/agent_XXXX/TODO.json trên đĩa trong pha compile -> vi phạm điều kiện sạch của cli.py:74-122 (_guard_fresh_run liệt kê 'agents' trong _STALE_RUN_ENTRIES).\n2) cli.py:1004 chỉ bắt (Exception, asyncio.CancelledError) mà bỏ qua SystemExit (BaseException), còn lifecycle.py:293-299 chuyển hướng stderr=DEVNULL và không đọc fallback khi pid.json chưa có error.",
+    "sourceLocations": [
+      "packages/agentsociety2/agentsociety2/backend/services/urban_sim/compiler.py:869-890",
+      "packages/agentsociety2/agentsociety2/society/cli.py:74-122,1004-1010",
+      "packages/agentsociety2/agentsociety2/backend/services/urban_sim/lifecycle.py:293-300,359-366",
+      "packages/agentsociety2/agentsociety2/agent/base/agent.py:551-565",
+      "packages/agentsociety2/agentsociety2/skills/experiment/models.py:12-23"
+    ],
+    "fixSummary": "Chuyển cơ chế seed TODO sang truyền danh sách initial_todos qua AGENT_CONFIG_KEYS vào init_config.json -> materialize an toàn trong AgentBase.create() khi CLI khởi tạo agent workspace (zero pre-created agents/ lúc compile). Đồng thời bắt SystemExit trong cli.py để ghi output.log + pid.json, và lưu stderr.log của CLI subprocess trong lifecycle.py làm fallback error_message.",
+    "modifiedFiles": [
+      {
+        "path": "packages/agentsociety2/agentsociety2/skills/experiment/models.py",
+        "purpose": "Bổ sung 'initial_todos' vào AGENT_CONFIG_KEYS để split_agent_kwargs giữ lại trong runtime config."
+      },
+      {
+        "path": "packages/agentsociety2/agentsociety2/agent/base/agent.py",
+        "purpose": "Hỗ trợ seed 'initial_todos' vào TodoStateStore trong AgentBase.create() khi enable_todo_list bật."
+      },
+      {
+        "path": "packages/agentsociety2/agentsociety2/backend/services/urban_sim/compiler.py",
+        "purpose": "Ngừng tạo thư mục run_dir/agents/ lúc compile; truyền initial_todos qua agent kwargs."
+      },
+      {
+        "path": "packages/agentsociety2/agentsociety2/society/cli.py",
+        "purpose": "Bắt SystemExit khác 0 để ghi logger.error và cập nhật pid.json status='failed' kèm lý do."
+      },
+      {
+        "path": "packages/agentsociety2/agentsociety2/backend/services/urban_sim/lifecycle.py",
+        "purpose": "Lưu stderr subprocess CLI vào run_dir/stderr.log và dùng làm fallback cho run.error_message khi FAILED."
+      },
+      {
+        "path": "packages/agentsociety2/tests/integration/test_p2_web_app_and_cognition.py",
+        "purpose": "Khẳng định không có agents/ sau compile_run_from_db, _guard_fresh_run không raise SystemExit, và PersonAgent.create() ghi đúng TODO.json seed."
+      }
+    ]
+  },
+  "beforeEvidence": {
+    "status": "REPRODUCED_FAIL",
+    "executedAt": "2026-11-27T09:00:28.000Z",
+    "summary": "Tái hiện thành công lỗi trên Local Docker Desktop (agentsociety-backend-1): compile_run_from_db tạo sẵn thư mục agents/, khiến python -m agentsociety2.society.cli bị _guard_fresh_run chặn với exit=1 ngay sau dòng 'Loading steps' (NO_PRE_CREATED_AGENTS_DIR=false, CLI_EXIT_ZERO=false, SOCIETY_AND_SEEDED_TODO_CREATED=false).",
+    "httpOrEventCheck": {
+      "endpointOrTrigger": "compile_run_from_db() -> python -m agentsociety2.society.cli (MulberryLane config)",
+      "statusCodeOrOutcome": "Exit Code 1 (SystemExit)",
+      "requestSnippet": "python -m agentsociety2.society.cli --config /tmp/issue_repro_run9_before/init/init_config.json --steps .../steps.yaml --run-dir /tmp/issue_repro_run9_before",
+      "responseSnippet": "stderr: run_dir already contains previous run artifacts (agents). Use --resume to continue that run, or --overwrite to start fresh and delete those artifacts.\noutput.log: chỉ dừng ở 3 dòng INFO (Environment validation passed / Loading config / Loading steps)."
+    },
+    "databaseOrStateCheck": {
+      "targetEntityOrTable": "urban_sim_runs (urbrun_009_09a20d) & /tmp/issue_repro_run9_before/agents",
+      "observedState": "Run #9 thật trên MulberryLane có status='FAILED', step_count=0/20, total_tokens=0, error_message='Tiến trình mô phỏng kết thúc bất thường (exit=1). Xem output.log.'; thư mục agents/ tồn tại trước khi CLI chạy."
+    },
+    "containerLogsSnippet": "REPRO[before] all_passed=false {\"NO_PRE_CREATED_AGENTS_DIR\":false,\"CLI_EXIT_ZERO\":false,\"SOCIETY_AND_SEEDED_TODO_CREATED\":false}\n=== REPRO CLI RETURNCODE: 1 ===\nrun_dir already contains previous run artifacts (agents).",
+    "screenshots": [
+      {
+        "path": "artifacts/before/screenshots/run9-failed-history-before.png",
+        "caption": "TRƯỚC KHI SỬA: Lịch sử MulberryLane trên /urban-sim hiển thị Run #9 FAILED ngay 0/20 tick, $0.0000 · 0 tokens"
+      }
+    ]
+  },
+  "afterEvidence": {
+    "status": "VERIFIED_PASS",
+    "executedAt": "2026-11-27T09:14:38.000Z",
+    "reproScriptSha256": "56099b7ff4554b28343fe7989a14033c89ca5e56d33aac94d155bbd83be64271",
+    "summary": "Chạy lại nguyên vẹn repro-scenario.mjs (khớp 100% SHA-256 Bước 1) đạt PASS toàn bộ 3 assertion (REPRO[after] all_passed=true). Kết hợp Human-Like Playwright UI E2E bấm nút 'Bắt đầu Run mới (Start)' trên /urban-sim -> Run COMPLETED 1/1 tick, F5 reload bền vững, hậu trường DB/TODO.json/stderr.log sạch 100%.",
+    "httpOrEventCheck": {
+      "endpointOrTrigger": "repro-scenario.mjs --phase after + POST /api/v1/urban-sim/projects/{id}/runs/start qua nút UI",
+      "statusCodeOrOutcome": "Exit Code 0 / HTTP 200 / Run COMPLETED (1/1 tick)",
+      "requestSnippet": "Click nút 'Bắt đầu Run mới (Start)' trên /urban-sim + chạy CLI chuẩn trong container agentsociety-backend-1",
+      "responseSnippet": "REPRO[after] all_passed=true {\"NO_PRE_CREATED_AGENTS_DIR\":true,\"CLI_EXIT_ZERO\":true,\"SOCIETY_AND_SEEDED_TODO_CREATED\":true}\nHUMAN_LIKE_PASS {\"run_status\":\"COMPLETED\",\"step_count\":1,\"seed_titles\":[\"Kiểm tra khởi động hệ thống\",\"Ghi nhận báo cáo đầu ca\"]}"
+    },
+    "databaseOrStateCheck": {
+      "targetEntityOrTable": "urban_sim_runs, TODO.json & /workspace/.agentsociety/urban_sim.db",
+      "observedState": "SOCIETY.json tồn tại, agents/agent_0001/TODO.json chứa đúng 2 task created_by='seed', urban_sim_runs.status='COMPLETED' (step_count=1). Sau cleanup DB chỉ còn đúng [('proj_5737687c333e', 'mulberrylane')] và Run #9 lịch sử nguyên vẹn."
+    },
+    "containerLogsSnippet": "[2026-11-27 09:04:19] INFO AgentSociety initialized\n[2026-11-27 09:04:21] INFO Experiment completed successfully\n---\nstatus=PASS run_status=COMPLETED step=1/1\nseed_titles=[\"Kiểm tra khởi động hệ thống\",\"Ghi nhận báo cáo đầu ca\"]",
+    "screenshots": [
+      {
+        "path": "artifacts/after/screenshots/human-like-history-after.png",
+        "caption": "SAU KHI SỬA: Lịch sử chạy trên /urban-sim đạt COMPLETED (1/1 tick, 54 tokens) sau khi bấm nút Bắt đầu Run mới"
+      },
+      {
+        "path": "artifacts/after/screenshots/human-like-run-completed-after.png",
+        "caption": "SAU KHI SỬA: Trang Live Monitor Run COMPLETED (B1/1) bền vững sau khi bấm F5 reload (0 console/page/HTTP errors)"
+      }
+    ]
+  },
+  "humanLikeChecks": [
+    {
+      "name": "UI Journey: Chọn dự án -> Bắt đầu Run mới (Start) -> Hoàn tất COMPLETED -> F5 Reload",
+      "status": "PASS",
+      "details": "Mở /urban-sim qua Gateway (http://127.0.0.1:5173), tạo dự án kiểm chứng với 2 initial_tasks, bấm nút 'Bắt đầu Run mới (Start)', Run chạy qua mock OpenAI local tới COMPLETED (step_count=1/1), mở Live Monitor và bấm F5 reload giữ nguyên trạng thái COMPLETED, 0 console error, 0 page error, 0 HTTP >= 400."
+    },
+    {
+      "name": "Backstage Check: TODO.json Seed + SOCIETY.json + stderr.log + Cleanup DB",
+      "status": "PASS",
+      "details": "Kiểm tra thực tế agents/agent_0001/TODO.json được PersonAgent.create() tạo kèm đúng 2 task created_by='seed'; stderr.log ghi nhận 'Experiment completed successfully' không còn lỗi _guard_fresh_run; sau kiểm thử dọn sạch dữ liệu tạm chỉ giữ lại mulberrylane."
+    }
+  ],
+  "regressionSuite": {
+    "command": "MEM0_TELEMETRY=False ANONYMIZED_TELEMETRY=False python -m pytest (16 files: test_p2_web_app_and_cognition.py, test_experiment_workflow.py, test_resume_cursor.py, test_urban_sim_control_plane.py, test_urban_sim_timeline.py, test_digital_urban_map_and_movement.py, test_system_backup_restore.py, test_agent_react_*, test_react_append_only.py, test_v3_wave0..5)",
+    "status": "PASS",
+    "summary": "155 passed, 4 warnings in 54.72s (0 failed) bên trong container agentsociety-backend-1 vừa rebuild."
+  },
+  "iterations": [
+    {
+      "iteration": 1,
+      "summary": "Sửa tận gốc initial_todos trong AGENT_CONFIG_KEYS -> AgentBase.create() + xử lý SystemExit/stderr.log; rebuild backend container; chạy 155/155 pytest PASS; chạy lại kịch bản Bước 1 (SHA-256 bất biến) đạt PASS; hoàn tất Human-like UI E2E và dọn sạch DB tạm."
+    }
+  ],
+  "environmentParity": [
+    {
+      "note": "Run #9 lịch sử (urbrun_009_09a20d) đã dừng trước khi tạo SOCIETY.json nên trên UI cần bấm 'Bắt đầu Run mới (Start)' tạo Run #10 thay vì bấm Resume Run #9."
+    },
+    {
+      "note": "Kiểm thử Human-like UI E2E dùng mock OpenAI server nội bộ để tránh phát sinh chi phí token; luồng biên dịch, CLI, Ray actor, AgentBase.create() và SQLite persistence chạy thật 100%."
+    }
+  ]
+}

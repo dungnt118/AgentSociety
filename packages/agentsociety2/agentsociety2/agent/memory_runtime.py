@@ -189,6 +189,22 @@ class PersonMemoryRuntime:
         """
         return self._store if self.enabled else None
 
+    def telemetry_summary(self) -> dict[str, int]:
+        """返回只读记忆遥测摘要(不修改提示词上下文,供 agent.step span 附着)。"""
+        store = self.store
+        if store is None:
+            return {
+                "memory.md_chars": 0,
+                "memory.episodes_total": 0,
+                "memory.recent_limit": int(self.config.recent_limit),
+            }
+        md_text = store.read_memory_md(max_chars=self.config.context_max_chars)
+        return {
+            "memory.md_chars": len(md_text),
+            "memory.episodes_total": len(store.iter_episodes()),
+            "memory.recent_limit": int(self.config.recent_limit),
+        }
+
     def build_context(self) -> dict[str, Any]:
         """从 MEMORY.md 与最近的 episodes 构建紧凑的提示上下文。
 
@@ -224,55 +240,54 @@ class PersonMemoryRuntime:
                 "memory feature is disabled",
                 {"error": "memory feature is disabled"},
             )
-        if action == "memory_recent":
-            data = {"episodes": store.recent(limit=int(args.get("limit") or 8))}
-            return (
-                True,
-                json.dumps(data, ensure_ascii=False, indent=2, default=str),
-                data,
-            )
-        if action == "memory_search":
-            data = {
-                "episodes": store.search(
-                    str(args.get("query") or ""),
-                    limit=int(args.get("limit") or 20),
+        if action in {"memory_recent", "memory_search", "memory_range", "memory_read"}:
+            query_str = str(args.get("query") or "") if action == "memory_search" else ""
+            retrieval_mode = "substring" if action == "memory_search" else "direct"
+            with self._span(
+                "memory.retrieve",
+                **{
+                    "operation.type": "memory",
+                    "memory.tool": action,
+                    "memory.retrieval_mode": retrieval_mode,
+                    "memory.query_len": len(query_str),
+                },
+            ) as span:
+                if action == "memory_recent":
+                    data = {"episodes": store.recent(limit=int(args.get("limit") or 8))}
+                elif action == "memory_search":
+                    data = {
+                        "episodes": store.search(
+                            query_str,
+                            limit=int(args.get("limit") or 20),
+                        )
+                    }
+                elif action == "memory_range":
+                    start_step = args.get("start_step")
+                    end_step = args.get("end_step")
+                    start_tick = args.get("start_tick")
+                    end_tick = args.get("end_tick")
+                    data = {
+                        "episodes": store.range(
+                            start_step=int(start_step) if start_step is not None else None,
+                            end_step=int(end_step) if end_step is not None else None,
+                            start_tick=int(start_tick) if start_tick is not None else None,
+                            end_tick=int(end_tick) if end_tick is not None else None,
+                            start_time=str(args.get("start_time") or "") or None,
+                            end_time=str(args.get("end_time") or "") or None,
+                            limit=int(args.get("limit") or 50),
+                        )
+                    }
+                else:
+                    ids = args.get("ids")
+                    id_list = [str(item) for item in ids] if isinstance(ids, list) else []
+                    data = {"episodes": store.read_ids(id_list)}
+                if span is not None and hasattr(span, "attributes"):
+                    span.attributes["memory.hit_count"] = len(data.get("episodes") or [])
+                return (
+                    True,
+                    json.dumps(data, ensure_ascii=False, indent=2, default=str),
+                    data,
                 )
-            }
-            return (
-                True,
-                json.dumps(data, ensure_ascii=False, indent=2, default=str),
-                data,
-            )
-        if action == "memory_range":
-            start_step = args.get("start_step")
-            end_step = args.get("end_step")
-            start_tick = args.get("start_tick")
-            end_tick = args.get("end_tick")
-            data = {
-                "episodes": store.range(
-                    start_step=int(start_step) if start_step is not None else None,
-                    end_step=int(end_step) if end_step is not None else None,
-                    start_tick=int(start_tick) if start_tick is not None else None,
-                    end_tick=int(end_tick) if end_tick is not None else None,
-                    start_time=str(args.get("start_time") or "") or None,
-                    end_time=str(args.get("end_time") or "") or None,
-                    limit=int(args.get("limit") or 50),
-                )
-            }
-            return (
-                True,
-                json.dumps(data, ensure_ascii=False, indent=2, default=str),
-                data,
-            )
-        if action == "memory_read":
-            ids = args.get("ids")
-            id_list = [str(item) for item in ids] if isinstance(ids, list) else []
-            data = {"episodes": store.read_ids(id_list)}
-            return (
-                True,
-                json.dumps(data, ensure_ascii=False, indent=2, default=str),
-                data,
-            )
         return False, f"unknown action: {action}", {"action": action}
 
     async def after_step(
@@ -333,11 +348,13 @@ class PersonMemoryRuntime:
                 written,
                 step_count=step_count,
                 config=self.config.consolidation,
+                current_time=t,
             )
         if should:
+            is_day_rollover = str(reason).startswith("day_rollover_consolidation")
             state = await asyncio.to_thread(store.read_state)
             cooldown_until = int(state.get("consolidation_cooldown_until_step") or 0)
-            if step_count < cooldown_until:
+            if (not is_day_rollover) and step_count < cooldown_until:
                 self._logger.info(
                     "Agent %s: memory consolidation skipped (fuse active until "
                     "step %d; last merges returned empty).",
@@ -363,6 +380,8 @@ class PersonMemoryRuntime:
                     store,
                     merged_ok,
                     step_count,
+                    t,
+                    reason,
                 )
         return written
 
@@ -371,20 +390,24 @@ class PersonMemoryRuntime:
         store: Any,
         merged_ok: bool,
         step_count: int,
+        sim_time: datetime | None = None,
+        reason: str = "",
     ) -> None:
-        """持久化合并熔断的计数器(不调用 LLM)。
-
-        先重新读取状态:一次成功的合并已经重写了它(游标已前进),直接
-        修补合并前的快照会把游标回滚。成功的合并清零连续计数,连续两次
-        空合并将触发冷却,否则游标永不前进,每一步都会为同样的必然为空
-        的结果消耗一次完整的合并 LLM 调用。
-        """
+        """持久化合并熔断的计数器并记录跨天合并日期（不调用 LLM）。"""
         state = store.read_state()
         streak = int(state.get("consolidation_empty_streak") or 0)
+        state_changed = False
+        if isinstance(sim_time, datetime):
+            state["last_consolidated_date"] = sim_time.date().isoformat()
+            state_changed = True
         if merged_ok:
             if streak:
                 state["consolidation_empty_streak"] = 0
+                state_changed = True
+            if state_changed:
                 store.write_state(state)
+            if str(reason).startswith("day_rollover_consolidation"):
+                self._emit_nightly_consolidation_event(store, sim_time, reason)
             return
         streak += 1
         state["consolidation_empty_streak"] = streak
@@ -399,6 +422,32 @@ class PersonMemoryRuntime:
                 state["consolidation_cooldown_until_step"],
             )
         store.write_state(state)
+
+    def _emit_nightly_consolidation_event(
+        self,
+        store: Any,
+        sim_time: datetime | None,
+        reason: str,
+    ) -> None:
+        """Best-effort emit HUMAN nightly_memory_consolidation event when inside an UrbanSim run."""
+        try:
+            run_dir = Path(store.root).resolve().parent.parent
+            events_path = run_dir / "urban_events.jsonl"
+            if not events_path.is_file():
+                return
+            from agentsociety2.contrib.env._urban_events_sink import append_urban_event
+
+            append_urban_event(
+                events_path,
+                stream="HUMAN",
+                agent_id=int(self.agent_id),
+                action="nightly_memory_consolidation",
+                summary=f"Hợp nhất trí nhớ dài hạn ({reason})",
+                sim_time=sim_time,
+                details={"reason": reason},
+            )
+        except Exception:
+            pass
 
     def _validate_finish_memories(self, raw: Any) -> list[dict[str, Any]]:
         """校验 step 模式 ``finish`` 工具内联给出的记忆。

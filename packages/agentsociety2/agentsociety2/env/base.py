@@ -255,6 +255,7 @@ def tool(
                     raise
                 finally:
                     # Record the call history
+                    normalized_kwargs = _normalize_to_kwargs(args, kwargs)
                     if hasattr(self, "_tool_call_history"):
                         call_record = _create_call_record(
                             args,
@@ -265,6 +266,13 @@ def tool(
                             trace_ctx,
                         )
                         self._tool_call_history.append(call_record)
+                    _record_env_tick_call(
+                        self,
+                        tool_name=tool_name,
+                        ok=not exception_occurred,
+                        readonly=readonly,
+                        normalized_kwargs=normalized_kwargs,
+                    )
                 return return_value
 
             wrapped_func = async_wrapper
@@ -288,6 +296,7 @@ def tool(
                     raise
                 finally:
                     # Record the call history
+                    normalized_kwargs = _normalize_to_kwargs(args, kwargs)
                     if hasattr(self, "_tool_call_history"):
                         call_record = _create_call_record(
                             args,
@@ -298,6 +307,13 @@ def tool(
                             trace_ctx,
                         )
                         self._tool_call_history.append(call_record)
+                    _record_env_tick_call(
+                        self,
+                        tool_name=tool_name,
+                        ok=not exception_occurred,
+                        readonly=readonly,
+                        normalized_kwargs=normalized_kwargs,
+                    )
                 return return_value
 
             wrapped_func = sync_wrapper
@@ -309,6 +325,47 @@ def tool(
         return wrapped_func  # type: ignore
 
     return tool_decorator
+
+
+def _record_env_tick_call(
+    module: Any,
+    *,
+    tool_name: str,
+    ok: bool,
+    readonly: bool,
+    normalized_kwargs: dict[str, Any],
+) -> None:
+    """Record one direct @tool invocation under the bound caller agent id (best-effort)."""
+    tick_calls = getattr(module, "_tick_tool_calls", None)
+    if not isinstance(tick_calls, dict):
+        return
+    try:
+        from agentsociety2.env.router_base import get_active_caller_agent_id
+
+        caller_id = get_active_caller_agent_id()
+    except Exception:
+        caller_id = None
+    if caller_id is None:
+        return
+    try:
+        aid = int(caller_id)
+    except (TypeError, ValueError):
+        return
+    args_summary: dict[str, Any] = {}
+    for k, v in (normalized_kwargs or {}).items():
+        if isinstance(v, (str, int, float, bool)) or v is None:
+            args_summary[k] = v if not isinstance(v, str) or len(v) <= 80 else v[:80] + "..."
+    sim_t = getattr(module, "t", None)
+    entry = {
+        "tool": str(tool_name),
+        "ok": bool(ok),
+        "readonly": bool(readonly),
+        "args": args_summary,
+        "sim_time": sim_t.isoformat() if isinstance(sim_t, datetime) else str(sim_t or ""),
+    }
+    buf = tick_calls.setdefault(aid, [])
+    if len(buf) < 50:
+        buf.append(entry)
 
 
 def _serialize_to_literal(value: Any) -> Any:
@@ -332,7 +389,7 @@ def _serialize_to_literal(value: Any) -> Any:
 
 
 class EnvMeta(type):
-    """元类：收集 ``@tool`` 装饰的方法并注册到 ``tool_manager``。"""
+    """元类：收集 ``@tool`` 装饰的方法并注册到 ``tool_manager``（支持 MRO 继承与显式排除）。"""
 
     def __new__(cls, name, bases, namespace, **kwargs):
         new_class = super().__new__(cls, name, bases, namespace, **kwargs)
@@ -340,6 +397,23 @@ class EnvMeta(type):
         registered_tools: dict[str, Any] = {}
         readonly_tools: dict[str, bool] = {}
         tool_kinds: dict[str, str | None] = {}
+
+        # Inherit @tool registrations along MRO (without mutating parent dicts),
+        # honoring `_excluded_inherited_tools` on deprecated compatibility shims.
+        excluded = frozenset(getattr(new_class, "_excluded_inherited_tools", ()) or ())
+        for base in reversed(new_class.__mro__[1:]):
+            base_tools = getattr(base, "_registered_tools", None)
+            if not isinstance(base_tools, dict):
+                continue
+            base_readonly = getattr(base, "_readonly_tools", {}) or {}
+            base_kinds = getattr(base, "_tool_kinds", {}) or {}
+            for tool_key, tool_obj in base_tools.items():
+                if tool_key in excluded:
+                    continue
+                registered_tools[tool_key] = tool_obj
+                readonly_tools[tool_key] = bool(base_readonly.get(tool_key, False))
+                tool_kinds[tool_key] = base_kinds.get(tool_key, None)
+
         for attr_name, attr_value in namespace.items():
             if callable(attr_value) and hasattr(attr_value, "_tool_info"):
                 tool_info = attr_value._tool_info  # type: ignore
@@ -375,6 +449,8 @@ class EnvBase(metaclass=EnvMeta):
     # 声明式状态持久化：子类覆盖以自动创建 replay 表
     _agent_state_columns: ClassVar[list] = []
     _env_state_columns: ClassVar[list] = []
+    # Direct fast-path allowlist: subclasses declare safe internal engine tools for bypass router LLM
+    FASTPATH_ALLOWED_TOOLS: ClassVar[frozenset[str]] = frozenset()
 
     @classmethod
     def is_concurrency_safe(cls) -> bool:
@@ -403,6 +479,7 @@ class EnvBase(metaclass=EnvMeta):
 
         # Initialize tool call history storage
         self._tool_call_history: list[dict[str, Any]] = []
+        self._tick_tool_calls: dict[int, list[dict[str, Any]]] = {}
 
         # Current trace context (set by router before tool execution)
         self._current_trace_context: dict[str, str | None] = {}

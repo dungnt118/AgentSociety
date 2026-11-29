@@ -1,0 +1,47 @@
+{
+  "schema_version": 1,
+  "skills": [
+    {
+      "skill_id": "env:UrbanCommAndIncidentEnv@curiosity-explorer-vn",
+      "name": "Tự khám phá khu đô thị",
+      "description": "Khuyến khích persona có độ cởi mở cao chủ động khám phá các điểm mới trong khu đô thị bằng di chuyển thực tế qua SpatialMovementEngine (không dịch chuyển tức thời).",
+      "requires_software_access": false,
+      "applies_to": {
+        "group_types": ["RESIDENT", "BQL"],
+        "min_openness": 0.65
+      }
+    },
+    {
+      "skill_id": "env:UrbanCommAndIncidentEnv@security-patrol-ops-vn",
+      "name": "Nghiệp vụ Tuần tra An ninh",
+      "description": "Hướng dẫn nhân sự an ninh/bảo vệ đi tuần tra luân phiên các chốt trọng yếu, kiểm soát ra vào và ứng phó sự cố hiện trường.",
+      "requires_software_access": false,
+      "applies_to": {
+        "group_types": ["BQL"],
+        "role_codes": ["SEC_LEAD", "SEC_STAFF", "SECURITY"],
+        "occupation_keywords": ["an ninh", "bảo vệ", "trực chốt", "tuần tra", "security"]
+      }
+    },
+    {
+      "skill_id": "env:UrbanCommAndIncidentEnv@engineering-facility-ops-vn",
+      "name": "Nghiệp vụ Kỹ thuật & Bảo trì Hạ tầng",
+      "description": "Hướng dẫn kỹ thuật viên kiểm tra trạm bơm, tủ điện, thang máy và báo cáo hiện trạng kỹ thuật theo quy trình bảo trì.",
+      "requires_software_access": false,
+      "applies_to": {
+        "group_types": ["BQL"],
+        "role_codes": ["ENG_LEAD", "ENG_STAFF", "TECH_STAFF"],
+        "occupation_keywords": ["kỹ thuật", "bảo trì", "cơ điện", "điện nước", "hạ tầng", "engineer"]
+      }
+    },
+    {
+      "skill_id": "env:UrbanCommAndIncidentEnv@elderly-wellness-care-vn",
+      "name": "Chăm sóc Sức khỏe Người cao tuổi",
+      "description": "Hướng dẫn persona cao tuổi theo dõi thể lực, ăn nghỉ điều độ, tránh quá sức và chủ động gọi hỗ trợ khi sức khỏe suy giảm.",
+      "requires_software_access": false,
+      "applies_to": {
+        "group_types": ["RESIDENT", "BQL"],
+        "min_age": 60
+      }
+    }
+  ]
+}

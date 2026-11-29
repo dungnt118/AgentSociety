@@ -165,6 +165,10 @@ class AgentSociety:
         env_kwargs: dict[str, dict] | None = None,
         router_type: str = "codegen",
         max_cost_usd: float | None = None,
+        agent_failure_policy: str = "fail_fast",
+        max_tick_failure_ratio: float = 0.20,
+        consecutive_failure_ratio: float = 0.10,
+        max_consecutive_degraded_ticks: int = 3,
     ):
         """创建 record-based 仿真编排器。
 
@@ -257,6 +261,16 @@ class AgentSociety:
         self._max_cost_usd: float | None = (
             float(max_cost_usd) if max_cost_usd is not None else None
         )
+        policy_norm = str(agent_failure_policy or "fail_fast").strip().lower()
+        self._agent_failure_policy: str = (
+            policy_norm if policy_norm in ("fail_fast", "degrade") else "fail_fast"
+        )
+        self._max_tick_failure_ratio: float = float(max_tick_failure_ratio)
+        self._consecutive_failure_ratio: float = float(consecutive_failure_ratio)
+        self._max_consecutive_degraded_ticks: int = max(1, int(max_consecutive_degraded_ticks))
+        self._consecutive_degraded_ticks: int = 0
+        self._current_tick_seconds: int = 0
+        self._current_tick_mode: str = "fixed"
         self._pause_reason: str | None = None
 
         # Helper is built lazily on first ask/intervene (it reconstructs agents on demand).
@@ -739,6 +753,10 @@ class AgentSociety:
             "steps_hash": self._steps_hash,
             "router_type": self._router_type,
             "max_cost_usd": self._max_cost_usd,
+            "agent_failure_policy": getattr(self, "_agent_failure_policy", "fail_fast"),
+            "max_tick_failure_ratio": float(getattr(self, "_max_tick_failure_ratio", 0.20)),
+            "consecutive_failure_ratio": float(getattr(self, "_consecutive_failure_ratio", 0.10)),
+            "max_consecutive_degraded_ticks": int(getattr(self, "_max_consecutive_degraded_ticks", 3)),
         }
         atomic_write_text(
             self._run_dir / SOCIETY_JSON,
@@ -766,6 +784,13 @@ class AgentSociety:
                 else completed_step_count
             ),
             "terminated": self._should_terminate,
+            "consecutive_degraded_ticks": int(
+                getattr(self, "_consecutive_degraded_ticks", 0) or 0
+            ),
+            "current_tick_seconds": int(
+                getattr(self, "_current_tick_seconds", 0) or 0
+            ),
+            "tick_mode": str(getattr(self, "_current_tick_mode", "fixed") or "fixed"),
             "pending_update": pending_update,
         }
         atomic_write_text(
@@ -1015,6 +1040,10 @@ class AgentSociety:
             env_kwargs=dict(meta.get("env_kwargs", {})),
             router_type=str(meta.get("router_type") or "codegen"),
             max_cost_usd=meta.get("max_cost_usd"),
+            agent_failure_policy=str(meta.get("agent_failure_policy") or "fail_fast"),
+            max_tick_failure_ratio=float(meta.get("max_tick_failure_ratio", 0.20)),
+            consecutive_failure_ratio=float(meta.get("consecutive_failure_ratio", 0.10)),
+            max_consecutive_degraded_ticks=int(meta.get("max_consecutive_degraded_ticks", 3)),
         )
         llm_stats_path = run_dir / LLM_STATS_JSON
         if llm_stats_path.is_file():
@@ -1050,6 +1079,15 @@ class AgentSociety:
         society._steps_hash = meta.get("steps_hash")
         society._step_count = step_meta["step_count"]
         society._completed_step_count = step_meta["completed_step_count"]
+        society._consecutive_degraded_ticks = int(
+            step_meta.get("consecutive_degraded_ticks", 0) or 0
+        )
+        society._current_tick_seconds = int(
+            step_meta.get("current_tick_seconds", 0) or 0
+        )
+        society._current_tick_mode = str(
+            step_meta.get("tick_mode") or "fixed"
+        )
         # init() 时跳过 agent workspace 创建、profile 重写，以及 SOCIETY.json 覆盖。
         society._agents_created = True
         society._agent_profiles_persisted = True
@@ -1146,31 +1184,242 @@ class AgentSociety:
                         failures.append(f"agent {item.get('id')}: {item.get('error')}")
                         failure_items.append(item)
             if failures:
-                # Persist per-agent failure rows BEFORE raising, so the tick's
-                # RuntimeError (which aborts the run) doesn't erase the record.
+                # Persist per-agent failure rows BEFORE raising or degrading, so
+                # failures are always recorded durably.
                 await self._record_step_failures(
                     self._step_count, self._t, failure_items
                 )
-                preview = "; ".join(failures[:5])
-                more = "" if len(failures) <= 5 else f" (+{len(failures) - 5} more)"
-                raise RuntimeError(
-                    f"Agent step failures ({len(failures)}): {preview}{more}"
-                )
+                if getattr(self, "_agent_failure_policy", "fail_fast") != "degrade":
+                    preview = "; ".join(failures[:5])
+                    more = "" if len(failures) <= 5 else f" (+{len(failures) - 5} more)"
+                    raise RuntimeError(
+                        f"Agent step failures ({len(failures)}): {preview}{more}"
+                    )
+                await self._handle_degraded_tick_failures(tick, failure_items)
+            else:
+                self._consecutive_degraded_ticks = 0
 
+        self._current_tick_seconds = int(tick)
         await self._env_router.step(tick, self._t)
         await self._commit_tick(tick)
 
-    async def run(self, num_steps: int, tick: int):
-        """运行多步仿真。
+    async def _handle_degraded_tick_failures(
+        self, tick: int, failure_items: list[dict[str, Any]]
+    ) -> None:
+        """Persist recovery state + SYSTEM event and enforce degrade auto-PAUSE thresholds (WI-F6)."""
+        failed_ids: set[int] = set()
+        sim_iso = self._t.isoformat() if isinstance(self._t, datetime) else str(self._t)
+        urban_events_file = (
+            self._run_dir / "urban_events.jsonl" if self._run_dir is not None else None
+        )
+        should_emit_urban_event = (
+            urban_events_file is not None
+            and (
+                urban_events_file.exists()
+                or any("Urban" in str(m) for m in self._env_module_types)
+            )
+        )
+        pop_fn = getattr(self._env_router, "pop_agent_tick_tool_log", None)
+        for item in failure_items:
+            raw_aid = item.get("id")
+            try:
+                aid = int(raw_aid) if raw_aid is not None else -1
+            except (TypeError, ValueError):
+                aid = -1
+            err_text = str(item.get("error") or "unknown")
+            completed_tools: list[dict[str, Any]] = []
+            if aid >= 0:
+                failed_ids.add(aid)
+                if callable(pop_fn):
+                    try:
+                        maybe = pop_fn(aid)
+                        if asyncio.iscoroutine(maybe):
+                            completed_tools = await maybe
+                        elif isinstance(maybe, list):
+                            completed_tools = maybe
+                    except Exception:
+                        completed_tools = []
+                ws_dir = self._workspace_for(aid)
+                state_dir = ws_dir / "state"
+                if state_dir.exists() or ws_dir.exists():
+                    state_dir.mkdir(parents=True, exist_ok=True)
+                    fail_payload = {
+                        "step_count": int(self._step_count),
+                        "tick": int(tick),
+                        "sim_time": sim_iso,
+                        "error": err_text,
+                        "state_persisted": bool(item.get("state_persisted", False)),
+                        "completed_tools": list(completed_tools),
+                    }
+                    atomic_write_text(
+                        state_dir / "last_failed_step.json",
+                        json.dumps(fail_payload, ensure_ascii=False, indent=2),
+                    )
+            if should_emit_urban_event and urban_events_file is not None:
+                try:
+                    from agentsociety2.contrib.env._urban_events_sink import (
+                        append_urban_event_async,
+                    )
 
-        :param num_steps: 运行步数上限。
-        :param tick: 每步时间跨度（秒）。
-        """
-        for _ in range(num_steps):
+                    await append_urban_event_async(
+                        urban_events_file,
+                        stream="SYSTEM",
+                        agent_id=aid if aid >= 0 else None,
+                        action="step_failed",
+                        summary=err_text[:400],
+                        sim_time=self._t,
+                        details={
+                            "tick": int(self._step_count),
+                            "completed_tools": [
+                                t.get("tool") for t in completed_tools if isinstance(t, dict)
+                            ],
+                        },
+                        ok=False,
+                    )
+                except Exception:
+                    logger.debug("Failed to emit step_failed urban event", exc_info=True)
+
+        total_agents = max(1, len(self._agent_ids))
+        failed_count = len(failed_ids) if failed_ids else len(failure_items)
+        fail_ratio = float(failed_count) / float(total_agents)
+        consecutive_ratio = float(getattr(self, "_consecutive_failure_ratio", 0.10))
+        max_tick_ratio = float(getattr(self, "_max_tick_failure_ratio", 0.20))
+        max_consecutive = int(getattr(self, "_max_consecutive_degraded_ticks", 3))
+        if fail_ratio > consecutive_ratio:
+            self._consecutive_degraded_ticks = (
+                int(getattr(self, "_consecutive_degraded_ticks", 0) or 0) + 1
+            )
+        else:
+            self._consecutive_degraded_ticks = 0
+
+        if fail_ratio > max_tick_ratio:
+            self._should_terminate = True
+            self._pause_reason = (
+                f"degrade_tick_failure_ratio_exceeded "
+                f"({failed_count}/{total_agents} = {fail_ratio:.1%} > "
+                f"{max_tick_ratio:.0%})"
+            )
+            logger.error("Auto-PAUSING simulation: %s", self._pause_reason)
+        elif self._consecutive_degraded_ticks >= max_consecutive:
+            self._should_terminate = True
+            self._pause_reason = (
+                f"degrade_consecutive_failures_exceeded "
+                f"({self._consecutive_degraded_ticks} ticks > "
+                f"{consecutive_ratio:.0%})"
+            )
+            logger.error("Auto-PAUSING simulation: %s", self._pause_reason)
+
+    @staticmethod
+    def _align_dt(target: datetime, ref: datetime) -> datetime:
+        if ref.tzinfo is not None and target.tzinfo is None:
+            return target.replace(tzinfo=ref.tzinfo)
+        if ref.tzinfo is None and target.tzinfo is not None:
+            return target.replace(tzinfo=None)
+        return target
+
+    def resolve_next_tick(
+        self,
+        default_tick: int,
+        *,
+        adaptive_tick: bool = False,
+        day_tick_seconds: int = 300,
+        night_tick_seconds: int = 1800,
+        event_tick_seconds: int = 120,
+        night_start_hour: int = 22,
+        night_end_hour: int = 6,
+        end_sim_time: datetime | None = None,
+    ) -> tuple[int, str]:
+        """Compute next tick duration (seconds) & mode without disturbing fixed-tick defaults."""
+        if not adaptive_tick:
+            chosen = max(1, int(default_tick))
+            mode = "fixed"
+        elif (
+            self._run_dir is not None
+            and (self._run_dir / "ACTIVE_EVENT_TICK").is_file()
+        ):
+            chosen = max(1, int(event_tick_seconds))
+            mode = "event_crisis"
+        else:
+            h = self._t.hour
+            is_night = (
+                (h >= night_start_hour or h < night_end_hour)
+                if night_start_hour > night_end_hour
+                else (night_start_hour <= h < night_end_hour)
+            )
+            if is_night:
+                chosen = max(1, int(night_tick_seconds))
+                mode = "night_sleep"
+                wake_dt = self._t.replace(hour=night_end_hour, minute=0, second=0, microsecond=0)
+                if wake_dt <= self._t:
+                    wake_dt += timedelta(days=1)
+                secs_to_wake = int((wake_dt - self._t).total_seconds())
+                if 0 < secs_to_wake < chosen:
+                    chosen = max(60, secs_to_wake)
+            else:
+                chosen = max(1, int(day_tick_seconds))
+                mode = "day"
+                night_dt = self._t.replace(hour=night_start_hour, minute=0, second=0, microsecond=0)
+                if night_dt > self._t:
+                    secs_to_night = int((night_dt - self._t).total_seconds())
+                    if 0 < secs_to_night < chosen:
+                        chosen = max(60, secs_to_night)
+
+        if end_sim_time is not None:
+            aligned_end = self._align_dt(end_sim_time, self._t)
+            rem = int((aligned_end - self._t).total_seconds())
+            if rem > 0 and chosen > rem:
+                chosen = max(1, rem)
+        return chosen, mode
+
+    async def run(
+        self,
+        num_steps: int | None = None,
+        tick: int = 1,
+        *,
+        adaptive_tick: bool = False,
+        day_tick_seconds: int = 300,
+        night_tick_seconds: int = 1800,
+        event_tick_seconds: int = 120,
+        night_start_hour: int = 22,
+        night_end_hour: int = 6,
+        end_sim_time: datetime | None = None,
+        max_steps: int | None = None,
+    ):
+        """运行多步仿真（支持固定 tick 步数，以及可选的自适应 tick / sim-time 截止）。"""
+        if not adaptive_tick and end_sim_time is None:
+            steps_limit = int(num_steps or 0)
+            for _ in range(steps_limit):
+                if self._check_pause_flag():
+                    break
+                await self.step(tick)
+                if self._check_pause_flag():
+                    break
+            return
+
+        limit_steps = max_steps or num_steps or 5000
+        aligned_end = self._align_dt(end_sim_time, self._t) if end_sim_time is not None else None
+        executed = 0
+        while executed < limit_steps:
             if self._check_pause_flag():
                 break
-            await self.step(tick)
+            if aligned_end is not None and self._t >= aligned_end:
+                break
+            step_tick, step_mode = self.resolve_next_tick(
+                tick,
+                adaptive_tick=adaptive_tick,
+                day_tick_seconds=day_tick_seconds,
+                night_tick_seconds=night_tick_seconds,
+                event_tick_seconds=event_tick_seconds,
+                night_start_hour=night_start_hour,
+                night_end_hour=night_end_hour,
+                end_sim_time=aligned_end,
+            )
+            self._current_tick_mode = step_mode
+            await self.step(step_tick)
+            executed += 1
             if self._check_pause_flag():
+                break
+            if aligned_end is not None and self._t >= aligned_end:
                 break
 
     @staticmethod

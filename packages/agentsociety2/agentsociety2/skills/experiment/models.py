@@ -14,6 +14,7 @@ AGENT_CONFIG_KEYS: frozenset[str] = frozenset(
         "max_react_turns",
         "enable_memory",
         "enable_todo_list",
+        "initial_todos",
         "idle_skip_enabled",
         "require_pre_action_thought",
         "disabled_skill_ids",

@@ -2,6 +2,7 @@ import {
     ApiOutlined,
     CaretRightOutlined,
     DeleteOutlined,
+    ExperimentOutlined,
     EyeOutlined,
     PauseOutlined,
     PlusOutlined,
@@ -9,6 +10,8 @@ import {
     ReloadOutlined,
     SaveOutlined,
     TeamOutlined,
+    ThunderboltOutlined,
+    VideoCameraOutlined,
 } from "@ant-design/icons";
 import {
     Alert,
@@ -45,6 +48,7 @@ import {
     UrbanSimProjectSummary,
     UrbanSimRun,
     UrbanSimZone,
+    WebAppPresetKey,
 } from "../../services/urbanSimApi";
 import { UrbanZoneMap } from "./components/UrbanZoneMap";
 import { RubricJsonEditor } from "./components/RubricJsonEditor";
@@ -85,6 +89,7 @@ interface NewProjectValues {
     slug: string;
     name: string;
     description?: string;
+    web_app_preset?: WebAppPresetKey;
     default_portal_url: string;
     seed_mulberrylane_template: boolean;
     enable_sociological_debrief?: boolean;
@@ -535,6 +540,16 @@ export default function UrbanSimConsolePage() {
                     >
                         Live Monitor
                     </Button>
+                    {rec.step_count > 0 && (
+                        <Button
+                            size="small"
+                            data-testid={`run-replay-btn-${rec.id}`}
+                            icon={<VideoCameraOutlined />}
+                            onClick={() => navigate(`/urban-sim/${selectedId}/runs/${rec.id}/monitor?tab=replay`)}
+                        >
+                            Xem lại
+                        </Button>
+                    )}
                     {["PAUSED", "FAILED", "COMPLETED_WITH_ERRORS"].includes(rec.status) && !isLatestActive && (
                         <Button
                             size="small"
@@ -603,7 +618,9 @@ export default function UrbanSimConsolePage() {
                                         {selectedProject.stats.bql_count} BQL · {selectedProject.stats.resident_count} Cư dân
                                     </div>
                                     <Tag color="blue" style={{ marginTop: 6 }} icon={<TeamOutlined />}>
-                                        Tài khoản QLTN: {selectedProject.stats.bql_credentials_configured}/{selectedProject.stats.bql_count}
+                                        {selectedProject.web_app_profile?.enabled === false
+                                            ? "Không dùng Web App"
+                                            : `Tài khoản ${selectedProject.web_app_profile?.app_name || "Web"}: ${selectedProject.stats.bql_credentials_configured}/${selectedProject.stats.bql_count}`}
                                     </Tag>
                                 </Card>
                             </Col>
@@ -726,11 +743,31 @@ export default function UrbanSimConsolePage() {
                                         Mở Live Monitor (Run #{latestRun.run_number})
                                     </Button>
                                 )}
+                                {latestRun && latestRun.step_count > 0 && (
+                                    <Button
+                                        type="default"
+                                        icon={<VideoCameraOutlined />}
+                                        onClick={() =>
+                                            navigate(`/urban-sim/${selectedId}/runs/${latestRun.id}/monitor?tab=replay`)
+                                        }
+                                    >
+                                        Xem lại Video (Run #{latestRun.run_number})
+                                    </Button>
+                                )}
                                 <Button icon={<TeamOutlined />} onClick={() => navigate(`/urban-sim/${selectedId}/personas`)}>
-                                    Quản lý 21 Persona
+                                    Quản lý Persona ({selectedProject.stats.total_personas ?? (selectedProject.stats.bql_count + selectedProject.stats.resident_count)})
                                 </Button>
                                 <Button icon={<ApiOutlined />} onClick={() => navigate(`/urban-sim/${selectedId}/atlas`)}>
                                     EvidenceAtlas & Guardrail
+                                </Button>
+                                <Button icon={<ApiOutlined />} onClick={() => navigate(`/urban-sim/${selectedId}/connectors`)}>
+                                    Kết nối Bên ngoài
+                                </Button>
+                                <Button icon={<ThunderboltOutlined />} onClick={() => navigate(`/urban-sim/${selectedId}/events`)}>
+                                    Event Studio (Sự kiện)
+                                </Button>
+                                <Button icon={<ExperimentOutlined />} onClick={() => navigate(`/urban-sim/${selectedId}/experiments`)}>
+                                    Phòng thí nghiệm (A/B)
                                 </Button>
                             </Space>
                         </Card>
@@ -751,11 +788,10 @@ export default function UrbanSimConsolePage() {
                                     <Col xs={24} md={12}>
                                         <Form.Item
                                             name="default_portal_url"
-                                            label="URL Cổng QLTN mặc định"
-                                            rules={[{ required: true, message: "Nhập URL phần mềm QLTN" }]}
-                                            extra="Link đăng nhập phần mềm QLTN dùng chung cho nhóm BQL (trừ nhân sự cấu hình link riêng)."
+                                            label="URL Ứng dụng Web mặc định"
+                                            extra="Link ứng dụng Web mặc định cho dự án (có thể để trống nếu tắt Web App hoặc chỉ dùng giao tiếp tác nhân)."
                                         >
-                                            <Input placeholder="vd: https://mulberrylane.sandbox.demego.vn" />
+                                            <Input placeholder="vd: https://app.example.com (hoặc để trống nếu no_web_app)" />
                                         </Form.Item>
                                     </Col>
                                     <Col xs={24} sm={12} md={6}>
@@ -1133,19 +1169,32 @@ export default function UrbanSimConsolePage() {
                     form={createForm}
                     layout="vertical"
                     initialValues={{
-                        default_portal_url: "https://mulberrylane.sandbox.demego.vn",
-                        seed_mulberrylane_template: true,
+                        web_app_preset: "generic_web_app",
+                        default_portal_url: "",
+                        seed_mulberrylane_template: false,
                         enable_sociological_debrief: true,
+                    }}
+                    onValuesChange={(changed) => {
+                        if (changed.web_app_preset === "demego_qltn_pilot") {
+                            createForm.setFieldsValue({
+                                default_portal_url: "https://mulberrylane.sandbox.demego.vn",
+                                seed_mulberrylane_template: true,
+                            });
+                        } else if (changed.web_app_preset === "no_web_app") {
+                            createForm.setFieldsValue({
+                                default_portal_url: "",
+                            });
+                        }
                     }}
                     onFinish={handleCreateProject}
                 >
                     <Form.Item
                         name="slug"
                         label="Mã định danh (slug)"
-                        rules={[{ required: true, message: "Nhập slug không dấu (vd: royal-city)" }]}
+                        rules={[{ required: true, message: "Nhập slug không dấu (vd: phong-kham-noi-khu)" }]}
                         extra="Dùng làm mã định danh duy nhất trên URL và thư mục lưu trữ (chỉ gồm chữ thường, số, dấu gạch ngang)."
                     >
-                        <Input placeholder="vd: khu-do-thi-royal-city" />
+                        <Input placeholder="vd: du-an-nghien-cuu-01" />
                     </Form.Item>
                     <Form.Item
                         name="name"
@@ -1153,13 +1202,26 @@ export default function UrbanSimConsolePage() {
                         rules={[{ required: true, message: "Nhập tên dự án" }]}
                         extra="Tên đầy đủ dễ nhận biết khi chuyển đổi giữa nhiều dự án mô phỏng."
                     >
-                        <Input placeholder="vd: Chung cư Royal City — Kiểm thử BQL mới" />
+                        <Input placeholder="vd: Mô phỏng Vận hành Hệ thống CRM / Phòng khám" />
+                    </Form.Item>
+                    <Form.Item
+                        name="web_app_preset"
+                        label="Chế độ Ứng dụng Web (Preset)"
+                        extra="Tự chọn loại ứng dụng web tác nhân sẽ tương tác, hoặc tắt hoàn toàn trình duyệt."
+                    >
+                        <Select
+                            options={[
+                                { value: "generic_web_app", label: "Web App Tổng quát (Tự cấu hình URL & Auth bất kỳ)" },
+                                { value: "no_web_app", label: "Không dùng Web App (Chỉ mô phỏng xã hội & kênh API/giao tiếp)" },
+                                { value: "demego_qltn_pilot", label: "Thí điểm Demego QLTN (MulberryLane Pilot)" },
+                            ]}
+                        />
                     </Form.Item>
                     <Form.Item
                         name="description"
                         label={
                             <Space wrap size={6}>
-                                <span>Bối cảnh &amp; Thực trạng Khu đô thị (Scenario Brief)</span>
+                                <span>Bối cảnh &amp; Thực trạng Dự án (Scenario Brief)</span>
                                 <Tag color="green" style={{ margin: 0 }}>Nạp vào Agent</Tag>
                                 <Button
                                     size="small"
@@ -1170,7 +1232,7 @@ export default function UrbanSimConsolePage() {
                                 </Button>
                             </Space>
                         }
-                        extra="Ghi rõ thực trạng khu đô thị, các nhóm vấn đề nổi cộm và đầu việc tài chính/vận hành để Agent nhận thức bối cảnh thực tế."
+                        extra="Ghi rõ thực trạng bối cảnh, các nhóm vấn đề nổi cộm và đầu việc để Agent nhận thức chính xác."
                     >
                         <MarkdownRichTextEditor
                             minRows={4}
@@ -1179,18 +1241,24 @@ export default function UrbanSimConsolePage() {
                             allowFullscreen={false}
                         />
                     </Form.Item>
-                    <Form.Item
-                        name="default_portal_url"
-                        label="URL phần mềm QLTN mặc định"
-                        extra="Địa chỉ trang web QLTN sandbox mà các tác nhân BQL sẽ đăng nhập để thao tác."
-                    >
-                        <Input placeholder="vd: https://mulberrylane.sandbox.demego.vn" />
+                    <Form.Item noStyle shouldUpdate={(prev, cur) => prev.web_app_preset !== cur.web_app_preset}>
+                        {({ getFieldValue }) =>
+                            getFieldValue("web_app_preset") === "no_web_app" ? null : (
+                                <Form.Item
+                                    name="default_portal_url"
+                                    label="URL Ứng dụng Web mặc định (không bắt buộc nếu cấu hình sau tại /connectors)"
+                                    extra="Địa chỉ trang web đích mà các tác nhân có quyền phần mềm sẽ truy cập."
+                                >
+                                    <Input placeholder="vd: https://app.example.com" />
+                                </Form.Item>
+                            )
+                        }
                     </Form.Item>
                     <Form.Item
                         name="seed_mulberrylane_template"
-                        label="Nạp sẵn khung Nhân sự mẫu (12 BQL gồm Kế toán Công nợ + 10 Cư dân) & 9 Khu vực MulberryLane"
+                        label="Nạp kèm bộ Nhân sự & Bản đồ mẫu (Thí điểm MulberryLane)"
                         valuePropName="checked"
-                        extra="Bật để tạo sẵn 12 nhân sự BQL + 10 cư dân và sơ đồ 9 khu vực mẫu, giúp chạy thử ngay."
+                        extra="Tùy chọn tiện ích: bật nếu muốn sinh nhanh 22 nhân sự & 9 khu vực mẫu để thử nghiệm ngay."
                     >
                         <Switch />
                     </Form.Item>

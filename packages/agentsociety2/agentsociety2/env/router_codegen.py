@@ -2259,6 +2259,9 @@ class CodeGenRouter(RouterBase):
         self._code_format = code_format
         self._max_body_code_lines = max_body_code_lines
 
+        # Enforce zero tool name collisions across composed env modules (WI-F7)
+        self.validate_unique_tool_names(self.env_modules)
+
         # Collect all tools info once and populate _tools_pyi_dict
         self._populate_tools_pyi_dict()
 
@@ -2439,14 +2442,26 @@ class CodeGenRouter(RouterBase):
         status = "ok"
         error_text = ""
         try:
-            stages: list[PipelineStage] = [
-                InitStage(),
-                CodeStage(),  # 代码获取 + 验证 + 执行
-                SummaryStage(),
-                ObserveFinalStage(),  # 无论是否 early_return，最后统一交给 observer 记录
-            ]
-            for stage in stages:
-                context = await stage.process(context, self)
+            fast_hit, fast_ctx, fast_ans = await self._try_direct_tool_call(
+                ctx,
+                instruction,
+                readonly,
+                trace_id=trace_id,
+                parent_span_id=parent_span_id,
+            )
+            if fast_hit:
+                context.results = fast_ctx
+                context.final_answer = fast_ans
+                context.early_return = (fast_ctx, fast_ans)
+            else:
+                stages: list[PipelineStage] = [
+                    InitStage(),
+                    CodeStage(),  # 代码获取 + 验证 + 执行
+                    SummaryStage(),
+                    ObserveFinalStage(),  # 无论是否 early_return，最后统一交给 observer 记录
+                ]
+                for stage in stages:
+                    context = await stage.process(context, self)
         except Exception as exc:
             status = "error"
             error_text = str(exc)

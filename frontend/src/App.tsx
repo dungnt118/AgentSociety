@@ -29,6 +29,9 @@ const Skills = lazy(() => import('./pages/Skills'))
 const UrbanSimConsolePage = lazy(() => import('./pages/UrbanSim'))
 const UrbanSimPersonaMatrixPage = lazy(() => import('./pages/UrbanSim/PersonaMatrixPage'))
 const UrbanSimAtlasConfigPage = lazy(() => import('./pages/UrbanSim/AtlasConfigPage'))
+const UrbanSimConnectorsPage = lazy(() => import('./pages/UrbanSim/ConnectorsPage'))
+const UrbanSimEventStudioPage = lazy(() => import('./pages/UrbanSim/EventStudioPage'))
+const UrbanSimExperimentLabPage = lazy(() => import('./pages/UrbanSim/ExperimentLabPage'))
 const UrbanSimRunMonitorPage = lazy(() => import('./pages/UrbanSim/RunMonitorPage'))
 const SystemBackupPage = lazy(() => import('./pages/SystemBackup'))
 
@@ -195,6 +198,30 @@ const router = createBrowserRouter([
         element: (
             authProvider(
                 <RootLayout selectedKey='/urban-sim'>{withSuspense(<UrbanSimAtlasConfigPage />)}</RootLayout>
+            )
+        ),
+    },
+    {
+        path: "/urban-sim/:projectId/connectors",
+        element: (
+            authProvider(
+                <RootLayout selectedKey='/urban-sim'>{withSuspense(<UrbanSimConnectorsPage />)}</RootLayout>
+            )
+        ),
+    },
+    {
+        path: "/urban-sim/:projectId/events",
+        element: (
+            authProvider(
+                <RootLayout selectedKey='/urban-sim'>{withSuspense(<UrbanSimEventStudioPage />)}</RootLayout>
+            )
+        ),
+    },
+    {
+        path: "/urban-sim/:projectId/experiments",
+        element: (
+            authProvider(
+                <RootLayout selectedKey='/urban-sim'>{withSuspense(<UrbanSimExperimentLabPage />)}</RootLayout>
             )
         ),
     },

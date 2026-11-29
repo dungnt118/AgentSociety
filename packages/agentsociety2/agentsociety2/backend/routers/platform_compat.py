@@ -760,6 +760,7 @@ async def list_agent_blocks():
     return {
         "data": [
             "UrbanCommIncidentEnv",
+            "WebAppBrowserEnv",
             "DemegoWebPortalEnv",
             "EvidenceAtlasSupportEnv",
             "DailyGuidanceSkill",
@@ -769,16 +770,16 @@ async def list_agent_blocks():
 
 @router.get("/block-param/{block_type}")
 async def get_block_param(block_type: str):
-    if block_type == "DemegoWebPortalEnv":
+    if block_type in {"WebAppBrowserEnv", "DemegoWebPortalEnv"}:
         params = [
             {
                 "name": "guardrail_mode",
                 "type": "select",
-                "description": "Chế độ bảo vệ thao tác ghi trên cổng QLTN",
+                "description": "Chế độ bảo vệ thao tác ghi trên Ứng dụng Web",
                 "default": "SAFE_WRITE",
                 "required": False,
                 "options": [
-                    {"label": "SAFE_WRITE (tiền tố [SIM-BQL])", "value": "SAFE_WRITE"},
+                    {"label": "SAFE_WRITE (tiền tố an toàn)", "value": "SAFE_WRITE"},
                     {"label": "READ_ONLY", "value": "READ_ONLY"},
                     {"label": "FULL_RBAC", "value": "FULL_RBAC"},
                 ],

@@ -205,9 +205,23 @@ async def _step_agent_batch_async(
     # is still gated by the dispatcher's semaphore; per-agent workspaces and the
     # injected service_proxy are concurrency-safe, so there is no shared mutable
     # state to protect. gather() preserves input order in the returned list.
-    results = await asyncio.gather(
-        *[_step_one(aid) for aid in agent_ids], return_exceptions=True
+    _replay_mode = os.getenv("AGENTSOCIETY_LLM_REPLAY_MODE", "off").strip().lower()
+    _det_order = (
+        _replay_mode in {"record", "replay_strict"}
+        or os.getenv("AGENTSOCIETY_DETERMINISTIC_STEP_ORDER", "").strip().lower()
+        in {"1", "true", "yes"}
     )
+    if _det_order:
+        results = []
+        for aid in agent_ids:
+            try:
+                results.append(await _step_one(aid))
+            except BaseException as exc:
+                results.append(exc)
+    else:
+        results = await asyncio.gather(
+            *[_step_one(aid) for aid in agent_ids], return_exceptions=True
+        )
     normalized: list[dict] = []
     for aid, result in zip(agent_ids, results, strict=True):
         if isinstance(result, BaseException):

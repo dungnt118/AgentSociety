@@ -176,6 +176,9 @@ def get_env_router_actor_class(max_concurrency: int = 1) -> Any:
         async def step(self, tick: int, t: datetime) -> None:
             await self._router.step(tick, t)
 
+        async def pop_agent_tick_tool_log(self, agent_id: int) -> list[dict[str, Any]]:
+            return self._router.pop_agent_tick_tool_log(int(agent_id))
+
         async def close(self) -> None:
             await self._router.close()
 

@@ -732,6 +732,16 @@ class ExperimentRunner:
                     env_kwargs=env_kwargs,
                     router_type=effective_router_type,
                     max_cost_usd=effective_max_cost_usd,
+                    agent_failure_policy=getattr(config, "agent_failure_policy", "fail_fast"),
+                    max_tick_failure_ratio=float(
+                        getattr(config, "max_tick_failure_ratio", 0.20)
+                    ),
+                    consecutive_failure_ratio=float(
+                        getattr(config, "consecutive_failure_ratio", 0.10)
+                    ),
+                    max_consecutive_degraded_ticks=int(
+                        getattr(config, "max_consecutive_degraded_ticks", 3)
+                    ),
                 )
             # fresh 路径记录 steps_hash（resume 路径已由 from_workspace 从 checkpoint 还原）。
             self.society._steps_hash = steps_hash
@@ -799,21 +809,40 @@ class ExperimentRunner:
 
                 try:
                     if isinstance(step, RunStep):
-                        # resume：本 RunStep 可能已部分完成，用仿真 tick 游标算剩余。
-                        remaining = step.num_steps - sim_step_cursor
-                        sim_step_cursor = max(0, sim_step_cursor - step.num_steps)
-                        if remaining <= 0:
-                            logger.info(
-                                "Skipping RunStep %d (%d steps already completed)",
-                                step_idx,
-                                step.num_steps,
-                            )
-                            self.society.mark_step_completed(step_idx)
-                            continue
-
-                        logger.info(
-                            f"Running {remaining}/{step.num_steps} steps with tick={step.tick}"
+                        aligned_end = (
+                            self.society._align_dt(step.end_sim_time, self.society.current_time)
+                            if step.end_sim_time is not None
+                            else None
                         )
+                        if aligned_end is not None:
+                            if self.society.current_time >= aligned_end:
+                                logger.info(
+                                    "Skipping RunStep %d (sim_time %s >= end_sim_time %s)",
+                                    step_idx,
+                                    self.society.current_time.isoformat(),
+                                    aligned_end.isoformat(),
+                                )
+                                self.society.mark_step_completed(step_idx)
+                                continue
+                            remaining = step.num_steps
+                            logger.info(
+                                f"Running adaptive/sim-time loop until {aligned_end.isoformat()} (mode adaptive={step.adaptive_tick})"
+                            )
+                        else:
+                            total_steps_req = int(step.num_steps or 0)
+                            remaining = total_steps_req - sim_step_cursor
+                            sim_step_cursor = max(0, sim_step_cursor - total_steps_req)
+                            if remaining <= 0:
+                                logger.info(
+                                    "Skipping RunStep %d (%d steps already completed)",
+                                    step_idx,
+                                    total_steps_req,
+                                )
+                                self.society.mark_step_completed(step_idx)
+                                continue
+                            logger.info(
+                                f"Running {remaining}/{total_steps_req} steps with tick={step.tick} (adaptive={step.adaptive_tick})"
+                            )
 
                         # 创建定期更新进度的任务
                         async def update_progress_periodically():
@@ -826,7 +855,18 @@ class ExperimentRunner:
                             update_progress_periodically()
                         )
                         try:
-                            await self.society.run(num_steps=remaining, tick=step.tick)
+                            await self.society.run(
+                                num_steps=remaining,
+                                tick=step.tick,
+                                adaptive_tick=step.adaptive_tick,
+                                day_tick_seconds=step.day_tick_seconds,
+                                night_tick_seconds=step.night_tick_seconds,
+                                event_tick_seconds=step.event_tick_seconds,
+                                night_start_hour=step.night_start_hour,
+                                night_end_hour=step.night_end_hour,
+                                end_sim_time=step.end_sim_time,
+                                max_steps=step.max_steps,
+                            )
                         finally:
                             progress_task.cancel()
                             try:
@@ -961,6 +1001,17 @@ class ExperimentRunner:
             )
             self._log_llm_stats()
             step_failure_count = self.society._step_failure_count
+        except SystemExit as exc:
+            if exc.code not in (None, 0):
+                err_msg = (
+                    str(exc.code)
+                    if isinstance(exc.code, str)
+                    else f"SystemExit({exc.code})"
+                )
+                logger.error("Experiment aborted: %s", err_msg)
+                if owns_status or not self.pid_file.exists():
+                    self._update_pid_file("failed", error=err_msg)
+            raise
         except (Exception, asyncio.CancelledError) as exc:
             logger.error("Experiment failed: %s", exc, exc_info=True)
             # Publish failure before any diagnostic request to a stuck actor.

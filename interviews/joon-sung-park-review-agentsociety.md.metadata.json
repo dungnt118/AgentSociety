@@ -1,0 +1,5 @@
+{
+  "summary":  "Báo cáo toàn diện phân tích nền tảng AgentSociety từ góc nhìn Joon Sung Park (CEO Simile, TS Stanford). Bao gồm: (1) 5 điểm mạnh đã có, (2) 7 vết nứt kết cấu chi tiết — thiếu chiều sâu persona, không đo say-do gap, thiếu thước đo khoa học, dùng cùng 1 LLM cho mọi việc, không kiểm toán méo mó, thời gian tuyến tính, không có ablation study infra, (3) Lộ trình 4 pha từ 'Vẽ Chân Dung' đến 'CERN Mã Nguồn Mở cho Mô Phỏng Xã Hội' với KPI cụ thể cho từng pha, (4) Khai báo trung thực về những điều chưa chắc chắn.",
+  "updatedAt":  "2026-11-29T01:18:46.338352200Z",
+  "userFacing":  true
+}

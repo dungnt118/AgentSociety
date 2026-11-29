@@ -1,0 +1,1186 @@
+"""Cinema Replay Playback Compiler & Bounded LRU Cache (Phase 1+2, FND-01..05, FND-09, FND-11)."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import threading
+from collections import OrderedDict
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit, urlunsplit
+
+from fastapi import HTTPException
+
+from agentsociety2.backend.path_security import resolve_urban_sim_screenshot
+from agentsociety2.backend.services.urban_sim.timeline import classify_screenshot_file
+from agentsociety2.backend.services.urban_sim.web_app_presets import resolve_project_web_app_profile
+from agentsociety2.backend.services.urban_sim.world_events import (
+    DEFAULT_EVENT_TEMPLATES,
+    _phase_at_offset,
+    aggregate_zone_hazards,
+    expand_schedules_deterministic,
+)
+
+_MAX_CACHE_ENTRIES = 12
+_MAX_MOVEMENT_SEGMENTS = 20_000
+_CACHE_LOCK = threading.Lock()
+_PLAYBACK_CACHE: OrderedDict[tuple[str, int], tuple[tuple[Any, ...], dict[str, Any]]] = OrderedDict()
+_INFLIGHT_GUARD = threading.Lock()
+_INFLIGHT_LOCKS: dict[str, threading.Lock] = {}
+
+_MOVEMENT_ACTIONS: frozenset[str] = frozenset(
+    {"move_to_checkpoint", "move_to_zone", "explore_curious_location"}
+)
+_WORLD_ACTIVE_ACTIONS: frozenset[str] = frozenset(
+    {"world_event_started", "world_event_injected"}
+)
+_REDACTED_SUMMARY_LEN = 280
+
+
+def _lock_for_run_dir(resolved_dir: str) -> threading.Lock:
+    with _INFLIGHT_GUARD:
+        lk = _INFLIGHT_LOCKS.get(resolved_dir)
+        if lk is None:
+            lk = threading.Lock()
+            _INFLIGHT_LOCKS[resolved_dir] = lk
+        return lk
+
+
+def evict_playback_cache(run_dir: Path | str) -> None:
+    """Evict all cached playback payloads for ``run_dir`` across every ``max_events`` variant (OBS-02)."""
+    resolved = str(Path(run_dir).resolve())
+    with _CACHE_LOCK:
+        stale_keys = [k for k in _PLAYBACK_CACHE if k[0] == resolved]
+        for k in stale_keys:
+            _PLAYBACK_CACHE.pop(k, None)
+    with _INFLIGHT_GUARD:
+        lk = _INFLIGHT_LOCKS.get(resolved)
+        if lk is not None and not lk.locked():
+            _INFLIGHT_LOCKS.pop(resolved, None)
+
+
+def _safe_read_json(path: Path) -> Any:
+    if not path.is_file():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def _parse_iso_ms(raw: Any) -> tuple[int | None, int | None]:
+    """Parse ISO-8601 timestamp into ``(utc_epoch_ms, tz_offset_minutes)`` without shifting naive dates."""
+    text = str(raw or "").strip()
+    if not text:
+        return None, None
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None, None
+    offset_min: int | None = None
+    if dt.tzinfo is not None:
+        off = dt.utcoffset()
+        if off is not None:
+            offset_min = int(round(off.total_seconds() / 60.0))
+        epoch_ms = int(round(dt.timestamp() * 1000))
+    else:
+        epoch_ms = int(round(dt.replace(tzinfo=timezone.utc).timestamp() * 1000))
+    return epoch_ms, offset_min
+
+
+def _strip_url_query(raw_url: Any) -> str | None:
+    text = str(raw_url or "").strip()
+    if not text:
+        return None
+    if text.startswith("/"):
+        return text.split("?", 1)[0].split("#", 1)[0]
+    try:
+        parts = urlsplit(text)
+        if parts.scheme and parts.netloc:
+            return urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+    except ValueError:
+        pass
+    return text.split("?", 1)[0]
+
+
+def _truncate_text(raw: Any, limit: int = _REDACTED_SUMMARY_LEN) -> str:
+    txt = str(raw or "").strip()
+    if not txt:
+        return ""
+    txt = re.sub(r"([?&](?:token|api[_-]?key|secret|password|auth|code)=)[^&\s]+", r"\1<REDACTED>", txt, flags=re.IGNORECASE)
+    if len(txt) <= limit:
+        return txt
+    return txt[: limit - 1].rstrip() + "…"
+
+
+def _replay_dir_signature(run_dir: Path) -> tuple[int, int]:
+    rdir = run_dir / "replay"
+    if not rdir.is_dir():
+        return 0, 0
+    count = 0
+    max_mtime = 0
+    try:
+        with os.scandir(rdir) as it:
+            for ent in it:
+                if ent.name.endswith(".jsonl") and ent.is_file():
+                    count += 1
+                    st = ent.stat()
+                    if st.st_mtime_ns > max_mtime:
+                        max_mtime = st.st_mtime_ns
+    except OSError:
+        return 0, 0
+    return max_mtime, count
+
+
+def _scan_replay_table(replay_dir: Path, prefix: str) -> list[dict[str, Any]]:
+    if not replay_dir.is_dir():
+        return []
+    files: list[Path] = []
+    try:
+        with os.scandir(replay_dir) as it:
+            for ent in it:
+                if ent.name.startswith(prefix) and ent.name.endswith(".jsonl") and ent.is_file():
+                    files.append(Path(ent.path))
+    except OSError:
+        return []
+    files.sort(key=lambda p: p.name)
+    rows: list[dict[str, Any]] = []
+    for fp in files:
+        try:
+            with fp.open("r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    s = line.strip()
+                    if not s:
+                        continue
+                    try:
+                        obj = json.loads(s)
+                    except ValueError:
+                        continue
+                    if isinstance(obj, dict):
+                        rows.append(obj)
+        except OSError:
+            continue
+    return rows
+
+
+def _stream_urban_events(events_path: Path) -> list[dict[str, Any]]:
+    """Stream-read ``urban_events.jsonl`` line by line, skipping any incomplete trailing line."""
+    if not events_path.is_file():
+        return []
+    out: list[dict[str, Any]] = []
+    try:
+        with events_path.open("rb") as fh:
+            for raw_line in fh:
+                if not raw_line.endswith(b"\n"):
+                    continue
+                text = raw_line.decode("utf-8", errors="replace").strip()
+                if not text:
+                    continue
+                try:
+                    ev = json.loads(text)
+                except ValueError:
+                    continue
+                if isinstance(ev, dict):
+                    out.append(ev)
+    except OSError:
+        return []
+    out.sort(key=lambda e: int(e.get("seq") or 0))
+    return out
+
+
+def _zone_center_map(zones: list[dict[str, Any]]) -> dict[str, tuple[float, float]]:
+    centers: dict[str, tuple[float, float]] = {}
+    for idx, z in enumerate(zones):
+        zkey = str(z.get("zone_key") or "").strip()
+        if not zkey:
+            continue
+        cx = z.get("center_x_pct")
+        cy = z.get("center_y_pct")
+        pts = z.get("polygon_points")
+        if (cx is None or cy is None) and isinstance(pts, list) and pts:
+            xs = [float(p[0]) for p in pts if isinstance(p, (list, tuple)) and len(p) >= 2]
+            ys = [float(p[1]) for p in pts if isinstance(p, (list, tuple)) and len(p) >= 2]
+            if xs and ys:
+                cx = sum(xs) / len(xs)
+                cy = sum(ys) / len(ys)
+        if cx is None or cy is None:
+            col = idx % 3
+            row = idx // 3
+            cx = 18.0 + col * 32.0
+            cy = 20.0 + row * 30.0
+        centers[zkey] = (round(float(cx), 2), round(float(cy), 2))
+    return centers
+
+
+def _parse_polygon_json(raw: Any) -> list[list[float]] | None:
+    if isinstance(raw, list):
+        pts = raw
+    elif isinstance(raw, str) and raw.strip():
+        try:
+            pts = json.loads(raw)
+        except ValueError:
+            return None
+    else:
+        return None
+    if not isinstance(pts, list):
+        return None
+    out: list[list[float]] = []
+    for p in pts:
+        if isinstance(p, (list, tuple)) and len(p) >= 2:
+            out.append([round(float(p[0]), 2), round(float(p[1]), 2)])
+    return out if len(out) >= 3 else None
+
+
+def _build_signature(
+    run_dir: Path,
+    run_step_count: int,
+    run_status: str,
+    map_sig: tuple[Any, ...],
+) -> tuple[Any, ...]:
+    ev_p = run_dir / "urban_events.jsonl"
+    step_p = run_dir / "SOCIETY_STEP.json"
+    ev_mtime, ev_size = 0, 0
+    step_mtime = 0
+    try:
+        if ev_p.is_file():
+            st = ev_p.stat()
+            ev_mtime, ev_size = st.st_mtime_ns, st.st_size
+    except OSError:
+        pass
+    try:
+        if step_p.is_file():
+            step_mtime = step_p.stat().st_mtime_ns
+    except OSError:
+        pass
+    rep_mtime, rep_count = _replay_dir_signature(run_dir)
+    return (
+        ev_mtime,
+        ev_size,
+        step_mtime,
+        int(run_step_count),
+        str(run_status or ""),
+        rep_mtime,
+        rep_count,
+        map_sig,
+    )
+
+
+def _event_priority(cue: dict[str, Any]) -> int:
+    stream = str(cue.get("stream") or "").upper()
+    if stream == "WORLD":
+        return 0
+    if stream == "INCIDENT":
+        return 1
+    if stream == "WEB" and (not cue.get("ok") or cue.get("screenshot_url")):
+        return 2
+    if stream == "ATLAS":
+        return 3
+    if stream == "COMM" and cue.get("recipient_id") is not None:
+        return 4
+    return 5
+
+
+def _cap_events_by_priority(cues: list[dict[str, Any]], max_events: int) -> list[dict[str, Any]]:
+    if len(cues) <= max_events:
+        return cues
+    indexed = list(enumerate(cues))
+    high = [(i, c) for i, c in indexed if _event_priority(c) <= 4]
+    low = [(i, c) for i, c in indexed if _event_priority(c) > 4]
+
+    chosen: dict[int, dict[str, Any]] = {}
+    if len(high) >= max_events:
+        # Uniform sample among high priority events by priority tiers
+        high_sorted = sorted(high, key=lambda x: (_event_priority(x[1]), x[0]))
+        for i, c in high_sorted[:max_events]:
+            chosen[i] = c
+    else:
+        for i, c in high:
+            chosen[i] = c
+        rem = max_events - len(chosen)
+        if rem > 0 and low:
+            step = max(1.0, len(low) / float(rem))
+            cursor = 0.0
+            while len(chosen) < max_events and int(cursor) < len(low):
+                i, c = low[int(cursor)]
+                chosen[i] = c
+                cursor += step
+    return [chosen[i] for i in sorted(chosen)]
+
+
+def _reconstruct_world_hazards_for_ticks(
+    *,
+    ticks: list[dict[str, Any]],
+    init_cfg: dict[str, Any],
+    events: list[dict[str, Any]],
+    world_env_state: dict[str, Any],
+    world_replay_by_ms: dict[int, dict[str, Any]],
+    checkpoints: list[dict[str, Any]],
+    default_zone_key: str,
+    start_ms: int | None,
+) -> None:
+    """Reconstruct per-tick ``zone_hazards``, ``blocked_zones``, ``closed_checkpoints``, ``active_events`` (FND-01)."""
+    templates_by_key: dict[str, dict[str, Any]] = {
+        str(t["template_key"]): dict(t) for t in DEFAULT_EVENT_TEMPLATES
+    }
+    world_mod = next(
+        (m for m in (init_cfg.get("env_modules") or []) if isinstance(m, dict) and m.get("module_type") == "WorldEventEnv"),
+        None,
+    )
+    wkwargs = (world_mod.get("kwargs") or {}) if isinstance(world_mod, dict) else {}
+    for tpl in (wkwargs.get("templates") or []):
+        if isinstance(tpl, dict) and tpl.get("template_key"):
+            templates_by_key[str(tpl["template_key"])] = dict(tpl)
+
+    cp_zone_map: dict[str, str] = {
+        str(cp.get("checkpoint_key") or "").upper(): str(cp.get("zone_key") or "")
+        for cp in checkpoints
+        if cp.get("checkpoint_key")
+    }
+
+    # Gather event instances from WORLD events in urban_events.jsonl + ENV_STATE.json + schedules
+    instances_by_id: dict[str, dict[str, Any]] = {}
+    end_ms_by_id: dict[str, int] = {}
+
+    if start_ms is not None and wkwargs.get("schedules"):
+        planned = expand_schedules_deterministic(
+            templates_by_key=templates_by_key,
+            schedules=list(wkwargs.get("schedules") or []),
+            default_zone_key=default_zone_key,
+            run_seed=int(wkwargs.get("run_seed") or 42),
+            total_sim_minutes=int(wkwargs.get("total_sim_minutes") or 1440),
+        )
+        for p_idx, occ in enumerate(planned):
+            eid = str(occ.get("event_id") or f"sched_{p_idx}")
+            occ_start = start_ms + int(round(float(occ.get("start_offset_minutes") or 0) * 60_000))
+            occ_end = start_ms + int(round(float(occ.get("end_offset_minutes") or 60) * 60_000))
+            instances_by_id[eid] = {
+                "event_id": eid,
+                "template_key": occ.get("template_key"),
+                "name": occ.get("name") or occ.get("template_key"),
+                "severity": float(occ.get("severity") or 0.7),
+                "target_zones": list(occ.get("target_zones") or []),
+                "target_checkpoints": [str(c).upper() for c in (occ.get("target_checkpoints") or [])],
+                "phases": list(occ.get("phases") or []),
+                "start_ms": occ_start,
+                "end_ms": occ_end,
+            }
+
+    for src_ev in (list(world_env_state.get("event_history") or []) + list(world_env_state.get("active_events") or [])):
+        if not isinstance(src_ev, dict):
+            continue
+        eid = str(src_ev.get("event_id") or "").strip()
+        if not eid:
+            continue
+        tkey = str(src_ev.get("template_key") or "").strip()
+        tpl = templates_by_key.get(tkey) or {}
+        phases = list(src_ev.get("phases") or tpl.get("phases") or [])
+        dur_min = float(src_ev.get("duration_minutes") or sum(max(5, int(p.get("duration_minutes") or 30)) for p in phases) or 60.0)
+        ev_start = None
+        if start_ms is not None and src_ev.get("start_offset_minutes") is not None:
+            ev_start = start_ms + int(round(float(src_ev["start_offset_minutes"]) * 60_000))
+        if ev_start is not None:
+            instances_by_id[eid] = {
+                "event_id": eid,
+                "template_key": tkey,
+                "name": str(src_ev.get("name") or tpl.get("name") or tkey),
+                "severity": float(src_ev.get("severity") or tpl.get("severity_default") or 0.7),
+                "target_zones": list(src_ev.get("target_zones") or []),
+                "target_checkpoints": [str(c).upper() for c in (src_ev.get("target_checkpoints") or [])],
+                "phases": phases,
+                "start_ms": ev_start,
+                "end_ms": ev_start + int(round(dur_min * 60_000)),
+            }
+
+    for ev in events:
+        if str(ev.get("stream") or "").upper() != "WORLD":
+            continue
+        act = str(ev.get("action") or "")
+        det = ev.get("details") if isinstance(ev.get("details"), dict) else {}
+        ev_ms, _ = _parse_iso_ms(ev.get("sim_time"))
+        eid = str(det.get("event_id") or "").strip()
+        if not eid or ev_ms is None:
+            continue
+        if act == "world_event_ended":
+            end_ms_by_id[eid] = ev_ms
+            continue
+        if act in _WORLD_ACTIVE_ACTIONS and eid not in instances_by_id:
+            tkey = str(det.get("template_key") or "").strip()
+            tpl = templates_by_key.get(tkey) or {}
+            phases = list(det.get("phases") or tpl.get("phases") or [])
+            dur_min = float(det.get("duration_minutes") or sum(max(5, int(p.get("duration_minutes") or 30)) for p in phases) or 60.0)
+            tzones = [str(z).strip() for z in (det.get("target_zones") or []) if str(z).strip()] or ([default_zone_key] if default_zone_key else [])
+            tcps = [str(c).strip().upper() for c in (det.get("target_checkpoints") or []) if str(c).strip()]
+            instances_by_id[eid] = {
+                "event_id": eid,
+                "template_key": tkey,
+                "name": str(det.get("name") or tpl.get("name") or tkey or eid),
+                "severity": float(det.get("severity") or tpl.get("severity_default") or 0.7),
+                "target_zones": tzones,
+                "target_checkpoints": tcps,
+                "phases": phases,
+                "start_ms": ev_ms,
+                "end_ms": ev_ms + int(round(dur_min * 60_000)),
+            }
+
+    for eid, end_ms in end_ms_by_id.items():
+        if eid in instances_by_id:
+            instances_by_id[eid]["end_ms"] = min(instances_by_id[eid]["end_ms"], end_ms)
+
+    for tick in ticks:
+        t_ms = tick["t_ms"]
+        direct = world_replay_by_ms.get(t_ms)
+        if isinstance(direct, dict) and direct.get("zone_hazards"):
+            tick["zone_hazards"] = direct.get("zone_hazards") or {}
+            tick["blocked_zones"] = list(direct.get("blocked_zones") or [])
+            tick["closed_checkpoints"] = list(direct.get("closed_checkpoints") or [])
+            tick["active_events"] = list(direct.get("active_events") or [])
+            continue
+
+        entries_by_zone: dict[str, list[dict[str, Any]]] = {}
+        blocked_zones: set[str] = set()
+        closed_cps: set[str] = set()
+        active_evs: list[dict[str, Any]] = []
+
+        for inst in instances_by_id.values():
+            if not (inst["start_ms"] <= t_ms < inst["end_ms"]):
+                continue
+            rel_min = max(0.0, (t_ms - inst["start_ms"]) / 60_000.0)
+            ph = _phase_at_offset(inst, rel_min)
+            if ph is None:
+                continue
+            active_evs.append(
+                {
+                    "event_id": inst["event_id"],
+                    "template_key": inst["template_key"],
+                    "name": inst["name"],
+                    "current_phase": ph.get("phase_name"),
+                    "target_zones": inst["target_zones"],
+                }
+            )
+            for z in inst["target_zones"]:
+                entries_by_zone.setdefault(z, []).append(ph)
+                if ph.get("block_zone"):
+                    blocked_zones.add(z)
+                if ph.get("close_checkpoints"):
+                    for cp_k, cp_z in cp_zone_map.items():
+                        if cp_z == z:
+                            closed_cps.add(cp_k)
+            if ph.get("close_checkpoints"):
+                for cp_k in inst["target_checkpoints"]:
+                    closed_cps.add(cp_k)
+
+        zh = aggregate_zone_hazards(entries_by_zone) if entries_by_zone else {}
+        for z, info in zh.items():
+            if info.get("block_zone"):
+                blocked_zones.add(z)
+        tick["zone_hazards"] = zh
+        tick["blocked_zones"] = sorted(blocked_zones)
+        tick["closed_checkpoints"] = sorted(closed_cps)
+        tick["active_events"] = active_evs
+
+
+def _assign_smart_pacing(
+    *,
+    ticks: list[dict[str, Any]],
+    movements: list[dict[str, Any]],
+    cues: list[dict[str, Any]],
+) -> None:
+    """Compute staggered sub-tick ``paced_depart_ms`` / ``paced_arrive_ms`` & ``paced_epoch_ms`` without per-agent overlap (FND-09)."""
+    if not ticks:
+        for mv in movements:
+            mv["paced_depart_ms"] = mv["depart_ms"]
+            mv["paced_arrive_ms"] = mv["arrive_ms"]
+        for c in cues:
+            c["paced_epoch_ms"] = c["sim_epoch_ms"]
+        return
+
+    def _find_tick_window(epoch_ms: int) -> tuple[int, int]:
+        chosen = ticks[0]
+        for tk in ticks:
+            if tk["t_ms"] <= epoch_ms < tk["next_t_ms"]:
+                chosen = tk
+                break
+            if epoch_ms >= tk["t_ms"]:
+                chosen = tk
+        return chosen["t_ms"], max(1, chosen["duration_ms"])
+
+    # Assign paced timestamps grouped by tick window, clamping wall-time pause gaps > 10m
+    bucketed_moves: dict[int, list[dict[str, Any]]] = {}
+    for mv in movements:
+        t0, _ = _find_tick_window(mv["depart_ms"])
+        bucketed_moves.setdefault(t0, []).append(mv)
+
+    bucketed_cues: dict[int, list[dict[str, Any]]] = {}
+    for c in cues:
+        t0, _ = _find_tick_window(c["sim_epoch_ms"])
+        bucketed_cues.setdefault(t0, []).append(c)
+
+    for tk in ticks:
+        t0 = tk["t_ms"]
+        dur_ms = max(1, tk["duration_ms"])
+        usable_ms = max(1, int(dur_ms * 0.85))
+        tk_moves = bucketed_moves.get(t0) or []
+        if tk_moves:
+            tk_moves.sort(key=lambda m: m["seq"])
+            # Build compressed wall-time progression (trim > 600s pause gaps)
+            rel_walls = [0.0]
+            for i in range(1, len(tk_moves)):
+                w_prev = tk_moves[i - 1].get("wall_ms")
+                w_cur = tk_moves[i].get("wall_ms")
+                delta = 5.0
+                if isinstance(w_prev, int) and isinstance(w_cur, int) and w_cur >= w_prev:
+                    delta_sec = (w_cur - w_prev) / 1000.0
+                    delta = min(delta_sec, 10.0) if delta_sec > 600.0 else max(0.5, delta_sec)
+                rel_walls.append(rel_walls[-1] + delta)
+            span = rel_walls[-1]
+            for idx, mv in enumerate(tk_moves):
+                frac = (rel_walls[idx] / span) if span > 0 else (idx / max(1, len(tk_moves)))
+                p_dep = t0 + int(round(frac * usable_ms * 0.72))
+                raw_len = max(12_000, mv["arrive_ms"] - mv["depart_ms"])
+                if mv.get("in_transit") or raw_len > dur_ms:
+                    p_arr = p_dep + raw_len
+                else:
+                    capped_len = min(raw_len, max(12_000, int(dur_ms * 0.45)))
+                    p_arr = min(t0 + usable_ms, p_dep + capped_len)
+                    if p_arr <= p_dep:
+                        p_arr = p_dep + 12_000
+                mv["paced_depart_ms"] = p_dep
+                mv["paced_arrive_ms"] = p_arr
+
+        tk_cues = bucketed_cues.get(t0) or []
+        if tk_cues:
+            tk_cues.sort(key=lambda c: c["seq"])
+            total_c = len(tk_cues)
+            for idx, c in enumerate(tk_cues):
+                frac = idx / max(1, total_c)
+                c["paced_epoch_ms"] = t0 + int(round(frac * usable_ms * 0.90))
+
+    # Enforce per-agent strict non-overlapping invariant across entire timeline
+    by_agent: dict[int, list[dict[str, Any]]] = {}
+    for mv in movements:
+        by_agent.setdefault(int(mv["agent_id"]), []).append(mv)
+    for aid_moves in by_agent.values():
+        aid_moves.sort(key=lambda m: m["seq"])
+        prev_arr: int | None = None
+        for mv in aid_moves:
+            dur = max(8_000, int(mv["paced_arrive_ms"] - mv["paced_depart_ms"]))
+            if prev_arr is not None and mv["paced_depart_ms"] < prev_arr:
+                mv["paced_depart_ms"] = prev_arr
+                mv["paced_arrive_ms"] = prev_arr + dur
+            prev_arr = mv["paced_arrive_ms"]
+
+
+def _merge_active_intervals(
+    movements: list[dict[str, Any]],
+    cues: list[dict[str, Any]],
+    *,
+    use_paced: bool,
+) -> list[dict[str, int]]:
+    raw_spans: list[tuple[int, int]] = []
+    for mv in movements:
+        s = int(mv["paced_depart_ms"] if use_paced else mv["depart_ms"]) - 5_000
+        e = int(mv["paced_arrive_ms"] if use_paced else mv["arrive_ms"]) + 5_000
+        raw_spans.append((s, max(s + 1_000, e)))
+    for c in cues:
+        t = int(c["paced_epoch_ms"] if use_paced else c["sim_epoch_ms"])
+        raw_spans.append((t - 10_000, t + 15_000))
+    if not raw_spans:
+        return []
+    raw_spans.sort(key=lambda x: x[0])
+    merged: list[list[int]] = [[raw_spans[0][0], raw_spans[0][1]]]
+    for s, e in raw_spans[1:]:
+        if s <= merged[-1][1] + 5_000:
+            if e > merged[-1][1]:
+                merged[-1][1] = e
+        else:
+            merged.append([s, e])
+    return [{"start_ms": s, "end_ms": e} for s, e in merged]
+
+
+def build_run_playback(
+    *,
+    project_id: str,
+    run_id: str,
+    run_dir: Path,
+    run_step_count: int,
+    run_total_steps: int,
+    run_status: str,
+    project_name: str,
+    project_tick_seconds: int,
+    project_start_time_iso: str,
+    project_map_meta: dict[str, Any],
+    project_zones: list[dict[str, Any]],
+    project_checkpoints: list[dict[str, Any]],
+    project_personas: list[dict[str, Any]],
+    project_web_app_name: str,
+    project_web_app_enabled: bool,
+    max_events: int = 5000,
+) -> dict[str, Any]:
+    """Compile and LRU-cache a deterministic Cinema Replay timeline payload for ``run_dir``."""
+    resolved_dir = run_dir.resolve()
+    if not resolved_dir.is_dir():
+        raise FileNotFoundError(f"Run directory not found: {resolved_dir}")
+
+    max_events_clamped = max(100, min(20_000, int(max_events or 5000)))
+    map_sig = (
+        int(project_map_meta.get("map_image_version") or 0),
+        bool(project_map_meta.get("has_map_image")),
+        len(project_zones),
+        len(project_checkpoints),
+    )
+    sig = _build_signature(resolved_dir, run_step_count, run_status, map_sig)
+    cache_key = (str(resolved_dir), max_events_clamped)
+
+    with _CACHE_LOCK:
+        cached = _PLAYBACK_CACHE.get(cache_key)
+        if cached is not None and cached[0] == sig:
+            _PLAYBACK_CACHE.move_to_end(cache_key)
+            return cached[1]
+
+    run_lock = _lock_for_run_dir(str(resolved_dir))
+    with run_lock:
+        with _CACHE_LOCK:
+            cached = _PLAYBACK_CACHE.get(cache_key)
+            if cached is not None and cached[0] == sig:
+                _PLAYBACK_CACHE.move_to_end(cache_key)
+                return cached[1]
+
+        if not resolved_dir.is_dir():
+            raise FileNotFoundError(f"Run directory deleted during playback compile: {resolved_dir}")
+
+        init_cfg = _safe_read_json(resolved_dir / "init" / "init_config.json") or {}
+        if not isinstance(init_cfg, dict):
+            init_cfg = {}
+        manifest = _safe_read_json(resolved_dir / "init" / "v3_manifest.json") or {}
+        if not isinstance(manifest, dict):
+            manifest = {}
+        map_snap = _safe_read_json(resolved_dir / "init" / "digital_map_snapshot.json") or {}
+        if not isinstance(map_snap, dict):
+            map_snap = {}
+        world_env_state = _safe_read_json(resolved_dir / "env" / "WorldEventEnv" / "state" / "ENV_STATE.json") or {}
+        if not isinstance(world_env_state, dict):
+            world_env_state = {}
+
+        # Immutable web_app metadata: v3_manifest -> init_config -> project fallback (FND-05)
+        web_app_enabled = bool(project_web_app_enabled)
+        web_app_name = str(project_web_app_name or "Ứng dụng Web")
+        if "web_app_enabled" in manifest:
+            web_app_enabled = bool(manifest.get("web_app_enabled")) and not bool(manifest.get("disable_portal_env"))
+            if manifest.get("web_app_name"):
+                web_app_name = str(manifest["web_app_name"])
+        else:
+            env_mods = init_cfg.get("env_modules") or []
+            web_mod = next(
+                (m for m in env_mods if isinstance(m, dict) and m.get("module_type") in {"WebAppBrowserEnv", "DemegoWebPortalEnv"}),
+                None,
+            )
+            if web_mod is not None:
+                web_app_enabled = True
+                wk = web_mod.get("kwargs") or {}
+                prof = wk.get("web_app_profile") if isinstance(wk.get("web_app_profile"), dict) else {}
+                web_app_name = str(prof.get("app_name") or ("Demego QLTN" if web_mod.get("module_type") == "DemegoWebPortalEnv" else web_app_name))
+            elif env_mods:
+                web_app_enabled = False
+
+        # Immutable map / zones / checkpoints snapshot
+        has_snap_zones = isinstance(map_snap.get("zones"), list) and len(map_snap["zones"]) > 0
+        if has_snap_zones:
+            zones = [dict(z) for z in map_snap.get("zones", []) if isinstance(z, dict)]
+            checkpoints = [dict(cp) for cp in (map_snap.get("checkpoints") or []) if isinstance(cp, dict)]
+            snap_fname = str(map_snap.get("snapshot_image_filename") or "").strip()
+            has_map_img = bool(snap_fname and (resolved_dir / "init" / Path(snap_fname).name).is_file())
+            map_ver = int(map_snap.get("map_image_version") or 0)
+            map_meta = {
+                "has_digital_map": bool(map_snap.get("has_digital_map", True)),
+                "has_map_image": has_map_img,
+                "image_url": (
+                    f"/api/v1/urban-sim/projects/{project_id}/runs/{run_id}/map-image?v={map_ver}"
+                    if has_map_img
+                    else None
+                ),
+                "map_aspect_ratio": float(map_snap.get("map_aspect_ratio") or 1.6),
+                "map_width_m": float(map_snap.get("map_width_m") or project_map_meta.get("map_width_m") or 300.0),
+            }
+        else:
+            zones = [
+                {
+                    "id": z.get("id"),
+                    "zone_key": z.get("zone_key"),
+                    "name": z.get("name"),
+                    "zone_type": z.get("zone_type"),
+                    "center_x_pct": z.get("center_x_pct"),
+                    "center_y_pct": z.get("center_y_pct"),
+                    "polygon_points": _parse_polygon_json(z.get("polygon_points") or z.get("polygon_points_json")),
+                    "fill_color": z.get("fill_color"),
+                }
+                for z in project_zones
+            ]
+            checkpoints = [dict(cp) for cp in project_checkpoints]
+            has_map_img = bool(project_map_meta.get("has_map_image"))
+            map_ver = int(project_map_meta.get("map_image_version") or 0)
+            map_meta = {
+                "has_digital_map": bool(project_map_meta.get("has_digital_map") or has_map_img or any(bool(z.get("polygon_points")) for z in zones)),
+                "has_map_image": has_map_img,
+                "image_url": (
+                    f"/api/v1/urban-sim/projects/{project_id}/runs/{run_id}/map-image?v={map_ver}"
+                    if has_map_img
+                    else None
+                ),
+                "map_aspect_ratio": float(project_map_meta.get("map_aspect_ratio") or 1.6),
+                "map_width_m": float(project_map_meta.get("map_width_m") or 300.0),
+            }
+
+        zone_centers = _zone_center_map(zones)
+        default_zone_key = next(iter(zone_centers), "LOBBY_MAIN")
+
+        # Resolve participating agents strictly from init_config.json (fallback DB only for v2 icons / missing init_config) (FND-05)
+        db_persona_by_id: dict[int, dict[str, Any]] = {int(p["agent_id"]): p for p in project_personas if p.get("agent_id") is not None}
+        agents_by_id: dict[int, dict[str, Any]] = {}
+
+        for a_rec in (init_cfg.get("agents") or []):
+            if not isinstance(a_rec, dict):
+                continue
+            kw = a_rec.get("kwargs") or {}
+            prof = kw.get("profile") if isinstance(kw.get("profile"), dict) else {}
+            aid_raw = a_rec.get("agent_id") if a_rec.get("agent_id") is not None else prof.get("id")
+            if aid_raw is None:
+                continue
+            aid = int(aid_raw)
+            db_p = db_persona_by_id.get(aid, {})
+            home_zone = str(prof.get("home_zone") or db_p.get("home_zone") or default_zone_key)
+            hx, hy = zone_centers.get(home_zone, zone_centers.get(default_zone_key, (50.0, 50.0)))
+            agents_by_id[aid] = {
+                "agent_id": aid,
+                "full_name": str(prof.get("name") or db_p.get("full_name") or f"Agent #{aid}"),
+                "role_code": str(prof.get("role_code") or db_p.get("role_code") or ""),
+                "role_title": str(prof.get("role") or db_p.get("role_title") or ""),
+                "group_type": str(prof.get("group_type") or db_p.get("group_type") or "RESIDENT"),
+                "avatar_icon": str(prof.get("avatar_icon") or db_p.get("avatar_icon") or "🧑"),
+                "home_zone": home_zone,
+                "home_x_pct": hx,
+                "home_y_pct": hy,
+            }
+
+        # Fallback if init_config had no agents list -> inspect UrbanCommAndIncidentEnv.kwargs.personas or DB
+        if not agents_by_id:
+            comm_mod = next(
+                (m for m in (init_cfg.get("env_modules") or []) if isinstance(m, dict) and m.get("module_type") == "UrbanCommAndIncidentEnv"),
+                None,
+            )
+            comm_pers = ((comm_mod or {}).get("kwargs") or {}).get("personas") or []
+            src_list = comm_pers if comm_pers else project_personas
+            for p in src_list:
+                if not isinstance(p, dict) or p.get("agent_id") is None:
+                    continue
+                aid = int(p["agent_id"])
+                home_zone = str(p.get("home_zone") or default_zone_key)
+                hx, hy = zone_centers.get(home_zone, zone_centers.get(default_zone_key, (50.0, 50.0)))
+                agents_by_id[aid] = {
+                    "agent_id": aid,
+                    "full_name": str(p.get("full_name") or f"Agent #{aid}"),
+                    "role_code": str(p.get("role_code") or ""),
+                    "role_title": str(p.get("role_title") or ""),
+                    "group_type": str(p.get("group_type") or "RESIDENT"),
+                    "avatar_icon": str(p.get("avatar_icon") or db_persona_by_id.get(aid, {}).get("avatar_icon") or "🧑"),
+                    "home_zone": home_zone,
+                    "home_x_pct": hx,
+                    "home_y_pct": hy,
+                }
+
+        # Stream urban_events.jsonl (FND-04)
+        events_raw = _stream_urban_events(resolved_dir / "urban_events.jsonl")
+
+        # Read replay/*.jsonl and index ALL tables strictly by UTC epoch t_ms (FND-02)
+        replay_dir = resolved_dir / "replay"
+        tl_rows = _scan_replay_table(replay_dir, "core_simulation_timeline")
+        comm_agent_rows = _scan_replay_table(replay_dir, "urban_comm_and_incident_agent_state")
+        comm_env_rows = _scan_replay_table(replay_dir, "urban_comm_and_incident_env_state")
+        human_agent_rows = _scan_replay_table(replay_dir, "human_state_agent_state")
+        world_env_rows = _scan_replay_table(replay_dir, "world_event_env_state")
+
+        detected_tz: int | None = None
+        timeline_times_ms: set[int] = set()
+
+        _, tz0 = _parse_iso_ms(project_start_time_iso)
+        if tz0 is not None:
+            detected_tz = tz0
+
+        for row in tl_rows:
+            ms, tz = _parse_iso_ms(row.get("t"))
+            if ms is not None:
+                timeline_times_ms.add(ms)
+            if detected_tz is None and tz is not None:
+                detected_tz = tz
+
+        comm_by_ms_aid: dict[int, dict[int, dict[str, Any]]] = {}
+        for row in comm_agent_rows:
+            ms, tz = _parse_iso_ms(row.get("t"))
+            aid_raw = row.get("agent_id")
+            if ms is None or aid_raw is None:
+                continue
+            if detected_tz is None and tz is not None:
+                detected_tz = tz
+            aid = int(aid_raw)
+            timeline_times_ms.add(ms)
+            comm_by_ms_aid.setdefault(ms, {})[aid] = {
+                "zone": str(row.get("current_zone") or default_zone_key),
+                "x_pct": round(float(row.get("current_x_pct") or 50.0), 2),
+                "y_pct": round(float(row.get("current_y_pct") or 50.0), 2),
+                "checkpoint_key": str(row.get("current_checkpoint_key") or ""),
+                "activity": str(row.get("current_activity") or ""),
+                "unread_messages": int(row.get("unread_messages") or 0),
+                "open_incidents_owned": int(row.get("open_incidents_owned") or 0),
+            }
+
+        comm_env_by_ms: dict[int, dict[str, Any]] = {}
+        for row in comm_env_rows:
+            ms, _ = _parse_iso_ms(row.get("t"))
+            if ms is None:
+                continue
+            timeline_times_ms.add(ms)
+            comm_env_by_ms[ms] = {
+                "total_messages": int(row.get("total_messages") or 0),
+                "total_incidents": int(row.get("total_incidents") or 0),
+                "open_incidents": int(row.get("open_incidents") or 0),
+                "resolved_incidents": int(row.get("resolved_incidents") or 0),
+            }
+
+        human_by_ms_aid: dict[int, dict[int, dict[str, Any]]] = {}
+        for row in human_agent_rows:
+            ms, _ = _parse_iso_ms(row.get("t"))
+            aid_raw = row.get("agent_id")
+            if ms is None or aid_raw is None:
+                continue
+            aid = int(aid_raw)
+            timeline_times_ms.add(ms)
+            raw_ls = str(row.get("life_state") or "ACTIVE").strip().upper()
+            ls = "HOSPITALIZED" if raw_ls == "DECEASED" else raw_ls
+            human_by_ms_aid.setdefault(ms, {})[aid] = {
+                "energy": round(float(row.get("energy") if row.get("energy") is not None else 1.0), 4),
+                "stress": round(float(row.get("stress") if row.get("stress") is not None else 0.0), 4),
+                "health": round(float(row.get("health") if row.get("health") is not None else 1.0), 4),
+                "fatigue": round(float(row.get("fatigue") if row.get("fatigue") is not None else 0.0), 4),
+                "mood": round(float(row.get("mood") if row.get("mood") is not None else 0.8), 4),
+                "life_state": ls,
+            }
+
+        world_replay_by_ms: dict[int, dict[str, Any]] = {}
+        for row in world_env_rows:
+            ms, _ = _parse_iso_ms(row.get("t"))
+            if ms is not None:
+                world_replay_by_ms[ms] = row
+
+        # Ensure any agent_id seen in events or replay is registered (without adding DB ghosts)
+        for ev in events_raw:
+            ev_ms, tz = _parse_iso_ms(ev.get("sim_time"))
+            if ev_ms is not None and not timeline_times_ms:
+                timeline_times_ms.add(ev_ms)
+            if detected_tz is None and tz is not None:
+                detected_tz = tz
+            aid_raw = ev.get("agent_id")
+            if aid_raw is not None:
+                aid = int(aid_raw)
+                if aid not in agents_by_id:
+                    db_p = db_persona_by_id.get(aid, {})
+                    hz = str(db_p.get("home_zone") or default_zone_key)
+                    hx, hy = zone_centers.get(hz, zone_centers.get(default_zone_key, (50.0, 50.0)))
+                    agents_by_id[aid] = {
+                        "agent_id": aid,
+                        "full_name": str(ev.get("agent_name") or db_p.get("full_name") or f"Agent #{aid}"),
+                        "role_code": str(db_p.get("role_code") or ""),
+                        "role_title": str(ev.get("role_title") or db_p.get("role_title") or ""),
+                        "group_type": str(db_p.get("group_type") or "RESIDENT"),
+                        "avatar_icon": str(db_p.get("avatar_icon") or "🧑"),
+                        "home_zone": hz,
+                        "home_x_pct": hx,
+                        "home_y_pct": hy,
+                    }
+
+        tz_offset_minutes = detected_tz if detected_tz is not None else 420
+        sorted_times = sorted(timeline_times_ms)
+        fallback_tick_ms = max(60, int(project_tick_seconds or 300)) * 1000
+
+        ticks: list[dict[str, Any]] = []
+        last_agent_comm: dict[int, dict[str, Any]] = {}
+        last_agent_human: dict[int, dict[str, Any]] = {}
+        last_env_metrics = {"total_messages": 0, "total_incidents": 0, "open_incidents": 0, "resolved_incidents": 0}
+
+        for idx, t_ms in enumerate(sorted_times):
+            if idx + 1 < len(sorted_times):
+                dur_ms = max(1_000, sorted_times[idx + 1] - t_ms)
+                next_t_ms = sorted_times[idx + 1]
+            else:
+                dur_ms = fallback_tick_ms
+                next_t_ms = t_ms + dur_ms
+
+            if t_ms in comm_env_by_ms:
+                last_env_metrics = dict(comm_env_by_ms[t_ms])
+
+            comm_map = comm_by_ms_aid.get(t_ms)
+            if comm_map:
+                for aid, st_val in comm_map.items():
+                    last_agent_comm[aid] = dict(st_val)
+
+            hum_map = human_by_ms_aid.get(t_ms)
+            if hum_map:
+                for aid, h_val in hum_map.items():
+                    last_agent_human[aid] = dict(h_val)
+
+            tick_agents: dict[str, dict[str, Any]] = {}
+            for aid, a_meta in agents_by_id.items():
+                cs = last_agent_comm.get(aid)
+                hs = last_agent_human.get(aid)
+                tick_agents[str(aid)] = {
+                    "zone": (cs or {}).get("zone") or a_meta["home_zone"],
+                    "x_pct": (cs or {}).get("x_pct") if cs else a_meta["home_x_pct"],
+                    "y_pct": (cs or {}).get("y_pct") if cs else a_meta["home_y_pct"],
+                    "checkpoint_key": (cs or {}).get("checkpoint_key") or "",
+                    "activity": (cs or {}).get("activity") or "",
+                    "unread_messages": (cs or {}).get("unread_messages") or 0,
+                    "open_incidents_owned": (cs or {}).get("open_incidents_owned") or 0,
+                    "energy": hs["energy"] if hs else None,
+                    "stress": hs["stress"] if hs else None,
+                    "health": hs["health"] if hs else None,
+                    "fatigue": hs["fatigue"] if hs else None,
+                    "mood": hs["mood"] if hs else None,
+                    "life_state": hs["life_state"] if hs else "ACTIVE",
+                }
+
+            ticks.append(
+                {
+                    "step_index": idx + 1,
+                    "t_ms": t_ms,
+                    "next_t_ms": next_t_ms,
+                    "duration_ms": dur_ms,
+                    "env_metrics": dict(last_env_metrics),
+                    "zone_hazards": {},
+                    "blocked_zones": [],
+                    "closed_checkpoints": [],
+                    "active_events": [],
+                    "agents": tick_agents,
+                }
+            )
+
+        start_ms = ticks[0]["t_ms"] if ticks else (_parse_iso_ms(project_start_time_iso)[0] or 0)
+        end_ms = (
+            max(ticks[-1]["next_t_ms"], ticks[0]["t_ms"] + fallback_tick_ms)
+            if ticks
+            else start_ms
+        )
+
+        # Reconstruct world hazards deterministically per tick (FND-01)
+        _reconstruct_world_hazards_for_ticks(
+            ticks=ticks,
+            init_cfg=init_cfg,
+            events=events_raw,
+            world_env_state=world_env_state,
+            world_replay_by_ms=world_replay_by_ms,
+            checkpoints=checkpoints,
+            default_zone_key=default_zone_key,
+            start_ms=start_ms,
+        )
+
+        # Scan screenshots directory once via os.scandir (FND-03)
+        screenshots_dir = resolved_dir / "artifacts" / "screenshots"
+        existing_shot_files: set[str] = set()
+        if screenshots_dir.is_dir():
+            try:
+                with os.scandir(screenshots_dir) as it:
+                    for ent in it:
+                        if ent.is_file():
+                            existing_shot_files.add(ent.name)
+            except OSError:
+                pass
+
+        # Extract full-run movement segments, all event cues, hotspots & screenshot validation (FND-04, FND-05, FND-11)
+        movement_segments: list[dict[str, Any]] = []
+        all_cues: list[dict[str, Any]] = []
+        hotspots: list[dict[str, Any]] = []
+        total_screenshots = 0
+
+        for ev in events_raw:
+            seq = int(ev.get("seq") or 0)
+            stream = str(ev.get("stream") or "").upper()
+            action = str(ev.get("action") or "")
+            aid_raw = ev.get("agent_id")
+            aid = int(aid_raw) if aid_raw is not None else None
+            det = ev.get("details") if isinstance(ev.get("details"), dict) else {}
+            sim_ms, _ = _parse_iso_ms(ev.get("sim_time"))
+            if sim_ms is None:
+                sim_ms = start_ms
+            wall_ms, _ = _parse_iso_ms(ev.get("wall_time"))
+
+            # Movement segments (including explore_curious_location & v2 geometric fallback)
+            if action in _MOVEMENT_ACTIONS and aid is not None and len(movement_segments) < _MAX_MOVEMENT_SEGMENTS:
+                from_z = str(det.get("from_zone") or "")
+                to_z = str(det.get("to_zone") or from_z or default_zone_key)
+                fx = det.get("from_x_pct")
+                fy = det.get("from_y_pct")
+                tx = det.get("to_x_pct")
+                ty = det.get("to_y_pct")
+                if fx is None or fy is None:
+                    fx, fy = zone_centers.get(from_z, zone_centers.get(default_zone_key, (50.0, 50.0)))
+                if tx is None or ty is None:
+                    tx, ty = zone_centers.get(to_z, zone_centers.get(default_zone_key, (50.0, 50.0)))
+                poly_raw = det.get("polyline")
+                if isinstance(poly_raw, list) and len(poly_raw) >= 2:
+                    polyline = [[round(float(pt[0]), 2), round(float(pt[1]), 2)] for pt in poly_raw if isinstance(pt, (list, tuple)) and len(pt) >= 2]
+                else:
+                    polyline = [[round(float(fx), 2), round(float(fy), 2)], [round(float(tx), 2), round(float(ty), 2)]]
+                if len(polyline) < 2:
+                    polyline = [[round(float(fx), 2), round(float(fy), 2)], [round(float(tx), 2), round(float(ty), 2)]]
+
+                dep_ms = _parse_iso_ms(det.get("depart_sim"))[0] or sim_ms
+                arr_ms = _parse_iso_ms(det.get("arrive_sim"))[0]
+                if arr_ms is None or arr_ms <= dep_ms:
+                    dist_m = float(det.get("distance_m") or 40.0)
+                    eta_s = float(det.get("eta_seconds") or max(15.0, min(fallback_tick_ms * 0.85 / 1000.0, dist_m / 1.25)))
+                    arr_ms = dep_ms + max(12_000, int(round(eta_s * 1000)))
+
+                movement_segments.append(
+                    {
+                        "seq": seq,
+                        "agent_id": aid,
+                        "action": action,
+                        "from_zone": from_z,
+                        "to_zone": to_z,
+                        "checkpoint_key": det.get("checkpoint_key"),
+                        "checkpoint_name": det.get("checkpoint_name"),
+                        "icon_emoji": det.get("icon_emoji") or "📍",
+                        "activity": _truncate_text(det.get("activity") or ev.get("summary"), 140),
+                        "polyline": polyline,
+                        "in_transit": bool(det.get("in_transit")),
+                        "depart_ms": dep_ms,
+                        "arrive_ms": arr_ms,
+                        "wall_ms": wall_ms,
+                    }
+                )
+
+            # Screenshot path security + readiness status (FND-05)
+            raw_shot = ev.get("screenshot_file")
+            shot_url: str | None = None
+            shot_status: str | None = None
+            if isinstance(raw_shot, str) and raw_shot.strip():
+                candidate_name = raw_shot.strip()
+                if candidate_name in existing_shot_files:
+                    try:
+                        resolved_shot = resolve_urban_sim_screenshot(resolved_dir, candidate_name)
+                        if resolved_shot.is_file():
+                            shot_status, _ = classify_screenshot_file(screenshots_dir, resolved_shot.name, det)
+                            if shot_status and shot_status != "MISSING":
+                                shot_url = f"/api/v1/urban-sim/projects/{project_id}/runs/{run_id}/screenshots/{resolved_shot.name}"
+                                total_screenshots += 1
+                    except HTTPException:
+                        shot_status = "BLOCKED_UNSAFE"
+                else:
+                    shot_status = "MISSING"
+
+            # Extract normalized recipient_id & zone_key (FND-11)
+            rec_raw = det.get("recipient_id")
+            if rec_raw is None:
+                rec_raw = det.get("assigned_to_id")
+            recipient_id = int(rec_raw) if rec_raw is not None else None
+
+            inc_obj = det.get("incident") if isinstance(det.get("incident"), dict) else {}
+            tzones = det.get("target_zones") if isinstance(det.get("target_zones"), list) else []
+            zone_key = (
+                det.get("to_zone")
+                or det.get("zone_key")
+                or inc_obj.get("zone_key")
+                or (tzones[0] if tzones else None)
+            )
+
+            cue = {
+                "seq": seq,
+                "stream": stream,
+                "action": action,
+                "agent_id": aid,
+                "agent_name": str(ev.get("agent_name") or (agents_by_id.get(aid, {}).get("full_name") if aid is not None else "BQL/World")),
+                "recipient_id": recipient_id,
+                "recipient_name": str(det.get("recipient_name") or det.get("assigned_to_name") or "") or None,
+                "zone_key": str(zone_key) if zone_key else None,
+                "ok": bool(ev.get("ok", True)),
+                "summary": _truncate_text(ev.get("summary")),
+                "url": _strip_url_query(det.get("url")),
+                "error_code": str(det.get("error") or "") or None,
+                "ticket_id": str(det.get("ticket_id") or "") or None,
+                "incident_id": str(det.get("incident_id") or inc_obj.get("incident_id") or "") or None,
+                "screenshot_url": shot_url,
+                "screenshot_status": shot_status,
+                "sim_epoch_ms": sim_ms,
+            }
+            all_cues.append(cue)
+
+            if stream == "WORLD" or stream == "INCIDENT" or (stream == "WEB" and not cue["ok"]) or stream == "ATLAS":
+                hotspots.append(
+                    {
+                        "seq": seq,
+                        "kind": "WEB_ERROR" if (stream == "WEB" and not cue["ok"]) else stream,
+                        "label": cue["summary"][:80],
+                        "sim_epoch_ms": sim_ms,
+                    }
+                )
+
+        # Smart Pacing (FND-09)
+        _assign_smart_pacing(ticks=ticks, movements=movement_segments, cues=all_cues)
+        for idx, h in enumerate(hotspots):
+            # Match hotspot paced time from all_cues by seq
+            matching = next((c for c in all_cues if c["seq"] == h["seq"]), None)
+            h["paced_epoch_ms"] = matching["paced_epoch_ms"] if matching else h["sim_epoch_ms"]
+
+        raw_active = _merge_active_intervals(movement_segments, all_cues, use_paced=False)
+        paced_active = _merge_active_intervals(movement_segments, all_cues, use_paced=True)
+
+        capped_cues = _cap_events_by_priority(all_cues, max_events_clamped)
+
+        # Clean transient wall_ms field from movement_segments
+        for mv in movement_segments:
+            mv.pop("wall_ms", None)
+
+        payload: dict[str, Any] = {
+            "meta": {
+                "project_id": project_id,
+                "project_name": project_name,
+                "run_id": run_id,
+                "run_status": run_status,
+                "step_count": int(run_step_count),
+                "total_steps": int(run_total_steps),
+                "tick_seconds": int(project_tick_seconds or 300),
+                "tz_offset_minutes": tz_offset_minutes,
+                "start_ms": start_ms,
+                "end_ms": end_ms,
+                "web_app_enabled": web_app_enabled,
+                "web_app_name": web_app_name,
+                "stats": {
+                    "total_ticks": len(ticks),
+                    "total_movements": len(movement_segments),
+                    "total_events_count": len(all_cues),
+                    "returned_events_count": len(capped_cues),
+                    "truncated_events": len(capped_cues) < len(all_cues),
+                    "total_screenshots": total_screenshots,
+                },
+            },
+            "map": map_meta,
+            "zones": zones,
+            "checkpoints": checkpoints,
+            "agents": [agents_by_id[aid] for aid in sorted(agents_by_id)],
+            "ticks": ticks,
+            "movement_segments": movement_segments,
+            "event_cues": capped_cues,
+            "hotspots": hotspots,
+            "active_intervals": {
+                "raw": raw_active,
+                "paced": paced_active,
+            },
+        }
+
+        with _CACHE_LOCK:
+            _PLAYBACK_CACHE[cache_key] = (sig, payload)
+            _PLAYBACK_CACHE.move_to_end(cache_key)
+            while len(_PLAYBACK_CACHE) > _MAX_CACHE_ENTRIES:
+                _PLAYBACK_CACHE.popitem(last=False)
+
+        return payload

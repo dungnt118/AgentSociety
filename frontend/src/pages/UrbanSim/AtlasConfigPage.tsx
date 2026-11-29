@@ -207,6 +207,22 @@ export default function AtlasConfigPage() {
                     </Row>
                 </Card>
 
+                <Alert
+                    type="info"
+                    showIcon
+                    message="Trang Cấu hình Kết nối Bên ngoài Mới (AgentSociety v3)"
+                    description="EvidenceAtlas nay đã trở thành một preset trong hệ thống Connectors tổng quát (cùng RagFlow, REST API, MCP, Feed thị trường). Bạn vẫn có thể dùng trang này làm façade tương thích hoặc chuyển sang giao diện Connectors mới."
+                    action={
+                        <Button
+                            size="small"
+                            type="primary"
+                            onClick={() => navigate(`/urban-sim/${projectId}/connectors`)}
+                        >
+                            Mở Kết nối Bên ngoài
+                        </Button>
+                    }
+                />
+
                 {testError && (
                     <Alert
                         type="error"
@@ -302,7 +318,7 @@ export default function AtlasConfigPage() {
 
                                 <Form.Item
                                     name="attach_screenshot_on_ask"
-                                    label="Đính kèm ảnh chụp màn hình QLTN gần nhất khi hỏi (<= 1.5MB)"
+                                    label="Đính kèm ảnh chụp màn hình gần nhất khi hỏi (<= 1.5MB)"
                                     valuePropName="checked"
                                 >
                                     <Switch />
@@ -326,14 +342,26 @@ export default function AtlasConfigPage() {
                         <Col xs={24} lg={10}>
                             <Card
                                 size="small"
-                                title={<Space><SafetyCertificateOutlined /><span>Guardrail An toàn trên QLTN Sandbox</span></Space>}
+                                title={<Space><SafetyCertificateOutlined /><span>Guardrail An toàn trên Ứng dụng Web</span></Space>}
+                                extra={
+                                    <Button size="small" type="link" onClick={() => navigate(`/urban-sim/${projectId}/connectors`)}>
+                                        Mở Hồ sơ Web App (/connectors)
+                                    </Button>
+                                }
                             >
+                                <Alert
+                                    type="info"
+                                    showIcon
+                                    style={{ marginBottom: 12 }}
+                                    message="Đồng bộ 2 chiều SSOT với Hồ sơ Ứng dụng Web (/connectors)"
+                                    description="Mọi thay đổi Guardrail tại đây tự động đồng bộ nguyên tử sang WebAppProfile và ngược lại."
+                                />
                                 <Form.Item name="guardrail_mode" label="Chế độ bảo vệ thao tác Web">
                                     <Select
                                         options={[
-                                            { value: "SAFE_WRITE", label: "SAFE_WRITE (Khuyên dùng: gắn tiền tố & chặn xóa/chốt sổ)" },
+                                            { value: "SAFE_WRITE", label: "SAFE_WRITE (Khuyên dùng: gắn tiền tố & chặn nút nhạy cảm)" },
                                             { value: "READ_ONLY", label: "READ_ONLY (Chỉ cho xem, chặn mọi nút ghi)" },
-                                            { value: "FULL_RBAC", label: "FULL_RBAC (Theo quyền tài khoản QLTN)" },
+                                            { value: "FULL_RBAC", label: "FULL_RBAC (Theo quyền tài khoản ứng dụng)" },
                                         ]}
                                     />
                                 </Form.Item>

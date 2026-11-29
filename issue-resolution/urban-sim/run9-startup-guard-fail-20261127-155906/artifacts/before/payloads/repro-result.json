@@ -1,0 +1,36 @@
+{
+  "phase": "before",
+  "run9_db_snapshot": {
+    "id": "urbrun_009_09a20d",
+    "project_id": "proj_5737687c333e",
+    "run_number": 9,
+    "status": "FAILED",
+    "step_count": 0,
+    "total_steps": 20,
+    "error_message": "Tiến trình mô phỏng kết thúc bất thường (exit=1). Xem output.log.",
+    "total_tokens": 0
+  },
+  "run9_output_log": "[2026-11-27 08:51:06] INFO    Environment validation passed\n[2026-11-27 08:51:06] INFO    Loading config from /workspace/urban_sim_runs/mulberrylane/urbrun_009_09a20d/init/init_config.json\n[2026-11-27 08:51:06] INFO    Loading steps from /workspace/urban_sim_runs/mulberrylane/urbrun_009_09a20d/init/steps.yaml\n",
+  "after_compile": {
+    "agents_dir_exists": true,
+    "todo_pre_created": true,
+    "init_cfg_has_initial_todos": false
+  },
+  "cli_execution": {
+    "returncode": 1,
+    "stdout": "",
+    "stderr": "[2026-11-27 09:00:22] INFO    Environment validation passed\n[2026-11-27 09:00:22] INFO    Loading config from /tmp/issue_repro_run9_before/init/init_config.json\n[2026-11-27 09:00:22] INFO    Loading steps from /tmp/issue_repro_run9_before/init/steps.yaml\nrun_dir already contains previous run artifacts (agents). Use --resume to continue that run, or --overwrite to start fresh and delete those artifacts.\n",
+    "output_log": "[2026-11-27 09:00:22] INFO    Environment validation passed\n[2026-11-27 09:00:22] INFO    Loading config from /tmp/issue_repro_run9_before/init/init_config.json\n[2026-11-27 09:00:22] INFO    Loading steps from /tmp/issue_repro_run9_before/init/steps.yaml\n",
+    "pid_json": {},
+    "society_exists": false,
+    "seeded_todos_count": 3
+  },
+  "assertions": {
+    "NO_PRE_CREATED_AGENTS_DIR": false,
+    "CLI_EXIT_ZERO": false,
+    "SOCIETY_AND_SEEDED_TODO_CREATED": false
+  },
+  "all_passed": false,
+  "shot_ok": true,
+  "shot_container_path": "/tmp/issue_repro_shot_before.png"
+}

@@ -20,6 +20,9 @@ import {
     SortAscendingOutlined,
     SortDescendingOutlined,
     SunOutlined,
+    TeamOutlined,
+    ThunderboltOutlined,
+    VideoCameraOutlined,
 } from "@ant-design/icons";
 import {
     Alert,
@@ -31,6 +34,8 @@ import {
     Drawer,
     Empty,
     Grid,
+    Input,
+    InputNumber,
     Modal,
     Progress,
     Row,
@@ -47,7 +52,7 @@ import {
 } from "antd";
 import type { ColumnsType } from "antd/es/table";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useNavigate, useParams } from "react-router";
+import { useNavigate, useParams, useSearchParams } from "react-router";
 import { formatAtlasText } from "../../components/markdownHelpers";
 import { MarkdownWithMermaid } from "../../components/MarkdownWithMermaid";
 import {
@@ -57,10 +62,12 @@ import {
     urbanSimApi,
     UrbanEventItem,
     UrbanIncident,
+    UrbanSimEventTemplate,
     UrbanSimRunState,
 } from "../../services/urbanSimApi";
 import { CompetencyEvaluationTab } from "./components/CompetencyEvaluationTab";
 import { PersonaTimelineDrawer } from "./components/PersonaTimelineDrawer";
+import { RunCinemaReplayPlayer } from "./components/RunCinemaReplayPlayer";
 import { UrbanZoneMap } from "./components/UrbanZoneMap";
 
 const { Title, Text, Paragraph } = Typography;
@@ -202,6 +209,11 @@ const STREAM_TAG_COLORS: Record<string, string> = {
     ATLAS: "cyan",
     COMM: "purple",
     INCIDENT: "volcano",
+    CHANNEL: "geekblue",
+    WORLD: "red",
+    SOCIAL: "magenta",
+    HUMAN: "green",
+    SYSTEM: "gold",
 };
 
 interface DayNightVisualTheme {
@@ -275,9 +287,21 @@ function getDayNightVisualTheme(
     };
 }
 
+const ALLOWED_MONITOR_TABS = new Set([
+    "overview",
+    "replay",
+    "web",
+    "atlas",
+    "comm",
+    "social",
+    "world",
+    "competency",
+]);
+
 export default function RunMonitorPage() {
     const { projectId = "", runId = "" } = useParams();
     const navigate = useNavigate();
+    const [searchParams, setSearchParams] = useSearchParams();
     const screens = Grid.useBreakpoint();
     const isMobile = screens.md === false;
 
@@ -285,7 +309,23 @@ export default function RunMonitorPage() {
     const [runState, setRunState] = useState<UrbanSimRunState | null>(null);
     const [events, setEvents] = useState<UrbanEventItem[]>([]);
     const [agentFilter, setAgentFilter] = useState<number | "ALL">("ALL");
-    const [activeTab, setActiveTab] = useState<string>("overview");
+    const tabParam = searchParams.get("tab") || "";
+    const activeTab = ALLOWED_MONITOR_TABS.has(tabParam) ? tabParam : "overview";
+    const setActiveTab = useCallback(
+        (nextTab: string) => {
+            const valid = ALLOWED_MONITOR_TABS.has(nextTab) ? nextTab : "overview";
+            setSearchParams(
+                (prev) => {
+                    const next = new URLSearchParams(prev);
+                    if (valid === "overview") next.delete("tab");
+                    else next.set("tab", valid);
+                    return next;
+                },
+                { replace: true }
+            );
+        },
+        [setSearchParams]
+    );
     const [timelineAgentId, setTimelineAgentId] = useState<number | null>(null);
     const [costDrawerOpen, setCostDrawerOpen] = useState(false);
     const [lightboxSrc, setLightboxSrc] = useState<string | null>(null);
@@ -294,6 +334,7 @@ export default function RunMonitorPage() {
     const [feedbackSent, setFeedbackSent] = useState<Record<string, "LIKE" | "DISLIKE">>({});
     const [exportingFormat, setExportingFormat] = useState<"markdown" | "json" | null>(null);
     const [exportFilteredOnly, setExportFilteredOnly] = useState(false);
+    const [externalStreamFilter, setExternalStreamFilter] = useState<"ALL" | "CHANNEL" | "ATLAS">("ALL");
     const [agentTableGroupFilter, setAgentTableGroupFilter] = useState<
         "ALL" | "BQL" | "RESIDENT" | "ACTIVE"
     >("ALL");
@@ -301,8 +342,17 @@ export default function RunMonitorPage() {
     const [liveClockOverride, setLiveClockOverride] = useState<{
         runId: string;
         epochMs: number;
+        visualEpochMs: number;
         subTickFrac: number;
     } | null>(null);
+    const [injectDrawerOpen, setInjectDrawerOpen] = useState(false);
+    const [eventTemplates, setEventTemplates] = useState<UrbanSimEventTemplate[]>([]);
+    const [injectTemplateKey, setInjectTemplateKey] = useState<string>("flood_basement_b1");
+    const [injectZones, setInjectZones] = useState<string[]>([]);
+    const [injectCheckpoints, setInjectCheckpoints] = useState<string[]>([]);
+    const [injectSeverity, setInjectSeverity] = useState<number>(0.8);
+    const [injectNote, setInjectNote] = useState<string>("");
+    const [injectBusy, setInjectBusy] = useState(false);
 
     const latestSeqRef = useRef<number>(0);
     const stateDigestRef = useRef<string>("");
@@ -490,10 +540,68 @@ export default function RunMonitorPage() {
 
     const webEvents = useMemo(() => filteredEvents.filter((e) => e.stream === "WEB"), [filteredEvents]);
     const atlasEvents = useMemo(() => filteredEvents.filter((e) => e.stream === "ATLAS"), [filteredEvents]);
+    const channelEvents = useMemo(() => filteredEvents.filter((e) => e.stream === "CHANNEL"), [filteredEvents]);
+    const externalEvents = useMemo(
+        () =>
+            filteredEvents.filter((e) => {
+                if (externalStreamFilter === "ATLAS") return e.stream === "ATLAS";
+                if (externalStreamFilter === "CHANNEL") return e.stream === "CHANNEL";
+                return e.stream === "ATLAS" || e.stream === "CHANNEL";
+            }),
+        [externalStreamFilter, filteredEvents]
+    );
     const commEvents = useMemo(
         () => filteredEvents.filter((e) => e.stream === "COMM" || e.stream === "INCIDENT"),
         [filteredEvents]
     );
+    const worldEventsStream = useMemo(
+        () => filteredEvents.filter((e) => e.stream === "WORLD"),
+        [filteredEvents]
+    );
+    const socialEventsStream = useMemo(
+        () => filteredEvents.filter((e) => e.stream === "SOCIAL"),
+        [filteredEvents]
+    );
+
+    const openInjectDrawer = async () => {
+        setInjectDrawerOpen(true);
+        if (eventTemplates.length === 0 && projectId) {
+            try {
+                const tpls = await urbanSimApi.listEventTemplates(projectId);
+                setEventTemplates(tpls);
+                if (tpls.length > 0 && !tpls.some((t) => t.template_key === injectTemplateKey)) {
+                    setInjectTemplateKey(tpls[0].template_key);
+                }
+            } catch {
+                // ignore optional preload failure
+            }
+        }
+    };
+
+    const handleInjectSubmit = async () => {
+        if (!projectId || !runId || !injectTemplateKey) return;
+        setInjectBusy(true);
+        try {
+            const cmdId = `ui_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+            const res = await urbanSimApi.injectWorldEvent(projectId, runId, {
+                command_id: cmdId,
+                template_key: injectTemplateKey,
+                target_zones: injectZones,
+                target_checkpoints: injectCheckpoints,
+                severity: injectSeverity,
+                note: injectNote,
+            });
+            message.success(
+                `Đã gửi lệnh bơm sự kiện '${res.command.template_key}' (${res.command.status}) — áp tại biên tick kế tiếp.`
+            );
+            setInjectNote("");
+            await fetchIncremental(true);
+        } catch (err) {
+            message.error(err instanceof Error ? err.message : "Bơm sự kiện thất bại");
+        } finally {
+            setInjectBusy(false);
+        }
+    };
 
     const modelRows: ModelRowItem[] = useMemo(() => {
         const models = runState?.cost?.models || {};
@@ -527,20 +635,28 @@ export default function RunMonitorPage() {
         const updateClock = () => {
             const next = computeInterpolatedSimState(runState, Date.now());
             if (!next) return;
+            const sc = runState.sim_clock;
+            const tickMs = Math.max(1000, Number(sc?.tick_seconds || 300) * 1000);
+            const estWallMs = Math.max(8_000, Number(sc?.estimated_tick_wall_seconds || 45) * 1000);
+            const tickStartedMs = Date.parse(sc?.tick_started_at || runState.run.started_at || "");
+            const baseMs = Date.parse(sc?.current_sim_time || runState.run.current_sim_time || "");
+            const rawElapsed = Number.isFinite(tickStartedMs) ? Math.max(0, Date.now() - tickStartedMs) : 0;
+            // Independent smooth trajectory clock (unbounded past 0.95 cap for continuous walking)
+            const trajectoryEpochMs = Number.isNaN(baseMs)
+                ? next.epochMs
+                : baseMs + Math.round(Math.min(1.0, rawElapsed / estWallMs) * tickMs);
+
             setLiveClockOverride((prev) => {
                 const sameRun = prev && prev.runId === runId;
-                const tickMs = Math.max(1000, Number(runState.sim_clock?.tick_seconds || 900) * 1000);
-                const baseMs = Date.parse(
-                    runState.sim_clock?.current_sim_time || runState.run.current_sim_time || ""
-                );
                 const capMs = Number.isNaN(baseMs) ? next.epochMs : baseMs + Math.round(0.95 * tickMs);
                 const monoMs = sameRun ? Math.min(capMs, Math.max(prev.epochMs, next.epochMs)) : next.epochMs;
+                const monoVisualMs = sameRun ? Math.max(prev.visualEpochMs, trajectoryEpochMs) : trajectoryEpochMs;
                 const monoFrac = sameRun ? Math.min(0.95, Math.max(prev.subTickFrac, next.subTickFrac)) : next.subTickFrac;
-                return { runId, epochMs: monoMs, subTickFrac: monoFrac };
+                return { runId, epochMs: monoMs, visualEpochMs: monoVisualMs, subTickFrac: monoFrac };
             });
         };
-        const bootTimer = window.setTimeout(updateClock, 60);
-        const timer = window.setInterval(updateClock, 1000);
+        const bootTimer = window.setTimeout(updateClock, 40);
+        const timer = window.setInterval(updateClock, 250);
         return () => {
             window.clearTimeout(bootTimer);
             window.clearInterval(timer);
@@ -570,7 +686,8 @@ export default function RunMonitorPage() {
         );
     }
 
-    const { run, sim_clock, cost, project, digital_map, stream_counts, zones, checkpoints, recent_movements, incidents, agent_statuses } = runState;
+    const { run, sim_clock, cost, project, digital_map, stream_counts, world_events, zones, checkpoints, recent_movements, incidents, agent_statuses } = runState;
+    const webAppName = project.web_app_name || "Ứng dụng Web";
     const openIncidentsCount = incidents.filter((i) => i.status !== "RESOLVED").length;
     const budget = Number(project.max_cost_usd_per_run || 0);
     const budgetPct = budget > 0 ? Math.min(100, Math.round((cost.cost_usd / budget) * 100)) : 0;
@@ -872,7 +989,7 @@ export default function RunMonitorPage() {
     ];
 
     return (
-        <div style={{ padding: "16px", maxWidth: 1400, margin: "0 auto" }}>
+        <div style={{ padding: isMobile ? 12 : 16, maxWidth: 1400, margin: "0 auto", overflowX: "hidden" }}>
             <Space direction="vertical" size="middle" style={{ width: "100%" }}>
                 <Card size="small">
                     <Row gutter={[12, 12]} align="middle" justify="space-between">
@@ -937,6 +1054,14 @@ export default function RunMonitorPage() {
                                 >
                                     Hành trình Persona
                                 </Button>
+                                {["CREATED", "STARTING", "RUNNING", "PAUSING", "PAUSED"].includes(run.status) && (
+                                    <Button
+                                        icon={<ThunderboltOutlined />}
+                                        onClick={() => void openInjectDrawer()}
+                                    >
+                                        Bơm sự kiện
+                                    </Button>
+                                )}
                                 {["STARTING", "RUNNING"].includes(run.status) && (
                                     <Button
                                         icon={<PauseOutlined />}
@@ -956,6 +1081,15 @@ export default function RunMonitorPage() {
                                         Resume
                                     </Button>
                                 )}
+                                <Button
+                                    data-testid="monitor-open-replay-btn"
+                                    type={activeTab === "replay" ? "primary" : "default"}
+                                    icon={<VideoCameraOutlined />}
+                                    disabled={run.step_count === 0}
+                                    onClick={() => setActiveTab("replay")}
+                                >
+                                    {isMobile ? "Xem lại" : "Xem lại Video (Replay)"}
+                                </Button>
                                 <Button icon={<ReloadOutlined />} onClick={() => void fetchIncremental(true)}>
                                     Làm mới
                                 </Button>
@@ -969,7 +1103,7 @@ export default function RunMonitorPage() {
                         type="warning"
                         showIcon
                         message={`Run đang tạm dừng (${run.pause_reason})`}
-                        description="Toàn bộ trạng thái Web storage_state, EvidenceAtlas bot_session_id và chỉ số token lũy kế đã lưu an toàn. Bấm Resume để chạy tiếp."
+                        description="Toàn bộ trạng thái Web storage_state, phiên kênh hỗ trợ và chỉ số token lũy kế đã lưu an toàn. Bấm Resume để chạy tiếp."
                     />
                 )}
                 {run.error_message && run.status === "FAILED" && (
@@ -990,19 +1124,30 @@ export default function RunMonitorPage() {
                                     <ClockCircleOutlined /> {dayLabel}
                                 </Text>
                                 {currentSimParsed && (
-                                    <Tag
-                                        icon={isDaytime ? <SunOutlined /> : <MoonOutlined />}
-                                        style={{
-                                            marginInlineEnd: 0,
-                                            fontSize: 11,
-                                            fontWeight: 600,
-                                            background: clockTheme.pillBackground,
-                                            color: clockTheme.pillText,
-                                            border: clockTheme.pillBorder,
-                                        }}
-                                    >
-                                        {dayNightLabel}
-                                    </Tag>
+                                    <Space size={4}>
+                                        {sim_clock?.tick_mode && sim_clock.tick_mode !== "fixed" && (
+                                            <Tag color={sim_clock.tick_mode === "event_crisis" ? "red" : sim_clock.tick_mode === "night_sleep" ? "purple" : "cyan"} style={{ marginInlineEnd: 0, fontSize: 10 }}>
+                                                {sim_clock.tick_mode === "event_crisis"
+                                                    ? "Sự kiện"
+                                                    : sim_clock.tick_mode === "night_sleep"
+                                                      ? "Ngủ đêm"
+                                                      : "Ban ngày"}
+                                            </Tag>
+                                        )}
+                                        <Tag
+                                            icon={isDaytime ? <SunOutlined /> : <MoonOutlined />}
+                                            style={{
+                                                marginInlineEnd: 0,
+                                                fontSize: 11,
+                                                fontWeight: 600,
+                                                background: clockTheme.pillBackground,
+                                                color: clockTheme.pillText,
+                                                border: clockTheme.pillBorder,
+                                            }}
+                                        >
+                                            {dayNightLabel}
+                                        </Tag>
+                                    </Space>
                                 )}
                             </Space>
                             <div style={{ display: "flex", alignItems: "baseline", gap: 8, marginTop: 2, flexWrap: "wrap" }}>
@@ -1073,12 +1218,12 @@ export default function RunMonitorPage() {
                     </Col>
                     <Col xs={12} sm={12} md={12} lg={5}>
                         <Card size="small">
-                            <Text type="secondary">Thao tác Web / Hỏi Atlas</Text>
+                            <Text type="secondary">Thao tác Web / Kênh ngoài</Text>
                             <div style={{ fontSize: 20, fontWeight: 700 }}>
-                                {stream_counts.WEB} Web · {stream_counts.ATLAS} Atlas
+                                {stream_counts.WEB} Web · {stream_counts.ATLAS} Atlas · {stream_counts.CHANNEL || 0} Kênh
                             </div>
                             <Text type="secondary" style={{ fontSize: 12 }}>
-                                Playwright + EvidenceAtlas CSKH
+                                Playwright + Gateway & EvidenceAtlas
                             </Text>
                         </Card>
                     </Col>
@@ -1103,8 +1248,28 @@ export default function RunMonitorPage() {
                 <Card size="small">
                     <Tabs
                         activeKey={activeTab}
-                        onChange={(k) => setActiveTab(k)}
+                        onChange={setActiveTab}
                         items={[
+                            {
+                                key: "competency",
+                                label: (
+                                    <Space size={6}>
+                                        <ExperimentOutlined />
+                                        <span>Đánh giá Năng lực & Tri thức</span>
+                                    </Space>
+                                ),
+                                children: (
+                                    <CompetencyEvaluationTab
+                                        active={activeTab === "competency"}
+                                        projectId={projectId}
+                                        runId={runId}
+                                        agentFilter={agentFilter}
+                                        agents={agent_statuses}
+                                        onInspectAgent={openPersonaTimeline}
+                                        onClearAgentFilter={() => setAgentFilter("ALL")}
+                                    />
+                                ),
+                            },
                             {
                                 key: "overview",
                                 label: "Tổng quan & Khu vực",
@@ -1120,6 +1285,12 @@ export default function RunMonitorPage() {
                                             checkpoints={checkpoints || []}
                                             agentStatuses={agent_statuses}
                                             recentMovements={recent_movements || []}
+                                            worldEvents={world_events}
+                                            visualSimEpochMs={
+                                                isRunningActive
+                                                    ? (liveClockOverride?.visualEpochMs ?? currentSimParsed?.epochMs ?? null)
+                                                    : (currentSimParsed?.epochMs ?? null)
+                                            }
                                             onOpenAgentTimeline={openPersonaTimeline}
                                         />
                                         <Card size="small" title={`Danh sách Sự vụ Cư dân ↔ BQL (${incidents.length})`}>
@@ -1199,11 +1370,31 @@ export default function RunMonitorPage() {
                                 ),
                             },
                             {
+                                key: "replay",
+                                label: (
+                                    <Space size={6}>
+                                        <VideoCameraOutlined />
+                                        <span>Xem lại Video (Replay)</span>
+                                    </Space>
+                                ),
+                                children: (
+                                    <RunCinemaReplayPlayer
+                                        active={activeTab === "replay"}
+                                        projectId={projectId}
+                                        runId={runId}
+                                        runStatus={run.status}
+                                        runStepCount={run.step_count}
+                                        onOpenAgentTimeline={openPersonaTimeline}
+                                        onOpenLightbox={openLightbox}
+                                    />
+                                ),
+                            },
+                            {
                                 key: "web",
                                 label: (
                                     <Space size={6}>
                                         <GlobalOutlined />
-                                        <span>Thao tác Web QLTN ({webEvents.length})</span>
+                                        <span>Thao tác Web · {webAppName} ({webEvents.length})</span>
                                     </Space>
                                 ),
                                 children: webEvents.length === 0 ? (
@@ -1284,18 +1475,30 @@ export default function RunMonitorPage() {
                                 label: (
                                     <Space size={6}>
                                         <ApiOutlined />
-                                        <span>Hỏi đáp CSKH EvidenceAtlas ({atlasEvents.length})</span>
+                                        <span>Kênh bên ngoài & CSKH ({atlasEvents.length + channelEvents.length})</span>
                                     </Space>
                                 ),
                                 children: (
                                     <Space direction="vertical" size="small" style={{ width: "100%" }}>
                                         <Card size="small" style={{ background: "#f8fafc" }}>
                                             <Row gutter={[12, 8]} align="middle" justify="space-between">
-                                                <Col xs={24} md={12}>
+                                                <Col xs={24} md={14}>
                                                     <Space wrap size={8}>
                                                         <Text strong>
-                                                            Tổng số lượt Hỏi Đáp CSKH: {stream_counts.ATLAS}
+                                                            Atlas QA: {stream_counts.ATLAS} · Kênh ngoài: {stream_counts.CHANNEL || 0}
                                                         </Text>
+                                                        <Segmented
+                                                            size="small"
+                                                            value={externalStreamFilter}
+                                                            onChange={(val) =>
+                                                                setExternalStreamFilter(val as "ALL" | "CHANNEL" | "ATLAS")
+                                                            }
+                                                            options={[
+                                                                { label: `Tất cả (${atlasEvents.length + channelEvents.length})`, value: "ALL" },
+                                                                { label: `Kênh ngoài (${channelEvents.length})`, value: "CHANNEL" },
+                                                                { label: `CSKH Atlas (${atlasEvents.length})`, value: "ATLAS" },
+                                                            ]}
+                                                        />
                                                         {agentFilter !== "ALL" && (
                                                             <Checkbox
                                                                 checked={exportFilteredOnly}
@@ -1308,7 +1511,7 @@ export default function RunMonitorPage() {
                                                 </Col>
                                                 <Col
                                                     xs={24}
-                                                    md={12}
+                                                    md={10}
                                                     style={{
                                                         display: "flex",
                                                         justifyContent: isMobile ? "flex-start" : "flex-end",
@@ -1344,10 +1547,45 @@ export default function RunMonitorPage() {
                                             </Row>
                                         </Card>
 
-                                        {atlasEvents.length === 0 ? (
-                                            <Empty description="Chưa có lượt hỏi đáp EvidenceAtlas nào" />
+                                        {externalEvents.length === 0 ? (
+                                            <Empty description="Chưa có lượt gọi Kênh bên ngoài hoặc EvidenceAtlas nào" />
                                         ) : (
-                                            atlasEvents.map((ev) => {
+                                            externalEvents.map((ev) => {
+                                                if (ev.stream === "CHANNEL") {
+                                                    const ckey = String(ev.details?.connector_key || "");
+                                                    const opName = String(ev.details?.operation || "");
+                                                    const trust = String(ev.details?.trust_level || "");
+                                                    const asOf = String(ev.details?.as_of || "");
+                                                    const voice = String(ev.details?.persona_voice || ev.details?.error || ev.summary || "");
+                                                    return (
+                                                        <Card key={ev.seq} size="small">
+                                                            <Space wrap size={6}>
+                                                                <Tag color={ev.ok ? "geekblue" : "red"}>
+                                                                    #{ev.seq} {ev.action}
+                                                                </Tag>
+                                                                {ckey && <Tag>{ckey}{opName ? `.${opName}` : ""}</Tag>}
+                                                                {trust && (
+                                                                    <Tag color={trust === "TRUSTED_GUIDANCE" ? "green" : "orange"}>
+                                                                        {trust}
+                                                                    </Tag>
+                                                                )}
+                                                                {asOf && <Tag>as_of: {asOf}</Tag>}
+                                                                <Text
+                                                                    strong
+                                                                    style={ev.agent_id !== null ? { cursor: "pointer", color: "#1d4ed8" } : undefined}
+                                                                    onClick={
+                                                                        ev.agent_id !== null
+                                                                            ? () => openPersonaTimeline(ev.agent_id!)
+                                                                            : undefined
+                                                                    }
+                                                                >
+                                                                    {ev.agent_name}
+                                                                </Text>
+                                                            </Space>
+                                                            <Paragraph style={{ margin: "6px 0 0" }}>{voice}</Paragraph>
+                                                        </Card>
+                                                    );
+                                                }
                                                 const q = formatAtlasText(String(ev.details?.question || ev.summary));
                                                 const ans = String(ev.details?.answer || ev.details?.error || "");
                                                 const routeHint = String(ev.details?.route_hint || "");
@@ -1474,23 +1712,129 @@ export default function RunMonitorPage() {
                                 ),
                             },
                             {
-                                key: "competency",
+                                key: "social",
                                 label: (
                                     <Space size={6}>
-                                        <ExperimentOutlined />
-                                        <span>Đánh giá Năng lực & Tri thức</span>
+                                        <TeamOutlined />
+                                        <span>Mạng xã hội ({stream_counts.SOCIAL || socialEventsStream.length})</span>
                                     </Space>
                                 ),
                                 children: (
-                                    <CompetencyEvaluationTab
-                                        active={activeTab === "competency"}
-                                        projectId={projectId}
-                                        runId={runId}
-                                        agentFilter={agentFilter}
-                                        agents={agent_statuses}
-                                        onInspectAgent={openPersonaTimeline}
-                                        onClearAgentFilter={() => setAgentFilter("ALL")}
-                                    />
+                                    <Space direction="vertical" size="middle" style={{ width: "100%" }}>
+                                        <Row gutter={[12, 12]}>
+                                            <Col xs={12} sm={6}>
+                                                <Card size="small">
+                                                    <Text type="secondary">Tổng tin tức / Thông điệp</Text>
+                                                    <div style={{ fontSize: 18, fontWeight: 700 }}>
+                                                        {runState?.social_summary?.total_information_items ?? 0}
+                                                    </div>
+                                                </Card>
+                                            </Col>
+                                            <Col xs={12} sm={6}>
+                                                <Card size="small">
+                                                    <Text type="secondary">Bài nhóm chat tòa</Text>
+                                                    <div style={{ fontSize: 18, fontWeight: 700 }}>
+                                                        {runState?.social_summary?.total_group_posts ?? 0}
+                                                    </div>
+                                                </Card>
+                                            </Col>
+                                            <Col xs={12} sm={6}>
+                                                <Card size="small">
+                                                    <Text type="secondary">Tin nhắn trực tiếp</Text>
+                                                    <div style={{ fontSize: 18, fontWeight: 700 }}>
+                                                        {runState?.social_summary?.total_direct_social_messages ?? 0}
+                                                    </div>
+                                                </Card>
+                                            </Col>
+                                            <Col xs={12} sm={6}>
+                                                <Card size="small">
+                                                    <Text type="secondary">Hộ gia đình (Sơ tán)</Text>
+                                                    <div style={{ fontSize: 18, fontWeight: 700 }}>
+                                                        {runState?.social_summary?.total_households ?? 0} ({runState?.social_summary?.evacuating_households ?? 0})
+                                                    </div>
+                                                </Card>
+                                            </Col>
+                                        </Row>
+                                        {socialEventsStream.length === 0 ? (
+                                            <Empty description="Chưa ghi nhận lan truyền tin hay tương tác mạng xã hội nào trong Run này" />
+                                        ) : (
+                                            <Space direction="vertical" size="small" style={{ width: "100%" }}>
+                                                {socialEventsStream.map((ev) => (
+                                                    <Card key={ev.seq} size="small">
+                                                        <Space wrap size={6}>
+                                                            <Tag color="magenta">#{ev.seq} {ev.action}</Tag>
+                                                            <Text
+                                                                strong
+                                                                style={ev.agent_id !== null ? { cursor: "pointer", color: "#1d4ed8" } : undefined}
+                                                                onClick={
+                                                                    ev.agent_id !== null
+                                                                        ? () => openPersonaTimeline(ev.agent_id!)
+                                                                        : undefined
+                                                                }
+                                                            >
+                                                                {ev.agent_name}
+                                                            </Text>
+                                                            {ev.sim_time && (
+                                                                <Text type="secondary" style={{ fontSize: 11 }}>
+                                                                    {formatEventSimTime(ev.sim_time)}
+                                                                </Text>
+                                                            )}
+                                                        </Space>
+                                                        <Paragraph style={{ margin: "6px 0 0" }}>{ev.summary}</Paragraph>
+                                                    </Card>
+                                                ))}
+                                            </Space>
+                                        )}
+                                    </Space>
+                                ),
+                            },
+                            {
+                                key: "world",
+                                label: (
+                                    <Space size={6}>
+                                        <FireOutlined />
+                                        <span>Sự kiện Thế giới ({stream_counts.WORLD || worldEventsStream.length})</span>
+                                    </Space>
+                                ),
+                                children: (
+                                    <Space direction="vertical" size="middle" style={{ width: "100%" }}>
+                                        {(world_events?.active_events?.length || 0) > 0 && (
+                                            <Alert
+                                                type="error"
+                                                showIcon
+                                                message={`Đang diễn ra ${world_events?.active_events?.length} sự kiện thế giới`}
+                                                description={
+                                                    <Space wrap>
+                                                        {world_events?.active_events?.map((ev) => (
+                                                            <Tag key={ev.event_id} color="red">
+                                                                {ev.name} ({ev.current_phase || "active"}) · {(ev.target_zones || []).join(", ")}
+                                                            </Tag>
+                                                        ))}
+                                                    </Space>
+                                                }
+                                            />
+                                        )}
+                                        {worldEventsStream.length === 0 ? (
+                                            <Empty description="Chưa ghi nhận sự kiện thế giới hay cảnh báo PADM nào trong Run này" />
+                                        ) : (
+                                            <Space direction="vertical" size="small" style={{ width: "100%" }}>
+                                                {worldEventsStream.map((ev) => (
+                                                    <Card key={ev.seq} size="small">
+                                                        <Space wrap size={6}>
+                                                            <Tag color="red">#{ev.seq} {ev.action}</Tag>
+                                                            <Text strong>{ev.agent_name}</Text>
+                                                            {ev.sim_time && (
+                                                                <Text type="secondary" style={{ fontSize: 11 }}>
+                                                                    {formatEventSimTime(ev.sim_time)}
+                                                                </Text>
+                                                            )}
+                                                        </Space>
+                                                        <Paragraph style={{ margin: "6px 0 0" }}>{ev.summary}</Paragraph>
+                                                    </Card>
+                                                ))}
+                                            </Space>
+                                        )}
+                                    </Space>
                                 ),
                             },
                         ]}
@@ -1531,6 +1875,109 @@ export default function RunMonitorPage() {
                 </Space>
             </Drawer>
 
+            <Drawer
+                title="Bơm Sự kiện Thế giới (Runtime Idempotent Inject)"
+                placement={isMobile ? "bottom" : "right"}
+                styles={{ wrapper: isMobile ? { height: "85vh" } : { width: 460 } }}
+                open={injectDrawerOpen}
+                onClose={() => setInjectDrawerOpen(false)}
+            >
+                <Space direction="vertical" size="middle" style={{ width: "100%" }}>
+                    <Alert
+                        type="info"
+                        showIcon
+                        message="Áp tại biên tick kế tiếp (PENDING → APPLIED@tick)"
+                        description="Hỗ trợ bơm cả khi RUNNING, PAUSING hoặc PAUSED. Mỗi lệnh có command_id duy nhất nên không bị áp trùng nếu restart/resume."
+                    />
+                    <div>
+                        <Text strong>Chọn Mẫu sự kiện:</Text>
+                        <Select
+                            style={{ width: "100%", marginTop: 4 }}
+                            value={injectTemplateKey}
+                            onChange={setInjectTemplateKey}
+                            options={
+                                eventTemplates.length > 0
+                                    ? eventTemplates.map((t) => ({ value: t.template_key, label: `${t.name} (${t.template_key})` }))
+                                    : [
+                                          { value: "flood_basement_b1", label: "Ngập hầm B1 (flood_basement_b1)" },
+                                          { value: "apartment_fire", label: "Cháy căn hộ (apartment_fire)" },
+                                          { value: "power_water_outage", label: "Mất điện / nước (power_water_outage)" },
+                                      ]
+                            }
+                        />
+                    </div>
+                    <div>
+                        <Text strong>Khu vực ảnh hưởng:</Text>
+                        <Select
+                            mode="multiple"
+                            style={{ width: "100%", marginTop: 4 }}
+                            placeholder="Mặc định chọn Zone đầu tiên nếu bỏ trống"
+                            value={injectZones}
+                            onChange={setInjectZones}
+                            options={zones.map((z) => ({ value: z.zone_key, label: `${z.name} (${z.zone_key})` }))}
+                        />
+                    </div>
+                    <div>
+                        <Text strong>Chốt đóng cửa thêm (tùy chọn):</Text>
+                        <Select
+                            mode="multiple"
+                            style={{ width: "100%", marginTop: 4 }}
+                            value={injectCheckpoints}
+                            onChange={setInjectCheckpoints}
+                            options={(checkpoints || []).map((c) => ({
+                                value: c.checkpoint_key,
+                                label: `${c.name} (${c.checkpoint_key})`,
+                            }))}
+                        />
+                    </div>
+                    <div>
+                        <Text strong>Mức độ (Severity 0.1 → 1.0):</Text>
+                        <InputNumber
+                            min={0.1}
+                            max={1.0}
+                            step={0.05}
+                            style={{ width: "100%", marginTop: 4 }}
+                            value={injectSeverity}
+                            onChange={(v) => setInjectSeverity(Number(v ?? 0.8))}
+                        />
+                    </div>
+                    <div>
+                        <Text strong>Ghi chú (tùy chọn):</Text>
+                        <Input
+                            style={{ marginTop: 4 }}
+                            value={injectNote}
+                            onChange={(e) => setInjectNote(e.target.value)}
+                            placeholder="vd: Giả lập mưa lớn 09:30"
+                        />
+                    </div>
+                    <Button
+                        type="primary"
+                        danger
+                        icon={<ThunderboltOutlined />}
+                        loading={injectBusy}
+                        onClick={() => void handleInjectSubmit()}
+                        block
+                    >
+                        Kích hoạt Sự kiện tại biên tick kế
+                    </Button>
+
+                    <Card size="small" title={`Lệnh đã gửi (${(world_events?.pending_commands?.length || 0) + (world_events?.applied_commands?.length || 0)})`}>
+                        {[...(world_events?.pending_commands || []), ...(world_events?.applied_commands || [])].length === 0 ? (
+                            <Text type="secondary">Chưa có lệnh inject nào.</Text>
+                        ) : (
+                            <Space direction="vertical" size={6} style={{ width: "100%" }}>
+                                {[...(world_events?.pending_commands || []), ...(world_events?.applied_commands || [])].map((cmd) => (
+                                    <div key={cmd.command_id} style={{ fontSize: 12, borderBottom: "1px solid #f1f5f9", paddingBottom: 4 }}>
+                                        <Tag color={cmd.status === "APPLIED" ? "green" : "orange"}>{cmd.status}{cmd.applied_tick ? `@tick${cmd.applied_tick}` : ""}</Tag>
+                                        <Text code>{cmd.template_key}</Text> → {(cmd.target_zones || []).join(", ") || "mặc định"}
+                                    </div>
+                                ))}
+                            </Space>
+                        )}
+                    </Card>
+                </Space>
+            </Drawer>
+
             <PersonaTimelineDrawer
                 open={timelineAgentId !== null}
                 projectId={projectId}
@@ -1544,7 +1991,7 @@ export default function RunMonitorPage() {
 
             <Modal
                 open={Boolean(lightboxSrc)}
-                title={lightboxCaption || "Ảnh chụp màn hình QLTN"}
+                title={lightboxCaption || "Ảnh chụp màn hình Web App"}
                 footer={null}
                 centered
                 destroyOnHidden

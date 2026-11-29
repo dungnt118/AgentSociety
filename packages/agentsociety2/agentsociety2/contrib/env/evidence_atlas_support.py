@@ -108,7 +108,29 @@ def naturalize_support_question(question: str, role_title: str = "") -> str:
 
 
 class EvidenceAtlasSupportEnv(EnvBase):
-    """Kênh trao đổi với Đội ngũ hỗ trợ / CSKH Thần Nông dành cho nhân sự BQL dùng phần mềm từ con số 0."""
+    """[Deprecated v2 Compatibility Shim] Kênh trao đổi với Đội ngũ hỗ trợ / CSKH Thần Nông.
+
+    Dùng để tương thích resume Run v2 và dự án chưa chuyển sang ``ExternalChannelGatewayEnv`` + preset ``evidence_atlas``.
+    """
+
+    SUPPORT_ROUTING_TOOL: ClassVar[str] = "ask_atlas_support"
+
+    @staticmethod
+    def get_support_routing_hint(ctx: dict[str, Any] | None = None) -> str:
+        if isinstance(ctx, dict) and (ctx.get("attach_screenshot") or ctx.get("support_request")):
+            return (
+                "\n5. **CRITICAL SUPPORT ROUTING**: The caller explicitly requested vendor support "
+                "(`attach_screenshot=True` / `support_request=True`). You MUST invoke "
+                "`ask_atlas_support(question=..., current_url=..., attach_screenshot=True)` — "
+                "DO NOT replace it with web clicking or navigation tools. "
+                "If evaluating a prior reply, call `rate_support_answer(message_id=..., vote='LIKE'|'DISLIKE', reason=...)`."
+            )
+        return (
+            "\n5. **Support Escalation & Rating Routing**: Whenever `<instruction>` asks to question/consult "
+            "the support team or mentions `ask_atlas_support`, invoke `ask_atlas_support` with a natural Vietnamese `question`. "
+            "Whenever `<instruction>` asks to rate/evaluate a support answer (`rate_support_answer`, LIKE/DISLIKE), "
+            "invoke `rate_support_answer(message_id=..., vote='LIKE'|'DISLIKE', reason=..., category=...)`."
+        )
 
     _agent_state_columns: ClassVar[list[ColumnDef]] = [
         ColumnDef("bot_session_id", "TEXT"),
@@ -432,6 +454,23 @@ class EvidenceAtlasSupportEnv(EnvBase):
             if int(t.get("agent_id", -1)) == aid
         ]
         if existing_pending:
+            pending_tid = str(existing_pending[0].get("ticket_id") or "")
+            append_urban_event(
+                self._events_log_path,
+                stream="ATLAS",
+                agent_id=aid,
+                agent_name=name,
+                role_title=role,
+                action="ask_atlas_support_pending",
+                summary=f"{name} thử hỏi CSKH nhưng đang chờ {pending_tid} (ALREADY_PENDING)",
+                sim_time=self.t,
+                ok=True,
+                details={
+                    "status": "ALREADY_PENDING",
+                    "pending_tickets": existing_pending,
+                    "attempted_question": q_clean,
+                },
+            )
             return {
                 "ok": True,
                 "status": "ALREADY_PENDING",
@@ -451,6 +490,8 @@ class EvidenceAtlasSupportEnv(EnvBase):
             "agent_id": aid,
             "question": q_clean[:200],
             "created_at": datetime.now(UTC).isoformat(),
+            "created_sim_time": self.t.isoformat() if self.t else None,
+            "asked_step": self._step_counter,
             "dispatched_async": False,
         }
         self._pending_tickets[ticket_id] = ticket_meta
@@ -552,7 +593,14 @@ class EvidenceAtlasSupportEnv(EnvBase):
                             summary=f"Lỗi hỏi Atlas [{ticket_id}]: {last_error[:120]}",
                             sim_time=self.t,
                             ok=False,
-                            details={"ticket_id": ticket_id, "question": q_clean, "error": last_error},
+                            details={
+                                "ticket_id": ticket_id,
+                                "question": q_clean,
+                                "error": last_error,
+                                "asked_sim_time": ticket_meta.get("created_sim_time"),
+                                "asked_step": ticket_meta.get("asked_step"),
+                                "dispatched_async": bool(ticket_meta.get("dispatched_async")),
+                            },
                         )
                         err_out = {"ok": False, "error": last_error}
                         if ticket_meta.get("dispatched_async"):
@@ -591,6 +639,9 @@ class EvidenceAtlasSupportEnv(EnvBase):
                         "answer": answer_md,
                         "evaluation_target": eval_target,
                         "mcp_used": bool(resp_data.get("mcp_used")),
+                        "asked_sim_time": ticket_meta.get("created_sim_time"),
+                        "asked_step": ticket_meta.get("asked_step"),
+                        "dispatched_async": bool(ticket_meta.get("dispatched_async")),
                     }
                     self._qa_history[aid].append(record)
                     self._qa_history[aid] = self._qa_history[aid][-15:]
@@ -610,14 +661,19 @@ class EvidenceAtlasSupportEnv(EnvBase):
                         ok=True,
                         details=record,
                     )
+                    msg_id = str(resp_data.get("assistant_message_id") or "")
                     return {
                         "ok": True,
                         "ticket_id": ticket_id,
                         "bot_session_id": bot_sess_id,
-                        "assistant_message_id": resp_data.get("assistant_message_id"),
+                        "assistant_message_id": msg_id or None,
                         "answer": answer_md,
                         "evaluation_target": eval_target,
-                        "hint": "Hãy ghi nhớ hướng dẫn từ đội ngũ hỗ trợ qua finish(memories=[...]) hoặc notes/atlas_guides.md rồi quay lại thao tác QLTN.",
+                        "next_step_guidance": (
+                            "1) Ghi chú hướng dẫn và quay lại Web kiểm chứng thao tác thực tế (`navigate_web_path`/`click_web_text`). "
+                            f"2) Sau khi kiểm chứng xong, gọi `rate_support_answer(message_id='{msg_id}', vote='LIKE'|'DISLIKE', reason=...)` để khép kín vòng hỗ trợ."
+                        ),
+                        "hint": "Hãy lưu hướng dẫn, thử lại thao tác trên Web để xác nhận rồi đánh giá câu trả lời qua rate_support_answer.",
                     }
             except asyncio.CancelledError:
                 raise
@@ -637,6 +693,24 @@ class EvidenceAtlasSupportEnv(EnvBase):
             return await asyncio.wait_for(asyncio.shield(task), timeout=self._async_dispatch_after_sec)
         except TimeoutError:
             ticket_meta["dispatched_async"] = True
+            append_urban_event(
+                self._events_log_path,
+                stream="ATLAS",
+                agent_id=aid,
+                agent_name=name,
+                role_title=role,
+                action="ask_atlas_support_queued",
+                summary=f"{name} gửi phiếu [{ticket_id}] tới CSKH (chờ phản hồi nền)",
+                sim_time=self.t,
+                ok=True,
+                details={
+                    "ticket_id": ticket_id,
+                    "status": "QUEUED_AWAITING_REPLY",
+                    "question": q_clean,
+                    "asked_sim_time": ticket_meta.get("created_sim_time"),
+                    "asked_step": ticket_meta.get("asked_step"),
+                },
+            )
             return {
                 "ok": True,
                 "status": "QUEUED_AWAITING_REPLY",
@@ -687,7 +761,28 @@ class EvidenceAtlasSupportEnv(EnvBase):
                 headers={"X-API-KEY": api_key, "Content-Type": "application/json"},
                 json=payload,
             )
-        return {"ok": resp.status_code < 400, "status_code": resp.status_code, "body": resp.text[:300]}
+        ok_resp = resp.status_code < 400
+        name, role = self._agent_meta(aid)
+        append_urban_event(
+            self._events_log_path,
+            stream="ATLAS",
+            agent_id=aid,
+            agent_name=name,
+            role_title=role,
+            action="rate_support_answer",
+            summary=f"{name} đánh giá CSKH ({v_norm}) cho tin {payload['message_id']}",
+            sim_time=self.t,
+            ok=ok_resp,
+            details={
+                "message_id": payload["message_id"],
+                "session_id": payload["session_id"],
+                "vote": v_norm,
+                "reason": payload["reason"],
+                "category": category,
+                "status_code": resp.status_code,
+            },
+        )
+        return {"ok": ok_resp, "status_code": resp.status_code, "body": resp.text[:300]}
 
     async def step(self, tick: int, t: datetime):
         self.t = t

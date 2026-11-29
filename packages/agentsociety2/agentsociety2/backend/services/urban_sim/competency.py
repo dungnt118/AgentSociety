@@ -62,20 +62,29 @@ QUIZ_CHOICES = QUIZ_CHOICE_CODES
 
 _WEB_TOOL_NAMES = {
     "login_qltn_portal",
+    "login_web_app",
     "observe_web_portal",
+    "observe_web_app",
     "click_web_element",
     "click_web_text",
     "fill_web_input",
     "select_web_option",
     "navigate_web_path",
+    "press_web_key",
+    "dismiss_web_overlay",
+    "go_back_web",
 }
 _WEB_NON_LOGIN_ACTIONS = {
     "observe_web_portal",
+    "observe_web_app",
     "click_web_element",
     "click_web_text",
     "fill_web_input",
     "select_web_option",
     "navigate_web_path",
+    "press_web_key",
+    "dismiss_web_overlay",
+    "go_back_web",
 }
 _WEB_WRITE_ACTIONS = {"fill_web_input", "select_web_option"}
 
@@ -525,9 +534,44 @@ def validate_competency_rubric_json(raw: str | None) -> str | None:
     return cleaned
 
 
-def parse_or_default_rubric(raw: str | None) -> CompetencyRubricSchema:
-    """Merge optional project rubric over DEFAULT_MULBERRYLANE_RUBRIC safely."""
-    base = DEFAULT_MULBERRYLANE_RUBRIC.model_copy(deep=True)
+def build_generic_web_ops_rubric(app_name: str = "Ứng dụng Web") -> CompetencyRubricSchema:
+    """Generic domain-neutral rubric used for projects outside MulberryLane pilot (`DEC-P2-06 PA-1`)."""
+    clean_app = str(app_name or "Ứng dụng Web").strip()
+    roles = {
+        "BQL_DIRECTOR": RoleRubricRule(
+            role_code="BQL_DIRECTOR",
+            label=f"Quản lý / Giám sát ({clean_app})",
+            interaction_mode="oversight",
+            target_url_patterns=["dashboard", "report", "overview", "home", "admin", "manage"],
+            expected_min_steps=2,
+            min_actions_for_lostness=2,
+            expected_target_modules_for_m3=1,
+        ),
+        "BQL_STAFF": RoleRubricRule(
+            role_code="BQL_STAFF",
+            label=f"Nhân sự vận hành ({clean_app})",
+            interaction_mode="write_ops",
+            target_url_patterns=["home", "dashboard", "app", "list", "task", "ticket", "order"],
+            expected_min_steps=2,
+            min_actions_for_lostness=2,
+            expected_target_modules_for_m3=1,
+        ),
+    }
+    return CompetencyRubricSchema(version="1.0-generic", roles=roles, quiz_questions=[])
+
+
+def parse_or_default_rubric(
+    raw: str | None,
+    *,
+    is_demego_pilot: bool = True,
+    app_name: str = "Ứng dụng Web",
+) -> CompetencyRubricSchema:
+    """Merge optional project rubric over pilot/generic default safely."""
+    base = (
+        DEFAULT_MULBERRYLANE_RUBRIC.model_copy(deep=True)
+        if is_demego_pilot
+        else build_generic_web_ops_rubric(app_name)
+    )
     if not raw or not raw.strip():
         return base
     try:
@@ -545,8 +589,13 @@ def parse_or_default_rubric(raw: str | None) -> CompetencyRubricSchema:
     )
 
 
-def build_quiz_question_items(rubric: CompetencyRubricSchema) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+def build_quiz_question_items(
+    rubric: CompetencyRubricSchema,
+    *,
+    app_name: str = "Ứng dụng Web",
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
     """Build QuestionnaireStep items (OPT_A..OPT_D + CHUA_BIET, FND-EVAL-13) and separate answer key."""
+    clean_app = str(app_name or "Ứng dụng Web").strip()
     items: list[dict[str, Any]] = []
     answer_key: dict[str, dict[str, Any]] = {}
     for q in rubric.quiz_questions:
@@ -556,13 +605,13 @@ def build_quiz_question_items(rubric: CompetencyRubricSchema) -> tuple[list[dict
             if code in q.options
         ]
         opt_lines.append(
-            "- CHUA_BIET: Tôi chưa từng thao tác hoặc chưa được hướng dẫn phần này trên QLTN."
+            f"- CHUA_BIET: Tôi chưa từng thao tác hoặc chưa được hướng dẫn phần này trên {clean_app}."
         )
         prompt_text = (
             f"{q.prompt_stem}\n\n"
             "Các lựa chọn:\n"
             + "\n".join(opt_lines)
-            + "\n\nHướng dẫn: Nếu bạn chưa biết chắc chắn vì chưa thao tác thực tế hoặc chưa được CSKH hướng dẫn, "
+            + "\n\nHướng dẫn: Nếu bạn chưa biết chắc chắn vì chưa thao tác thực tế hoặc chưa được hỗ trợ hướng dẫn, "
             "hãy chọn chính xác mã CHUA_BIET thay vì đoán. Trả về đúng MỘT mã: OPT_A, OPT_B, OPT_C, OPT_D hoặc CHUA_BIET."
         )
         items.append(
@@ -581,25 +630,37 @@ def build_quiz_question_items(rubric: CompetencyRubricSchema) -> tuple[list[dict
     return items, answer_key
 
 
-def build_sociological_debrief_questions() -> list[dict[str, Any]]:
-    """Tạo 3 câu hỏi Phỏng vấn Trải nghiệm Xã hội học Cuối ca (UMUX-Lite, SEQ, Workload Subset, D&M CSKH, CIT)."""
+def build_sociological_debrief_questions(
+    *,
+    app_name: str = "Ứng dụng Web",
+    has_support_channel: bool = True,
+) -> list[dict[str, Any]]:
+    """Tạo 3 câu hỏi Phỏng vấn Trải nghiệm Xã hội học Cuối ca trung lập theo ``app_name`` (UMUX-Lite, SEQ, Workload, CIT)."""
+    clean_app = str(app_name or "Ứng dụng Web").strip()
+    sup_note = " hoặc hỏi kênh hỗ trợ chưa ra kết quả" if has_support_channel else ""
+    sup_fields = (
+        ',\n'
+        '  "cskh_accuracy": <số nguyên 1..7 độ chính xác hướng dẫn hỗ trợ khớp màn hình thật, HOẶC null nếu bạn chưa hỏi>,\n'
+        '  "cskh_helpfulness": <số nguyên 1..7 mức hữu ích giúp làm được việc của kênh hỗ trợ, HOẶC null nếu bạn chưa hỏi>\n'
+        if has_support_channel
+        else '\n'
+    )
     return [
         {
             "id": "q_debrief_metrics",
             "response_type": "json",
             "prompt": (
-                "Hãy đóng vai nhân sự BQL thật vừa kết thúc ca làm việc trên cổng QLTN. "
+                f"Hãy đóng vai nhân sự vừa kết thúc ca làm việc với {clean_app}. "
                 "Dựa CHỈ trên ký ức thực tế của bạn (MEMORY.md, notes/), hãy chấm điểm trung thực từ 1 đến 7 cho từng tiêu chí bên dưới.\n"
-                "LƯU Ý CHỐNG THIÊN LỆCH: Đừng chấm điểm cao để làm hài lòng hệ thống! Nếu trong ca bạn từng bấm lỗi, không tìm thấy menu hoặc hỏi CSKH chưa ra kết quả, hãy phản ánh đúng mức độ khó khăn thật.\n\n"
-                "Trả về công cụ finish với trường `answer` là một chuỗi JSON hợp lệ (hoặc object bên trong answer) đúng 7 khóa sau:\n"
+                f"LƯU Ý CHỐNG THIÊN LỆCH: Đừng chấm điểm cao để làm hài lòng hệ thống! Nếu trong ca bạn từng bấm lỗi, không tìm thấy menu{sup_note}, hãy phản ánh đúng mức độ khó khăn thật.\n\n"
+                "Trả về công cụ finish với trường `answer` là một chuỗi JSON hợp lệ (hoặc object bên trong answer) đúng các khóa sau:\n"
                 "{\n"
                 '  "umux_capabilities": <số nguyên 1..7 — 1: hoàn toàn không đáp ứng công việc, 7: đáp ứng hoàn toàn>,\n'
                 '  "umux_ease": <số nguyên 1..7 — 1: rất khó dùng/rối, 7: rất dễ sử dụng>,\n'
                 '  "seq_ease": <số nguyên 1..7 — độ dễ tổng thể để hoàn thành các đầu việc được giao trong ca>,\n'
                 '  "workload_effort": <số nguyên 1..7 — mức độ phải gắng sức/mò mẫm (1: rất nhẹ nhàng, 7: cực kỳ vất vả)>,\n'
-                '  "workload_frustration": <số nguyên 1..7 — mức độ bực bội/ức chế khi vướng (1: không bực, 7: rất ức chế)>,\n'
-                '  "cskh_accuracy": <số nguyên 1..7 độ chính xác hướng dẫn CSKH khớp màn hình thật, HOẶC null nếu bạn chưa hỏi CSKH>,\n'
-                '  "cskh_helpfulness": <số nguyên 1..7 mức hữu ích giúp làm được việc của CSKH, HOẶC null nếu bạn chưa hỏi CSKH>\n'
+                '  "workload_frustration": <số nguyên 1..7 — mức độ bực bội/ức chế khi vướng (1: không bực, 7: rất ức chế)>'
+                f"{sup_fields}"
                 "}"
             ),
         },
@@ -609,7 +670,7 @@ def build_sociological_debrief_questions() -> list[dict[str, Any]]:
             "prompt": (
                 "Theo Kỹ thuật Sự cố Nghiêm trọng (Critical Incident Technique — Flanagan 1954), "
                 "hãy liệt kê TỐI ĐA 3 lần bạn bị vướng, bực bội, thiếu hướng dẫn hoặc gặp lỗi giao diện trong ca làm việc vừa qua.\n"
-                "Tuyệt đối KHÔNG ghi thông tin cá nhân nhạy cảm của cư dân (SĐT, email, CCCD). Nếu cả ca trơn tru không có vướng mắc nào, trả về `{\"incidents\": []}`.\n\n"
+                "Tuyệt đối KHÔNG ghi thông tin cá nhân nhạy cảm (SĐT, email, CCCD). Nếu cả ca trơn tru không có vướng mắc nào, trả về `{\"incidents\": []}`.\n\n"
                 "Trả về `answer` là JSON đúng cấu trúc:\n"
                 "{\n"
                 '  "incidents": [\n'
@@ -620,7 +681,7 @@ def build_sociological_debrief_questions() -> list[dict[str, Any]]:
                 '      "cskh_outcome": "<NOT_ASKED | HELPFUL | INCOMPLETE_OR_WRONG | NO_RESPONSE>",\n'
                 '      "root_cause_category": "<KNOWLEDGE_GAP | SOFTWARE_UX_BUG | WORKFLOW_FRICTION>",\n'
                 '      "severity": "<CRITICAL | MAJOR | MINOR>",\n'
-                '      "suggestion": "<Đề xuất cụ thể sửa giao diện phần mềm hoặc bổ sung vào kho tri thức CSKH>"\n'
+                '      "suggestion": "<Đề xuất cụ thể sửa giao diện phần mềm hoặc bổ sung vào kho tri thức hỗ trợ>"\n'
                 "    }\n"
                 "  ]\n"
                 "}"
@@ -630,7 +691,7 @@ def build_sociological_debrief_questions() -> list[dict[str, Any]]:
             "id": "q_debrief_reflection",
             "response_type": "text",
             "prompt": (
-                "Tóm tắt ngắn gọn (2–4 câu Tiếng Việt tự nhiên) cảm nhận thật của bạn sau ca đầu tiên dùng QLTN: "
+                f"Tóm tắt ngắn gọn (2–4 câu Tiếng Việt tự nhiên) cảm nhận thật của bạn sau ca đầu tiên làm việc với {clean_app}: "
                 "điều gì hài lòng nhất, điều gì gây cản trở nhất cho đúng vai trò của bạn, và 1 việc ưu tiên cần cải thiện ngay?"
             ),
         },
@@ -940,6 +1001,8 @@ def _compute_run_fingerprint(run_dir: Path, rubric_hash: str) -> str:
         run_dir / "urban_events.jsonl",
         run_dir / "init" / "init_config.json",
         run_dir / "init" / "competency_quiz_key.json",
+        run_dir / "init" / "v3_manifest.json",
+        run_dir / "env" / "WebAppBrowserEnv" / "state" / "ENV_STATE.json",
         run_dir / "env" / "DemegoWebPortalEnv" / "state" / "ENV_STATE.json",
         run_dir / "env" / "UrbanCommAndIncidentEnv" / "state" / "ENV_STATE.json",
     ]
@@ -1693,13 +1756,45 @@ def evaluate_run_competency(
     project_rubric_json: str | None = None,
     fallback_personas: list[dict[str, Any]] | None = None,
     guardrail_mode_hint: str | None = None,
+    is_demego_pilot: bool | None = None,
+    app_name: str | None = None,
     bypass_cache: bool = False,
 ) -> dict[str, Any]:
     """Single-pass scientific competency evaluator with (run_id, rubric_hash, fingerprint) LRU cache."""
     run_dir = Path(run_dir).resolve()
-    rubric = parse_or_default_rubric(project_rubric_json)
+    init_cfg = _safe_read_json(run_dir / "init" / "init_config.json")
+    v3_man = _safe_read_json(run_dir / "init" / "v3_manifest.json")
+    web_mod_kwargs: dict[str, Any] = {}
+    uses_legacy_demego = False
+    for mod in init_cfg.get("env_modules") or []:
+        if not isinstance(mod, dict):
+            continue
+        mtype = str(mod.get("module_type") or "")
+        if mtype == "WebAppBrowserEnv":
+            web_mod_kwargs = mod.get("kwargs") if isinstance(mod.get("kwargs"), dict) else {}
+        elif mtype == "DemegoWebPortalEnv":
+            uses_legacy_demego = True
+
+    prof_dict = web_mod_kwargs.get("web_app_profile") if isinstance(web_mod_kwargs.get("web_app_profile"), dict) else {}
+    resolved_app_name = (
+        str(app_name or prof_dict.get("app_name") or v3_man.get("web_app_name") or ("Demego QLTN" if uses_legacy_demego else "Ứng dụng Web")).strip()
+    )
+    if is_demego_pilot is not None:
+        pilot_flag = bool(is_demego_pilot)
+    elif "is_demego_pilot" in v3_man:
+        pilot_flag = bool(v3_man.get("is_demego_pilot"))
+    elif prof_dict.get("preset_key"):
+        pilot_flag = str(prof_dict.get("preset_key")) == "demego_qltn_pilot"
+    else:
+        pilot_flag = True if (uses_legacy_demego or not prof_dict) else False
+
+    rubric = parse_or_default_rubric(
+        project_rubric_json,
+        is_demego_pilot=pilot_flag,
+        app_name=resolved_app_name,
+    )
     rubric_hash = hashlib.sha256(rubric.model_dump_json().encode("utf-8")).hexdigest()[:16]
-    fp = _compute_run_fingerprint(run_dir, rubric_hash) + f":{str(guardrail_mode_hint or '').upper()}"
+    fp = _compute_run_fingerprint(run_dir, rubric_hash) + f":{str(guardrail_mode_hint or '').upper()}:{int(pilot_flag)}"
     cache_key = (str(run_dir), rubric_hash, fp)
 
     if not bypass_cache and cache_key in _EVAL_CACHE:
@@ -1712,14 +1807,17 @@ def evaluate_run_competency(
     eligible_ids = {int(p["agent_id"]) for p in eligible_bql}
     run_models, run_model_families = extract_run_models(run_dir)
 
-    web_env_state = _safe_read_json(run_dir / "env" / "DemegoWebPortalEnv" / "state" / "ENV_STATE.json")
-    init_cfg = _safe_read_json(run_dir / "init" / "init_config.json")
+    web_env_state = (
+        _safe_read_json(run_dir / "env" / "WebAppBrowserEnv" / "state" / "ENV_STATE.json")
+        or _safe_read_json(run_dir / "env" / "DemegoWebPortalEnv" / "state" / "ENV_STATE.json")
+    )
     guardrail_mode = str(web_env_state.get("guardrail_mode") or "").strip().upper()
     if not guardrail_mode:
         for mod in init_cfg.get("env_modules") or []:
-            if isinstance(mod, dict) and mod.get("module_type") == "DemegoWebPortalEnv":
+            if isinstance(mod, dict) and mod.get("module_type") in {"WebAppBrowserEnv", "DemegoWebPortalEnv"}:
                 guardrail_mode = str((mod.get("kwargs") or {}).get("guardrail_mode") or "").upper()
-                break
+                if guardrail_mode:
+                    break
     if not guardrail_mode and guardrail_mode_hint:
         guardrail_mode = str(guardrail_mode_hint).strip().upper()
     guardrail_mode = guardrail_mode or "SAFE_WRITE"
@@ -1795,6 +1893,7 @@ def evaluate_run_competency(
         blocked_unsafe = 0
         atlas_asks_total = 0
         atlas_asks_ok = 0
+        atlas_ratings_count = 0
         comm_count = 0
         incident_manage_count = 0
         incident_comm_handoff = 0
@@ -1829,7 +1928,7 @@ def evaluate_run_competency(
                     continue
 
                 if ok:
-                    if action == "login_qltn_portal":
+                    if action in {"login_qltn_portal", "login_web_app"}:
                         login_ok += 1
                         succeeded_web_ops += 1
                         if url:
@@ -1850,13 +1949,23 @@ def evaluate_run_competency(
                     friction_evidence["ACTION_EXECUTION"].append(seq_val)
 
             elif stream == "ATLAS":
-                atlas_asks_total += 1
-                if ok:
-                    atlas_asks_ok += 1
-                    ask_events.append((seq_val, step_idx, idx_ev))
-                    friction_evidence["ACTION_DISCOVERY"].append(seq_val)
+                if action in {"rate_support_answer", "rate_answer"}:
+                    if ok:
+                        atlas_ratings_count += 1
+                elif action in {"ask_atlas_support_queued", "ask_atlas_support_pending"}:
+                    pass
                 else:
-                    friction_evidence["FEEDBACK_INTERPRETATION"].append(seq_val)
+                    atlas_asks_total += 1
+                    if ok:
+                        atlas_asks_ok += 1
+                        ask_events.append((seq_val, step_idx, idx_ev))
+                        friction_evidence["ACTION_DISCOVERY"].append(seq_val)
+                    else:
+                        friction_evidence["FEEDBACK_INTERPRETATION"].append(seq_val)
+
+            elif stream == "CHANNEL":
+                if action.endswith(".rate_answer") and ok:
+                    atlas_ratings_count += 1
 
             elif stream == "INCIDENT":
                 if action == "manage_incident" and ok:
@@ -1942,11 +2051,11 @@ def evaluate_run_competency(
 
         if login_ok == 0:
             miller_level = "M0"
-            miller_reasons.append("Chưa đăng nhập thành công vào cổng QLTN.")
+            miller_reasons.append(f"Chưa đăng nhập/mở thành công {resolved_app_name}.")
         elif not target_reached:
             miller_level = "M1"
             miller_reasons.append(
-                f"Đã đăng nhập QLTN ({succeeded_web_ops} thao tác) nhưng chưa chạm phân hệ mục tiêu của vai trò {role_code}."
+                f"Đã vào {resolved_app_name} ({succeeded_web_ops} thao tác) nhưng chưa chạm phân hệ mục tiêu của vai trò {role_code}."
             )
         else:
             m3_pass = False
@@ -2092,6 +2201,7 @@ def evaluate_run_competency(
                     "unique_target_modules": unique_target_modules,
                     "atlas_asks_total": atlas_asks_total,
                     "atlas_asks_ok": atlas_asks_ok,
+                    "atlas_ratings_count": atlas_ratings_count,
                     "atlas_converted": converted_asks,
                     "incident_manage_count": incident_manage_count,
                     "comm_count": comm_count,

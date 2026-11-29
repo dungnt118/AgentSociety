@@ -63,9 +63,20 @@ import {
     UrbanSimCheckpoint,
     UrbanSimPersona,
     UrbanSimZone,
+    WorldEventsState,
     ZoneTopologyCard,
     ZoneType,
 } from "../../../services/urbanSimApi";
+import {
+    clampPct,
+    computeRadialClusterPositions,
+    formatShortAgentName,
+    interpolatePolylineAtFraction,
+    PositionedAgent,
+    ReplayCommArc,
+    ReplayEventBadge,
+    resolveAgentIconFE,
+} from "../utils/playbackEngine";
 
 const { Text } = Typography;
 const { TextArea } = Input;
@@ -115,19 +126,25 @@ interface DigitalUrbanMapCanvasProps {
     imgCacheKey?: string;
     agentStatuses?: AgentStatusRow[];
     recentMovements?: RecentMovementEvent[];
+    visualSimEpochMs?: number | null;
+    worldEvents?: WorldEventsState;
+    replayMode?: boolean;
+    replayPositionedAgents?: PositionedAgent[];
+    replayCommArcs?: ReplayCommArc[];
+    replayEventBadges?: ReplayEventBadge[];
+    followAgentId?: number | null;
+    showCommArcs?: boolean;
+    showTrailsOverride?: boolean;
+    showCheckpointsOverride?: boolean;
+    showZoneLabelsOverride?: boolean;
+    showAgentNamesOverride?: boolean;
+    hideToolbar?: boolean;
+    hideRecentMovements?: boolean;
     onOpenAgentTimeline?: (agentId: number) => void;
     onRefreshMap?: () => void;
     onEditZoneDetails?: (zone: ZoneTopologyCard) => void;
     onAssignZonePersonas?: (zone: ZoneTopologyCard) => void;
     onDeleteZone?: (zone: ZoneTopologyCard) => void;
-}
-
-interface PositionedAgent {
-    agent: AgentStatusRow;
-    renderX: number;
-    renderY: number;
-    baseX: number;
-    baseY: number;
 }
 
 type ResizeCorner = "nw" | "ne" | "se" | "sw";
@@ -150,48 +167,6 @@ type DragTarget =
 interface LayoutSnapshot {
     polygons: Record<string, PolygonPoint[]>;
     checkpoints: Record<string, [number, number]>;
-}
-
-function clampPct(v: number, min = 0.5, max = 99.5): number {
-    return Math.round(Math.max(min, Math.min(max, v)) * 100) / 100;
-}
-
-function formatShortAgentName(fullName: string, agentId: number): string {
-    const cleaned = (fullName || "").replace(/\s*\([^)]*\)\s*/g, " ").replace(/\s+/g, " ").trim();
-    if (!cleaned) return `#${agentId}`;
-    const words = cleaned.split(" ").filter(Boolean);
-    const honorifics = new Set(["ông", "bà", "anh", "chị", "cô", "chú", "ông/bà"]);
-    if (words.length >= 3 && honorifics.has(words[0].toLowerCase())) {
-        return `${words[0]} ${words[words.length - 1]}`;
-    }
-    if (cleaned.length <= 15) return cleaned;
-    let out = "";
-    for (const w of words) {
-        const next = out ? `${out} ${w}` : w;
-        if (next.length > 14 && out) break;
-        out = next;
-    }
-    return out.length > 15 ? `${out.slice(0, 14)}…` : out;
-}
-
-function resolveAgentIconFE(agent: AgentStatusRow): string {
-    if (agent.avatar_icon && agent.avatar_icon.trim()) return agent.avatar_icon.trim();
-    const rc = (agent.role_code || "").toUpperCase();
-    const low = (agent.full_name || "").toLowerCase();
-    if (agent.group_type === "RESIDENT") {
-        if (low.includes("bà ") || low.includes("chị ") || low.includes("cô ")) return "👩";
-        if (low.includes("ông ") || low.includes("anh ") || low.includes("chú ")) return "👨";
-        return "🧑";
-    }
-    if (rc === "BQL_DIRECTOR") return "👔";
-    if (rc === "BQL_ASSISTANT") return "📋";
-    if (rc === "BQL_RECEPTIONIST") return "🛎️";
-    if (rc === "SEC_LEAD") return "🛡️";
-    if (rc.includes("SEC")) return "👮";
-    if (rc === "ENG_LEAD") return "👷";
-    if (rc.includes("ENG") || rc.includes("TECH")) return "🔧";
-    if (rc.includes("ACCOUNT")) return "🧮";
-    return "🧑‍💼";
 }
 
 function computePolygonCenter(pts: PolygonPoint[]): [number, number] {
@@ -348,105 +323,69 @@ const CornerResizeHandlesOverlay: React.FC<{
     );
 };
 
+function interpolateAgentAlongPolyline(
+    segment: NonNullable<AgentStatusRow["active_segment"]>,
+    visualSimEpochMs?: number | null,
+    aspectRatio = 1.6
+): { x: number; y: number; inTransit: boolean } | null {
+    const poly = segment.polyline;
+    if (!Array.isArray(poly) || poly.length < 2) return null;
+    const departMs = segment.depart_sim ? Date.parse(segment.depart_sim) : NaN;
+    const arriveMs = segment.arrive_sim ? Date.parse(segment.arrive_sim) : NaN;
+    let frac = 1;
+    let inTransit = Boolean(segment.in_transit);
+    if (
+        typeof visualSimEpochMs === "number" &&
+        Number.isFinite(visualSimEpochMs) &&
+        Number.isFinite(departMs) &&
+        Number.isFinite(arriveMs) &&
+        arriveMs > departMs
+    ) {
+        frac = Math.max(0, Math.min(1, (visualSimEpochMs - departMs) / (arriveMs - departMs)));
+        inTransit = frac > 0 && frac < 0.995;
+    } else if (inTransit) {
+        frac = 0.5;
+    }
+
+    const pt = interpolatePolylineAtFraction(poly, frac, aspectRatio);
+    return { x: pt.x, y: pt.y, inTransit: frac >= 1 ? false : inTransit };
+}
+
 function computeRadialAgentPositions(
     agents: AgentStatusRow[],
     zoneCenterMap: Map<string, [number, number]>,
-    isMobile = false
+    isMobile = false,
+    visualSimEpochMs?: number | null,
+    aspectRatio = 1.6
 ): PositionedAgent[] {
     const bases = agents.map((ag) => {
         const zc = zoneCenterMap.get(ag.current_zone) || [50, 50];
-        const bx = typeof ag.current_x_pct === "number" ? ag.current_x_pct : zc[0];
-        const by = typeof ag.current_y_pct === "number" ? ag.current_y_pct : zc[1];
-        return { agent: ag, baseX: bx, baseY: by };
-    });
-
-    // Deterministic cluster grouping for overlapping agents (dist < 2.4%)
-    const used = new Array<boolean>(bases.length).fill(false);
-    const result: PositionedAgent[] = new Array(bases.length);
-
-    for (let i = 0; i < bases.length; i += 1) {
-        if (used[i]) continue;
-        const clusterIndices = [i];
-        used[i] = true;
-        for (let j = i + 1; j < bases.length; j += 1) {
-            if (used[j]) continue;
-            const dx = bases[j].baseX - bases[i].baseX;
-            const dy = bases[j].baseY - bases[i].baseY;
-            if (Math.hypot(dx, dy) < 2.4) {
-                clusterIndices.push(j);
-                used[j] = true;
+        let bx = typeof ag.current_x_pct === "number" ? ag.current_x_pct : zc[0];
+        let by = typeof ag.current_y_pct === "number" ? ag.current_y_pct : zc[1];
+        let inTransit = false;
+        if (ag.active_segment) {
+            const interp = interpolateAgentAlongPolyline(ag.active_segment, visualSimEpochMs, aspectRatio);
+            if (interp) {
+                bx = interp.x;
+                by = interp.y;
+                inTransit = interp.inTransit;
             }
         }
-        clusterIndices.sort((a, b) => bases[a].agent.agent_id - bases[b].agent.agent_id);
-        const atCheckpoint = clusterIndices.some((idx) => Boolean(bases[idx].agent.current_checkpoint_key));
-        if (clusterIndices.length === 1) {
-            const idx = clusterIndices[0];
-            const offX = atCheckpoint ? (isMobile ? 7.5 : 4.2) : 0;
-            const offY = atCheckpoint ? (isMobile ? 16.5 : 8.5) : 0;
-            result[idx] = {
-                agent: bases[idx].agent,
-                baseX: bases[idx].baseX,
-                baseY: bases[idx].baseY,
-                renderX: clampPct(bases[idx].baseX + offX, 4, 96),
-                renderY: clampPct(bases[idx].baseY + offY, 5, 95),
-            };
-        } else {
-            const arcAngles = [
-                Math.PI * 0.32,
-                Math.PI * 0.68,
-                Math.PI * 0.16,
-                Math.PI * 0.84,
-                Math.PI * 0.50,
-            ];
-            clusterIndices.forEach((idx, posInCluster) => {
-                if (!atCheckpoint && posInCluster === 0) {
-                    result[idx] = {
-                        agent: bases[idx].agent,
-                        baseX: bases[idx].baseX,
-                        baseY: bases[idx].baseY,
-                        renderX: clampPct(bases[idx].baseX, 2, 98),
-                        renderY: clampPct(bases[idx].baseY, 2, 98),
-                    };
-                    return;
-                }
-                if (atCheckpoint) {
-                    const tier = Math.floor(posInCluster / arcAngles.length);
-                    const angle = arcAngles[posInCluster % arcAngles.length];
-                    const baseRadius = isMobile ? 16.5 : 8.5;
-                    const radius = baseRadius + tier * (isMobile ? 7.5 : 4.0);
-                    const rx = bases[idx].baseX + Math.cos(angle) * radius;
-                    const ry = bases[idx].baseY + Math.sin(angle) * radius;
-                    result[idx] = {
-                        agent: bases[idx].agent,
-                        baseX: bases[idx].baseX,
-                        baseY: bases[idx].baseY,
-                        renderX: clampPct(rx, 4, 96),
-                        renderY: clampPct(ry, 5, 95),
-                    };
-                    return;
-                }
-                const ring = Math.floor((posInCluster - 1) / 6) + 1;
-                const radius = (isMobile ? 4.5 : 3.2) * ring;
-                const angle = posInCluster * 2.3999632; // Golden angle deterministic
-                const rx = bases[idx].baseX + Math.cos(angle) * radius;
-                const ry = bases[idx].baseY + Math.sin(angle) * radius;
-                result[idx] = {
-                    agent: bases[idx].agent,
-                    baseX: bases[idx].baseX,
-                    baseY: bases[idx].baseY,
-                    renderX: clampPct(rx, 3, 97),
-                    renderY: clampPct(ry, 4, 96),
-                };
-            });
-        }
-    }
-    return result;
+        return { agent: ag, baseX: bx, baseY: by, inTransit };
+    });
+
+    return computeRadialClusterPositions(bases, isMobile);
 }
 
 const MOVEMENT_BADGE_META: Record<string, { label: string; color: string }> = {
     patrolling: { label: "Tuần tra", color: "#fa8c16" },
-    working: { label: "Kiểm tra", color: "#1677ff" },
+    working: { label: "Làm việc", color: "#1677ff" },
     leisure: { label: "Tiện ích", color: "#13c2c2" },
+    errand: { label: "Việc vặt", color: "#2f54eb" },
+    visiting: { label: "Thăm hỏi", color: "#eb2f96" },
+    evacuating: { label: "Sơ tán", color: "#ff4d4f" },
+    trapped: { label: "Mắc kẹt", color: "#cf1322" },
+    dwelling: { label: "Lưu trú", color: "#52c41a" },
     moving: { label: "Di chuyển", color: "#722ed1" },
     idle: { label: "Tại chỗ", color: "#8c8c8c" },
 };
@@ -464,6 +403,20 @@ export const DigitalUrbanMapCanvas: React.FC<DigitalUrbanMapCanvasProps> = ({
     personas = [],
     agentStatuses = [],
     recentMovements = [],
+    visualSimEpochMs = null,
+    worldEvents,
+    replayMode = false,
+    replayPositionedAgents,
+    replayCommArcs = [],
+    replayEventBadges = [],
+    followAgentId = null,
+    showCommArcs = true,
+    showTrailsOverride,
+    showCheckpointsOverride,
+    showZoneLabelsOverride,
+    showAgentNamesOverride,
+    hideToolbar = false,
+    hideRecentMovements = false,
     onOpenAgentTimeline,
     onRefreshMap,
     onEditZoneDetails,
@@ -473,6 +426,7 @@ export const DigitalUrbanMapCanvas: React.FC<DigitalUrbanMapCanvasProps> = ({
     const screens = Grid.useBreakpoint();
     const isMobile = screens.md === false;
     const innerBoxRef = useRef<HTMLDivElement | null>(null);
+    const [boxSize, setBoxSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
     const dragRef = useRef<DragTarget | null>(null);
     const didMoveRef = useRef<boolean>(false);
     const pendingSnapshotRef = useRef<LayoutSnapshot | null>(null);
@@ -604,6 +558,23 @@ export const DigitalUrbanMapCanvas: React.FC<DigitalUrbanMapCanvasProps> = ({
         localPolygonsRef.current = localPolygons;
         localCpCoordsRef.current = localCpCoords;
     }, [localPolygons, localCpCoords]);
+
+    useEffect(() => {
+        const el = innerBoxRef.current;
+        if (!el || typeof ResizeObserver === "undefined") return;
+        const measure = () => {
+            const rect = el.getBoundingClientRect();
+            setBoxSize((prev) =>
+                Math.abs(prev.w - rect.width) > 1 || Math.abs(prev.h - rect.height) > 1
+                    ? { w: rect.width, h: rect.height }
+                    : prev
+            );
+        };
+        measure();
+        const ro = new ResizeObserver(measure);
+        ro.observe(el);
+        return () => ro.disconnect();
+    }, []);
 
     const aspectRatio = useMemo(() => {
         const raw = Number(digitalMap?.map_aspect_ratio || 1.6);
@@ -1357,10 +1328,62 @@ export const DigitalUrbanMapCanvas: React.FC<DigitalUrbanMapCanvasProps> = ({
         });
     }, [mode, agentStatuses, liveGroupFilter, liveSelectedAgentId]);
 
-    const positionedAgents = useMemo(
-        () => computeRadialAgentPositions(filteredLiveAgents, zoneCenterMap, isMobile),
-        [filteredLiveAgents, zoneCenterMap, isMobile]
+    const hasActiveSegments = useMemo(
+        () => filteredLiveAgents.some((ag) => Boolean(ag.active_segment)),
+        [filteredLiveAgents]
     );
+    const effectiveVisualEpochMs = hasActiveSegments ? visualSimEpochMs : null;
+
+    const effectiveShowTrails = showTrailsOverride ?? showTrails;
+    const effectiveShowCheckpoints = showCheckpointsOverride ?? showCheckpoints;
+    const effectiveShowZoneLabels = showZoneLabelsOverride ?? showZoneLabels;
+    const effectiveShowAgentNames = showAgentNamesOverride ?? showAgentNames;
+
+    const positionedAgents = useMemo(() => {
+        if (replayMode && Array.isArray(replayPositionedAgents)) {
+            if (hideToolbar) return replayPositionedAgents;
+            return replayPositionedAgents.filter((item) => {
+                if (liveGroupFilter !== "ALL" && item.agent.group_type !== liveGroupFilter) return false;
+                if (liveSelectedAgentId !== "ALL" && item.agent.agent_id !== liveSelectedAgentId) return false;
+                return true;
+            });
+        }
+        return computeRadialAgentPositions(
+            filteredLiveAgents,
+            zoneCenterMap,
+            isMobile,
+            effectiveVisualEpochMs,
+            aspectRatio
+        );
+    }, [
+        replayMode,
+        replayPositionedAgents,
+        hideToolbar,
+        liveGroupFilter,
+        liveSelectedAgentId,
+        filteredLiveAgents,
+        zoneCenterMap,
+        isMobile,
+        effectiveVisualEpochMs,
+        aspectRatio,
+    ]);
+    const lightweightRenderMode = positionedAgents.length > 150;
+
+    const followTransform = useMemo(() => {
+        if (!replayMode || followAgentId == null || boxSize.w <= 0 || boxSize.h <= 0) {
+            return null;
+        }
+        const target = positionedAgents.find((p) => p.agent.agent_id === followAgentId);
+        if (!target) return null;
+        const fZoom = 1.75;
+        const maxPanX = (boxSize.w * (fZoom - 1)) / 2;
+        const maxPanY = (boxSize.h * (fZoom - 1)) / 2;
+        const rawPanX = ((50 - target.renderX) / 100) * boxSize.w * fZoom;
+        const rawPanY = ((50 - target.renderY) / 100) * boxSize.h * fZoom;
+        const clampedX = Math.max(-maxPanX, Math.min(maxPanX, rawPanX));
+        const clampedY = Math.max(-maxPanY, Math.min(maxPanY, rawPanY));
+        return { zoom: fZoom, x: Math.round(clampedX * 10) / 10, y: Math.round(clampedY * 10) / 10 };
+    }, [replayMode, followAgentId, boxSize.w, boxSize.h, positionedAgents]);
 
     const hasUnsavedLayout = dirtyZoneIds.size > 0 || dirtyCpIds.size > 0;
     const selectedZoneObj = zones.find((z) => z.id === selectedZoneId) || null;
@@ -1368,7 +1391,7 @@ export const DigitalUrbanMapCanvas: React.FC<DigitalUrbanMapCanvasProps> = ({
 
     return (
         <Space direction="vertical" size="small" style={{ width: "100%" }}>
-            {mode === "edit" ? (
+            {hideToolbar ? null : mode === "edit" ? (
                 <Card size="small" bodyStyle={{ padding: "8px 12px" }}>
                     <Space wrap size={[6, 6]} style={{ width: "100%", justifyContent: "space-between" }}>
                         <Space wrap size={[6, 6]}>
@@ -1642,18 +1665,20 @@ export const DigitalUrbanMapCanvas: React.FC<DigitalUrbanMapCanvasProps> = ({
                         onClick={() => setZoom((z) => Math.max(0.6, Math.round((z - 0.2) * 10) / 10))}
                     />
                     <Text style={{ fontSize: 12, alignSelf: "center", minWidth: 38, textAlign: "center" }}>
-                        {Math.round(zoom * 100)}%
+                        {Math.round((followTransform ? followTransform.zoom : zoom) * 100)}%
                     </Text>
                     <Button
                         size="small"
                         icon={<ZoomInOutlined />}
                         aria-label="Phóng to bản đồ"
+                        disabled={Boolean(followTransform)}
                         onClick={() => setZoom((z) => Math.min(3.0, Math.round((z + 0.2) * 10) / 10))}
                     />
                     <Button
                         size="small"
                         icon={<FullscreenExitOutlined />}
                         aria-label="Đưa về góc nhìn mặc định"
+                        disabled={Boolean(followTransform)}
                         onClick={() => {
                             setZoom(1);
                             setPan({ x: 0, y: 0 });
@@ -1676,6 +1701,7 @@ export const DigitalUrbanMapCanvas: React.FC<DigitalUrbanMapCanvasProps> = ({
                         data-testid="digital-urban-map-canvas"
                         onClick={handleCanvasClick}
                         onPointerDown={(e) => {
+                            if (followTransform) return;
                             if (e.button === 1 || (zoom > 1 && e.target === innerBoxRef.current)) {
                                 e.preventDefault();
                                 startDrag({
@@ -1695,7 +1721,10 @@ export const DigitalUrbanMapCanvas: React.FC<DigitalUrbanMapCanvasProps> = ({
                             width: "100%",
                             maxWidth: 980,
                             aspectRatio: String(aspectRatio),
-                            transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
+                            transform: followTransform
+                                ? `translate(${followTransform.x}px, ${followTransform.y}px) scale(${followTransform.zoom})`
+                                : `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
+                            transition: replayMode && followTransform ? "transform 120ms linear" : undefined,
                             transformOrigin: "center center",
                             borderRadius: 8,
                             overflow: "hidden",
@@ -1775,16 +1804,29 @@ export const DigitalUrbanMapCanvas: React.FC<DigitalUrbanMapCanvasProps> = ({
                                 const color = z.fill_color || ZONE_COLORS[idx % ZONE_COLORS.length];
                                 const isSelected = mode === "edit" && selectedZoneId === z.id;
                                 const openInc = "open_incidents" in z ? z.open_incidents.length : 0;
-                                const hasInc = mode === "live" && openInc > 0;
+                                const zoneHz = mode === "live" ? worldEvents?.zone_hazards?.[z.zone_key] : undefined;
+                                const hazardLvl = Number(zoneHz?.hazard_level || 0);
+                                const isBlockedZone = Boolean(zoneHz?.block_zone || worldEvents?.blocked_zones?.includes(z.zone_key));
+                                const hasInc = mode === "live" && (openInc > 0 || hazardLvl > 0);
+                                const polyFill = hazardLvl > 0 ? (isBlockedZone ? "#dc2626" : "#ea580c") : color;
+                                const polyOpacity = hazardLvl > 0
+                                    ? Math.min(0.48, 0.22 + hazardLvl * 0.24)
+                                    : hasInc
+                                      ? 0.3
+                                      : isSelected
+                                        ? 0.32
+                                        : resolvedImageUrl && !imgError
+                                          ? 0.18
+                                          : 0.22;
                                 return (
                                     <polygon
                                         key={z.id || z.zone_key}
                                         data-testid={`zone-polygon-${z.zone_key}`}
                                         points={pointsAttr}
-                                        fill={color}
-                                        fillOpacity={hasInc ? 0.3 : isSelected ? 0.32 : resolvedImageUrl && !imgError ? 0.18 : 0.22}
-                                        stroke={hasInc ? "#ff4d4f" : isSelected ? "#1d4ed8" : color}
-                                        strokeWidth={isSelected ? 0.75 : 0.45}
+                                        fill={polyFill}
+                                        fillOpacity={polyOpacity}
+                                        stroke={isBlockedZone ? "#dc2626" : hazardLvl > 0 ? "#ea580c" : hasInc ? "#ff4d4f" : isSelected ? "#1d4ed8" : color}
+                                        strokeWidth={isBlockedZone || hazardLvl > 0 || isSelected ? 0.85 : 0.45}
                                         className={hasInc ? "urban-poly-incident" : undefined}
                                         style={{
                                             cursor: mode === "edit" && editTool === "select" ? "move" : "pointer",
@@ -1882,23 +1924,73 @@ export const DigitalUrbanMapCanvas: React.FC<DigitalUrbanMapCanvasProps> = ({
                                 />
                             ))}
 
-                            {/* Live Movement Trails (<=12 pts/agent) */}
+                            {/* Live Movement Trails & Active Walk Polylines (<=12 pts/agent) */}
                             {mode === "live" &&
-                                showTrails &&
-                                positionedAgents.map(({ agent }) => {
+                                effectiveShowTrails &&
+                                positionedAgents.map(({ agent, inTransit }) => {
                                     const trail = agent.recent_trail || [];
-                                    if (trail.length < 2) return null;
-                                    const ptsStr = trail.map((t) => `${t.x_pct},${t.y_pct}`).join(" ");
+                                    const activePoly = agent.active_segment?.polyline;
+                                    const hasTrail = trail.length >= 2;
+                                    const hasActivePath = inTransit && Array.isArray(activePoly) && activePoly.length >= 2;
+                                    if (!hasTrail && !hasActivePath) return null;
                                     const strokeCol = agent.group_type === "BQL" ? "#1677ff" : "#722ed1";
                                     return (
                                         <g key={`trail-${agent.agent_id}`} style={{ pointerEvents: "none" }}>
-                                            <polyline
-                                                points={ptsStr}
+                                            {hasTrail && (
+                                                <polyline
+                                                    points={trail.map((t) => `${t.x_pct},${t.y_pct}`).join(" ")}
+                                                    fill="none"
+                                                    stroke={strokeCol}
+                                                    strokeWidth={0.45}
+                                                    strokeOpacity={0.45}
+                                                    strokeDasharray="1.2,0.9"
+                                                />
+                                            )}
+                                            {hasActivePath && (
+                                                <polyline
+                                                    points={activePoly!.map((pt) => `${pt[0]},${pt[1]}`).join(" ")}
+                                                    fill="none"
+                                                    stroke="#fa8c16"
+                                                    strokeWidth={0.75}
+                                                    strokeOpacity={0.8}
+                                                    strokeDasharray="1.6,0.7"
+                                                />
+                                            )}
+                                        </g>
+                                    );
+                                })}
+
+                            {/* Replay COMM / Incident Bezier Arcs */}
+                            {mode === "live" &&
+                                showCommArcs &&
+                                replayCommArcs.map((arc) => {
+                                    const mx = (arc.fromX + arc.toX) / 2;
+                                    const my = (arc.fromY + arc.toY) / 2;
+                                    const dx = arc.toX - arc.fromX;
+                                    const dy = arc.toY - arc.fromY;
+                                    const len = Math.max(0.5, Math.hypot(dx, dy));
+                                    const offset = Math.min(12, len * 0.25);
+                                    const cx = mx - (dy / len) * offset;
+                                    const cy = my + (dx / len) * offset;
+                                    const t = arc.progress;
+                                    const dotX = (1 - t) * (1 - t) * arc.fromX + 2 * (1 - t) * t * cx + t * t * arc.toX;
+                                    const dotY = (1 - t) * (1 - t) * arc.fromY + 2 * (1 - t) * t * cy + t * t * arc.toY;
+                                    return (
+                                        <g key={`comm-arc-${arc.seq}`} style={{ pointerEvents: "none" }}>
+                                            <path
+                                                d={`M ${arc.fromX} ${arc.fromY} Q ${cx} ${cy} ${arc.toX} ${arc.toY}`}
                                                 fill="none"
-                                                stroke={strokeCol}
-                                                strokeWidth={0.5}
-                                                strokeOpacity={0.55}
-                                                strokeDasharray="1.3,0.9"
+                                                stroke={arc.color}
+                                                strokeWidth={0.7}
+                                                strokeOpacity={0.8}
+                                            />
+                                            <circle
+                                                cx={dotX}
+                                                cy={dotY}
+                                                r={0.95}
+                                                fill={arc.color}
+                                                stroke="#ffffff"
+                                                strokeWidth={0.25}
                                             />
                                         </g>
                                     );
@@ -1908,7 +2000,7 @@ export const DigitalUrbanMapCanvas: React.FC<DigitalUrbanMapCanvasProps> = ({
                         {/* Layer 3: HTML Overlay — Edit Handles, Corner Resize, Zone Labels, Floating Actions, Checkpoints & Live Avatars */}
                         <div style={{ position: "absolute", inset: 0, pointerEvents: "none" }}>
                             {/* Zone Labels */}
-                            {showZoneLabels &&
+                            {effectiveShowZoneLabels &&
                                 zones.map((z) => {
                                     const center = zoneCenterMap.get(z.zone_key) || [50, 50];
                                     const polyPts = z.id && localPolygons[z.id] ? localPolygons[z.id] : z.polygon_points;
@@ -1918,6 +2010,9 @@ export const DigitalUrbanMapCanvas: React.FC<DigitalUrbanMapCanvasProps> = ({
                                     const labelTop = liveBox ? clampPct(liveBox.minY + 1.5, 1, 90) : center[1];
                                     const openCnt = "open_incidents" in z ? z.open_incidents.length : 0;
                                     const pCount = personaCountByZone.get(z.zone_key) || 0;
+                                    const zoneHz = mode === "live" ? worldEvents?.zone_hazards?.[z.zone_key] : undefined;
+                                    const hzLvl = Number(zoneHz?.hazard_level || 0);
+                                    const zBlocked = Boolean(zoneHz?.block_zone || worldEvents?.blocked_zones?.includes(z.zone_key));
                                     return (
                                         <div
                                             key={`zlabel-${z.zone_key}`}
@@ -1927,22 +2022,24 @@ export const DigitalUrbanMapCanvas: React.FC<DigitalUrbanMapCanvasProps> = ({
                                                 left: `${labelLeft}%`,
                                                 top: `${labelTop}%`,
                                                 transform: liveBox ? "none" : "translate(-50%, -50%)",
-                                                background: "rgba(255,255,255,0.9)",
-                                                border: openCnt > 0 ? "1px solid #ff4d4f" : "1px solid rgba(148,163,184,0.6)",
+                                                background: hzLvl > 0 ? "rgba(254,242,242,0.95)" : "rgba(255,255,255,0.9)",
+                                                border: hzLvl > 0 || openCnt > 0 ? "1px solid #ff4d4f" : "1px solid rgba(148,163,184,0.6)",
                                                 borderRadius: 6,
                                                 padding: "1px 6px",
                                                 fontSize: isMobile ? 10 : 11,
                                                 fontWeight: 600,
-                                                color: "#0f172a",
+                                                color: hzLvl > 0 ? "#991b1b" : "#0f172a",
                                                 whiteSpace: "nowrap",
-                                                maxWidth: 170,
+                                                maxWidth: 195,
                                                 overflow: "hidden",
                                                 textOverflow: "ellipsis",
                                                 boxShadow: "0 1px 3px rgba(0,0,0,0.08)",
                                                 pointerEvents: "none",
                                             }}
                                         >
+                                            {hzLvl > 0 ? (zBlocked ? "🚫 " : "⚠️ ") : ""}
                                             {z.name}
+                                            {hzLvl > 0 ? ` · ${Math.round(hzLvl * 100)}%` : ""}
                                             {mode === "edit" && pCount > 0 ? ` · 👤${pCount}` : ""}
                                             {openCnt > 0 ? ` (${openCnt})` : ""}
                                         </div>
@@ -2056,12 +2153,15 @@ export const DigitalUrbanMapCanvas: React.FC<DigitalUrbanMapCanvasProps> = ({
                                 })}
 
                             {/* Checkpoints / Pins */}
-                            {(mode === "edit" || showCheckpoints) &&
+                            {(mode === "edit" || effectiveShowCheckpoints) &&
                                 checkpoints.map((cp) => {
                                     const coords = localCpCoords[cp.id] || [cp.x_pct, cp.y_pct];
                                     const agentsCount = cp.agents_here?.length || 0;
                                     const isCpSel = mode === "edit" && selectedCpId === cp.id;
                                     const cpZoneKey = liveCheckpointZoneKey(cp);
+                                    const isCpClosed =
+                                        mode === "live" &&
+                                        Boolean(worldEvents?.closed_checkpoints?.includes(cp.checkpoint_key));
 
                                     const pinButton = (
                                         <div
@@ -2122,18 +2222,18 @@ export const DigitalUrbanMapCanvas: React.FC<DigitalUrbanMapCanvasProps> = ({
                                                         gap: 3,
                                                         padding: "2px 6px",
                                                         borderRadius: 14,
-                                                        background: isCpSel ? "#fff7e6" : "rgba(255,255,255,0.96)",
-                                                        border: isCpSel ? "2px solid #fa8c16" : "1.5px solid #475569",
+                                                        background: isCpClosed ? "#fef2f2" : isCpSel ? "#fff7e6" : "rgba(255,255,255,0.96)",
+                                                        border: isCpClosed ? "2px solid #dc2626" : isCpSel ? "2px solid #fa8c16" : "1.5px solid #475569",
                                                         boxShadow: "0 2px 6px rgba(0,0,0,0.16)",
                                                         fontSize: isMobile ? 11 : 12,
                                                         fontWeight: 600,
-                                                        color: "#0f172a",
+                                                        color: isCpClosed ? "#991b1b" : "#0f172a",
                                                     }}
                                                 >
-                                                    <span>{cp.icon_emoji || "📍"}</span>
+                                                    <span>{isCpClosed ? "🚫" : cp.icon_emoji || "📍"}</span>
                                                     {!isMobile && (
                                                         <span style={{ maxWidth: 96, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                                                            {cp.name}
+                                                            {isCpClosed ? `${cp.name} (Đóng)` : cp.name}
                                                         </span>
                                                     )}
                                                 </div>
@@ -2223,89 +2323,125 @@ export const DigitalUrbanMapCanvas: React.FC<DigitalUrbanMapCanvasProps> = ({
                                         </div>
                                     ))}
 
-                            {/* Live Persona Icon Avatars with Top Agent Name & Smooth CSS Transition */}
+                            {/* Live Persona Icon Avatars with Top Agent Name & Smooth Walk Transition */}
                             {mode === "live" &&
-                                positionedAgents.map(({ agent, renderX, renderY }) => {
+                                positionedAgents.map(({ agent, renderX, renderY, inTransit }) => {
                                     const mv = MOVEMENT_BADGE_META[agent.movement_status || "idle"] || MOVEMENT_BADGE_META.moving;
                                     const isBql = agent.group_type === "BQL";
                                     const hasInc = (agent.incidents_open_count || 0) > 0;
                                     const iconEmoji = resolveAgentIconFE(agent);
                                     const shortName = formatShortAgentName(agent.full_name, agent.agent_id);
-                                    return (
-                                        <Tooltip
-                                            key={`agent-live-${agent.agent_id}`}
+                                    const lifeState = agent.life_state || agent.human_state?.life_state || "ACTIVE";
+                                    const lifeBadgeEmoji =
+                                        lifeState === "HOSPITALIZED"
+                                            ? "🏥"
+                                            : lifeState === "INCAPACITATED"
+                                              ? "⚠️"
+                                              : lifeState === "SICK" || lifeState === "INJURED"
+                                                ? "🤒"
+                                                : null;
+                                    const hs = agent.human_state;
+                                    const markerElement = (
+                                        <div
+                                            key={lightweightRenderMode ? `agent-live-${agent.agent_id}` : undefined}
+                                            data-testid={`live-agent-marker-${agent.agent_id}`}
+                                            data-in-transit={inTransit ? "1" : "0"}
                                             title={
-                                                <div>
-                                                    <div><strong>{iconEmoji} #{agent.agent_id} {agent.full_name}</strong> ({agent.role_title})</div>
-                                                    <div>Vị trí: {agent.current_checkpoint_name || agent.current_zone} ({renderX.toFixed(1)}%, {renderY.toFixed(1)}%)</div>
-                                                    {agent.current_activity && <div>Hoạt động: {agent.current_activity}</div>}
-                                                    <div style={{ color: "#91caff" }}>Bấm để mở Timeline chi tiết</div>
-                                                </div>
+                                                lightweightRenderMode
+                                                    ? `${iconEmoji} #${agent.agent_id} ${agent.full_name} (${agent.role_title}) · ${agent.current_checkpoint_name || agent.current_zone}`
+                                                    : undefined
                                             }
+                                            onClick={(e) => {
+                                                e.stopPropagation();
+                                                onOpenAgentTimeline?.(agent.agent_id);
+                                            }}
+                                            style={{
+                                                position: "absolute",
+                                                left: `${renderX}%`,
+                                                top: `${renderY}%`,
+                                                transform: "translate(-50%, -50%)",
+                                                transition: (lightweightRenderMode || replayMode)
+                                                    ? "none"
+                                                    : inTransit
+                                                      ? "left 240ms linear, top 240ms linear"
+                                                      : "left 650ms cubic-bezier(0.22, 1, 0.36, 1), top 650ms cubic-bezier(0.22, 1, 0.36, 1)",
+                                                pointerEvents: "auto",
+                                                cursor: "pointer",
+                                                display: "flex",
+                                                flexDirection: "column",
+                                                alignItems: "center",
+                                                zIndex: followAgentId === agent.agent_id ? 28 : inTransit ? 25 : 20,
+                                                minWidth: lightweightRenderMode ? 20 : 32,
+                                                minHeight: lightweightRenderMode ? 20 : 32,
+                                            }}
                                         >
-                                            <div
-                                                data-testid={`live-agent-marker-${agent.agent_id}`}
-                                                onClick={(e) => {
-                                                    e.stopPropagation();
-                                                    onOpenAgentTimeline?.(agent.agent_id);
-                                                }}
-                                                style={{
-                                                    position: "absolute",
-                                                    left: `${renderX}%`,
-                                                    top: `${renderY}%`,
-                                                    transform: "translate(-50%, -50%)",
-                                                    transition:
-                                                        "left 900ms cubic-bezier(0.22, 1, 0.36, 1), top 900ms cubic-bezier(0.22, 1, 0.36, 1)",
-                                                    pointerEvents: "auto",
-                                                    cursor: "pointer",
-                                                    display: "flex",
-                                                    flexDirection: "column",
-                                                    alignItems: "center",
-                                                    zIndex: 20,
-                                                    minWidth: 32,
-                                                    minHeight: 32,
-                                                }}
-                                            >
-                                                {showAgentNames && (
-                                                    <span
-                                                        data-testid={`live-agent-name-${agent.agent_id}`}
-                                                        style={{
-                                                            marginBottom: 2,
-                                                            padding: "1px 5px",
-                                                            borderRadius: 6,
-                                                            background: isBql ? "rgba(22, 119, 255, 0.92)" : "rgba(114, 46, 209, 0.92)",
-                                                            color: "#ffffff",
-                                                            fontSize: isMobile ? 8.5 : 9.5,
-                                                            fontWeight: 600,
-                                                            lineHeight: 1.25,
-                                                            maxWidth: isMobile ? 74 : 96,
-                                                            whiteSpace: "nowrap",
-                                                            overflow: "hidden",
-                                                            textOverflow: "ellipsis",
-                                                            boxShadow: "0 1px 4px rgba(15,23,42,0.28)",
-                                                            pointerEvents: "none",
-                                                        }}
-                                                    >
-                                                        {shortName}
-                                                    </span>
-                                                )}
-                                                <div
-                                                    data-testid={`live-agent-icon-${agent.agent_id}`}
+                                            {effectiveShowAgentNames && !lightweightRenderMode && (
+                                                <span
+                                                    data-testid={`live-agent-name-${agent.agent_id}`}
                                                     style={{
-                                                        position: "relative",
-                                                        width: isMobile ? 28 : 32,
-                                                        height: isMobile ? 28 : 32,
-                                                        borderRadius: "50%",
-                                                        background: isBql ? "#eff6ff" : "#faf5ff",
-                                                        border: hasInc ? "2.5px solid #ff4d4f" : `2.5px solid ${mv.color}`,
-                                                        fontSize: isMobile ? 16 : 18,
-                                                        display: "flex",
-                                                        alignItems: "center",
-                                                        justifyContent: "center",
-                                                        boxShadow: "0 2px 8px rgba(0,0,0,0.28)",
+                                                        marginBottom: 2,
+                                                        padding: "1px 5px",
+                                                        borderRadius: 6,
+                                                        background: isBql ? "rgba(22, 119, 255, 0.92)" : "rgba(114, 46, 209, 0.92)",
+                                                        color: "#ffffff",
+                                                        fontSize: isMobile ? 8.5 : 9.5,
+                                                        fontWeight: 600,
+                                                        lineHeight: 1.25,
+                                                        maxWidth: isMobile ? 74 : 96,
+                                                        whiteSpace: "nowrap",
+                                                        overflow: "hidden",
+                                                        textOverflow: "ellipsis",
+                                                        boxShadow: "0 1px 4px rgba(15,23,42,0.28)",
+                                                        pointerEvents: "none",
                                                     }}
                                                 >
-                                                    <span aria-hidden="true">{iconEmoji}</span>
+                                                    {shortName}
+                                                </span>
+                                            )}
+                                            <div
+                                                data-testid={`live-agent-icon-${agent.agent_id}`}
+                                                style={{
+                                                    position: "relative",
+                                                    width: lightweightRenderMode ? 20 : isMobile ? 28 : 32,
+                                                    height: lightweightRenderMode ? 20 : isMobile ? 28 : 32,
+                                                    borderRadius: "50%",
+                                                    background: isBql ? "#eff6ff" : "#faf5ff",
+                                                    border:
+                                                        followAgentId === agent.agent_id
+                                                            ? "2.5px solid #f59e0b"
+                                                            : hasInc
+                                                              ? "2px solid #ff4d4f"
+                                                              : `2px solid ${mv.color}`,
+                                                    boxShadow:
+                                                        followAgentId === agent.agent_id
+                                                            ? "0 0 0 3px rgba(245, 158, 11, 0.35)"
+                                                            : lightweightRenderMode
+                                                              ? "none"
+                                                              : "0 2px 8px rgba(0,0,0,0.28)",
+                                                    fontSize: lightweightRenderMode ? 12 : isMobile ? 16 : 18,
+                                                    display: "flex",
+                                                    alignItems: "center",
+                                                    justifyContent: "center",
+                                                    opacity: lifeState === "HOSPITALIZED" || lifeState === "INCAPACITATED" ? 0.68 : 1,
+                                                }}
+                                            >
+                                                <span aria-hidden="true">{iconEmoji}</span>
+                                                {lifeBadgeEmoji && (
+                                                    <span
+                                                        data-testid={`live-agent-lifestate-${agent.agent_id}`}
+                                                        style={{
+                                                            position: "absolute",
+                                                            left: -5,
+                                                            top: -5,
+                                                            fontSize: 12,
+                                                            lineHeight: 1,
+                                                            filter: lightweightRenderMode ? undefined : "drop-shadow(0 1px 2px rgba(0,0,0,0.45))",
+                                                        }}
+                                                    >
+                                                        {lifeBadgeEmoji}
+                                                    </span>
+                                                )}
+                                                {!lightweightRenderMode && (
                                                     <span
                                                         style={{
                                                             position: "absolute",
@@ -2327,30 +2463,87 @@ export const DigitalUrbanMapCanvas: React.FC<DigitalUrbanMapCanvasProps> = ({
                                                     >
                                                         {agent.agent_id}
                                                     </span>
-                                                </div>
-                                                {agent.current_activity && !isMobile && (
-                                                    <span
-                                                        style={{
-                                                            marginTop: 2,
-                                                            padding: "0 4px",
-                                                            borderRadius: 4,
-                                                            background: "rgba(15,23,42,0.82)",
-                                                            color: "#ffffff",
-                                                            fontSize: 9,
-                                                            maxWidth: 96,
-                                                            whiteSpace: "nowrap",
-                                                            overflow: "hidden",
-                                                            textOverflow: "ellipsis",
-                                                            pointerEvents: "none",
-                                                        }}
-                                                    >
-                                                        {agent.current_activity}
-                                                    </span>
                                                 )}
                                             </div>
+                                            {agent.current_activity && !isMobile && !lightweightRenderMode && (
+                                                <span
+                                                    style={{
+                                                        marginTop: 2,
+                                                        padding: "0 4px",
+                                                        borderRadius: 4,
+                                                        background: "rgba(15,23,42,0.82)",
+                                                        color: "#ffffff",
+                                                        fontSize: 9,
+                                                        maxWidth: 96,
+                                                        whiteSpace: "nowrap",
+                                                        overflow: "hidden",
+                                                        textOverflow: "ellipsis",
+                                                        pointerEvents: "none",
+                                                    }}
+                                                >
+                                                    {agent.current_activity}
+                                                </span>
+                                            )}
+                                        </div>
+                                    );
+                                    if (lightweightRenderMode) {
+                                        return markerElement;
+                                    }
+                                    return (
+                                        <Tooltip
+                                            key={`agent-live-${agent.agent_id}`}
+                                            title={
+                                                <div>
+                                                    <div><strong>{iconEmoji} #{agent.agent_id} {agent.full_name}</strong> ({agent.role_title})</div>
+                                                    <div>Vị trí: {agent.current_checkpoint_name || agent.current_zone} ({renderX.toFixed(1)}%, {renderY.toFixed(1)}%) · {mv.label}</div>
+                                                    {lifeState !== "ACTIVE" && (
+                                                        <div style={{ color: "#ffccc7" }}>Trạng thái sống: {lifeState}</div>
+                                                    )}
+                                                    {hs && (
+                                                        <div>Sức khỏe: {Math.round(hs.health * 100)}% · Năng lượng: {Math.round(hs.energy * 100)}% · Stress: {Math.round(hs.stress * 100)}%</div>
+                                                    )}
+                                                    {inTransit && agent.active_segment?.destination_checkpoint_name && (
+                                                        <div>Đang đi tới: {agent.active_segment.destination_checkpoint_name}</div>
+                                                    )}
+                                                    {agent.current_activity && <div>Hoạt động: {agent.current_activity}</div>}
+                                                    <div style={{ color: "#91caff" }}>Bấm để mở Timeline chi tiết</div>
+                                                </div>
+                                            }
+                                        >
+                                            {markerElement}
                                         </Tooltip>
                                     );
                                 })}
+
+                            {/* Capped Replay Event Callout Badges (<= 8) */}
+                            {mode === "live" &&
+                                replayMode &&
+                                replayEventBadges.map((b) => (
+                                    <div
+                                        key={`rp-badge-${b.seq}`}
+                                        style={{
+                                            position: "absolute",
+                                            left: `${b.x}%`,
+                                            top: `${Math.max(4, b.y - 6.5)}%`,
+                                            transform: "translate(-50%, -100%)",
+                                            background: b.color,
+                                            color: "#ffffff",
+                                            padding: "1px 6px",
+                                            borderRadius: 6,
+                                            fontSize: isMobile ? 9 : 10,
+                                            fontWeight: 600,
+                                            maxWidth: 155,
+                                            whiteSpace: "nowrap",
+                                            overflow: "hidden",
+                                            textOverflow: "ellipsis",
+                                            boxShadow: "0 2px 6px rgba(15,23,42,0.3)",
+                                            pointerEvents: "none",
+                                            zIndex: 27,
+                                        }}
+                                    >
+                                        {b.text}
+                                    </div>
+                                ))}
 
                             {/* Floating Quick-Action Bar right above Selected Zone in Edit Mode */}
                             {mode === "edit" &&
@@ -2604,7 +2797,7 @@ export const DigitalUrbanMapCanvas: React.FC<DigitalUrbanMapCanvasProps> = ({
             )}
 
             {/* Live Recent Movement Ticker */}
-            {mode === "live" && recentMovements.length > 0 && (
+            {mode === "live" && !replayMode && !hideRecentMovements && recentMovements.length > 0 && (
                 <Card size="small" title={`Nhật ký Di chuyển Trực quan gần nhất (${recentMovements.length})`}>
                     <div style={{ maxHeight: 150, overflowY: "auto" }}>
                         {recentMovements.slice(0, 10).map((mv) => (

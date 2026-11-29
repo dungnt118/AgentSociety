@@ -1,0 +1,22 @@
+{
+  "status": "PASS",
+  "temp_pid": "proj_6338d4bd64b0",
+  "temp_run_id": "urbrun_001_e32b2c",
+  "run_status": "COMPLETED",
+  "step_count": 1,
+  "total_steps": 1,
+  "error_message": null,
+  "society_exists": true,
+  "todo_exists": true,
+  "seed_titles": [
+    "Kiểm tra khởi động hệ thống",
+    "Ghi nhận báo cáo đầu ca"
+  ],
+  "stderr_len": 4524,
+  "output_log_len": 2123,
+  "stderr_tail": "batch pid=5051)\u001b[0m   Input should be a valid dictionary or instance of ExtractedMemoryEpisode [type=model_type, input_value='Da kiem tra trang thai h...ong va ghi nhan dau ca.', input_type=str]\n\u001b[36m(step_agent_batch pid=5051)\u001b[0m     For further information visit https://errors.pydantic.dev/2.13/v/model_type); coercing individual items as fallback\n[2026-11-27 09:14:27] INFO    LLM usage: calls=3, input=36 (cached=0, hit rate=0.0%), output=18\n[2026-11-27 09:14:27] INFO    LLM usage [gpt-4o-mini]: calls=3, input=36, cached=0 (0.0%), output=18\n[2026-11-27 09:14:27] INFO    LLM stats written to /workspace/urban_sim_runs/hl-run9-verify-1795770835/urbrun_001_e32b2c/LLM_STATS.json\n[2026-11-27 09:14:27] INFO    Experiment completed successfully\n\u001b[36m(create_agents_batch pid=5051)\u001b[0m [2026-11-27 09:14:22] INFO    ModuleRegistry initialized (lazy loading enabled)\n\u001b[36m(create_agents_batch pid=5051)\u001b[0m [2026-11-27 09:14:26] INFO    Registered 26 env modules and 8 agents from built-in modules\n\u001b[36m(step_agent_batch pid=5051)\u001b[0m [2026-11-27 09:14:26] INFO    Cleared 0 custom modules\u001b[32m [repeated 2x across cluster] (Ray deduplicates logs by default. Set RAY_DEDUP_LOGS=0 to disable log deduplication, or see https://docs.ray.io/en/master/ray-observability/user-guides/configure-logging.html#log-deduplication for more options.)\u001b[0m\n\u001b[36m(step_agent_batch pid=5051)\u001b[0m [2026-11-27 09:14:26] INFO    Registered 0 custom env modules and 0 custom agents\u001b[32m [repeated 2x across cluster]\u001b[0m\n",
+  "output_log_tail": "9:14:05] INFO    ModuleRegistry initialized (lazy loading enabled)\n[2026-11-27 09:14:05] INFO    Cleared 0 custom modules\n[2026-11-27 09:14:05] INFO    Registered 0 custom env modules and 0 custom agents\n[2026-11-27 09:14:08] INFO    Registered 26 env modules and 8 agents from built-in modules\n[2026-11-27 09:14:08] INFO    Cleared 0 custom modules\n[2026-11-27 09:14:08] INFO    Registered 0 custom env modules and 0 custom agents\n[2026-11-27 09:14:14] INFO    LLM dispatchers ready (per-process, no central pool)\n[2026-11-27 09:14:14] INFO    Replay proxy initialized (enabled=True, dir=/workspace/urban_sim_runs/hl-run9-verify-1795770835/urbrun_001_e32b2c/replay)\n[2026-11-27 09:14:14] INFO    Building 1 agent specs (record-based)...\n[2026-11-27 09:14:14] INFO    Creating AgentSociety instance (record-based, no agent objects)...\n[2026-11-27 09:14:14] INFO    LLM dispatchers ready (per-process, no central pool)\n[2026-11-27 09:14:26] INFO    AgentSociety initialized\n[2026-11-27 09:14:26] INFO    Executing 1 steps...\n[2026-11-27 09:14:26] INFO    Running 1/1 steps with tick=900 (adaptive=False)\n[2026-11-27 09:14:27] INFO    LLM usage: calls=3, input=36 (cached=0, hit rate=0.0%), output=18\n[2026-11-27 09:14:27] INFO    LLM usage [gpt-4o-mini]: calls=3, input=36, cached=0 (0.0%), output=18\n[2026-11-27 09:14:27] INFO    LLM stats written to /workspace/urban_sim_runs/hl-run9-verify-1795770835/urbrun_001_e32b2c/LLM_STATS.json\n[2026-11-27 09:14:27] INFO    Experiment completed successfully\n",
+  "console_errors": [],
+  "page_errors": [],
+  "http_errors": []
+}

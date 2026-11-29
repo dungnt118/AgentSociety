@@ -31,7 +31,8 @@ class UrbanSimProject(SQLModel, table=True):
     slug: str = Field(index=True, unique=True)
     name: str
     description: str = ""
-    default_portal_url: str = "https://mulberrylane.sandbox.demego.vn"
+    default_portal_url: str = ""
+    web_app_profile_json: str | None = None
     router_type: str = "react"  # "react" | "codegen"
     num_steps: int = 8
     tick_seconds: int = 900
@@ -50,6 +51,10 @@ class UrbanSimProject(SQLModel, table=True):
     enable_sociological_debrief: bool = True
     enable_competency_prepost_quiz: bool = False
     competency_rubric_json: str | None = None
+    map_width_m: float = 300.0
+    adaptive_tick_enabled: bool = False
+    sim_days: int = 1
+    enable_emergency_skills: bool = False
     created_at: str = Field(default_factory=_utcnow_iso)
     updated_at: str = Field(default_factory=_utcnow_iso)
 
@@ -118,6 +123,8 @@ class UrbanSimPersona(SQLModel, table=True):
     default_activated_skill_ids_json: str | None = None
     disabled_skill_ids_json: str | None = None
     profile_traits_json: str | None = None
+    persona_psych_json: str | None = None
+    social_household_json: str | None = None
     created_at: str = Field(default_factory=_utcnow_iso)
     updated_at: str = Field(default_factory=_utcnow_iso)
 
@@ -144,6 +151,46 @@ class UrbanSimAtlasConfig(SQLModel, table=True):
     last_verified_project_id: str | None = None
     last_verified_project_name: str | None = None
     last_verified_scopes_json: str = "[]"
+    updated_at: str = Field(default_factory=_utcnow_iso)
+
+
+class UrbanSimConnector(SQLModel, table=True):
+    """Cấu hình kênh kết nối bên ngoài tổng quát (REST / MCP / FEED / ATLAS_PRESET)."""
+
+    __tablename__ = "urban_sim_connectors"
+    __table_args__ = (
+        UniqueConstraint(
+            "project_id",
+            "connector_key",
+            name="uq_urban_sim_connectors_project_key",
+        ),
+    )
+
+    id: str = Field(default_factory=lambda: _new_id("conn"), primary_key=True)
+    project_id: str = Field(foreign_key="urban_sim_projects.id", index=True)
+    connector_key: str = Field(index=True)
+    name: str
+    description: str = ""
+    connector_type: str = "REST"  # "REST" | "MCP" | "FEED" | "ATLAS_PRESET"
+    preset_id: str | None = None
+    base_url: str
+    allowed_hosts_json: str = "[]"
+    auth_type: str = "NONE"  # "NONE" | "API_KEY_HEADER" | "BEARER" | "BASIC"
+    auth_header_name: str = "X-API-KEY"
+    auth_secret_enc: str | None = None
+    trust_level: str = "UNTRUSTED"  # "TRUSTED_GUIDANCE" | "UNTRUSTED"
+    cache_mode: str = "live"  # "live" | "record" | "replay" | "frozen"
+    operations_json: str = "[]"
+    access_selector_json: str = "{}"
+    mcp_manifest_hash: str | None = None
+    feed_config_json: str | None = None
+    timeout_seconds: float = 30.0
+    max_concurrency: int = 3
+    quota_per_min: int = 25
+    max_calls_per_sim_hour: int = 12
+    max_response_bytes: int = 2_097_152
+    enabled: bool = True
+    created_at: str = Field(default_factory=_utcnow_iso)
     updated_at: str = Field(default_factory=_utcnow_iso)
 
 
@@ -207,11 +254,80 @@ class UrbanSimRun(SQLModel, table=True):
     total_tokens: int = 0
     total_cost_usd: float = 0.0
     error_message: str | None = None
+    experiment_batch_id: str | None = Field(default=None, index=True)
+    variant_key: str | None = None
+    run_seed: int | None = None
+    reproducibility_label: str | None = None
+    canonical_events_hash: str | None = None
     started_at: str | None = None
     paused_at: str | None = None
     ended_at: str | None = None
     created_at: str = Field(default_factory=_utcnow_iso)
     updated_at: str = Field(default_factory=_utcnow_iso)
+
+
+class UrbanSimEventTemplate(SQLModel, table=True):
+    __tablename__ = "urban_sim_event_templates"
+    __table_args__ = (
+        UniqueConstraint(
+            "project_id",
+            "template_key",
+            name="uq_urban_sim_event_templates_project_key",
+        ),
+    )
+
+    id: str = Field(default_factory=lambda: _new_id("evtpl"), primary_key=True)
+    project_id: str = Field(foreign_key="urban_sim_projects.id", index=True)
+    template_key: str = Field(index=True)
+    name: str
+    category: str = "hazard"
+    description: str = ""
+    severity_default: float = 0.7
+    phases_json: str = "[]"
+    is_builtin: bool = False
+    created_at: str = Field(default_factory=_utcnow_iso)
+    updated_at: str = Field(default_factory=_utcnow_iso)
+
+
+class UrbanSimEventSchedule(SQLModel, table=True):
+    __tablename__ = "urban_sim_event_schedules"
+
+    id: str = Field(default_factory=lambda: _new_id("evsch"), primary_key=True)
+    project_id: str = Field(foreign_key="urban_sim_projects.id", index=True)
+    template_key: str = Field(index=True)
+    name: str
+    trigger_mode: str = "SCHEDULED"  # SCHEDULED | POISSON | MANUAL_ONLY
+    start_offset_minutes: int = 30
+    poisson_rate_per_day: float = 0.0
+    target_zones_json: str = "[]"
+    target_checkpoints_json: str = "[]"
+    severity_override: float | None = None
+    enabled: bool = True
+    created_at: str = Field(default_factory=_utcnow_iso)
+    updated_at: str = Field(default_factory=_utcnow_iso)
+
+
+class UrbanSimExperimentBatch(SQLModel, table=True):
+    __tablename__ = "urban_sim_experiment_batches"
+
+    id: str = Field(default_factory=lambda: _new_id("batch"), primary_key=True)
+    project_id: str = Field(foreign_key="urban_sim_projects.id", index=True)
+    name: str
+    description: str = ""
+    status: str = "CREATED"  # CREATED | RUNNING | COMPLETED | CANCELLED | FAILED
+    max_parallel_k: int = 2
+    effective_parallel_k: int = 1
+    admission_reason: str = ""
+    variants_json: str = "[]"
+    seeds_json: str = "[42, 43, 44, 45, 46]"
+    reproducibility_mode: str = "STATISTICAL"  # STATISTICAL | REPLAY_STRICT
+    calibration_label: str = "Khám phá kịch bản – chưa hiệu chỉnh dữ liệu thật"
+    disable_portal_env: bool = False
+    portal_account_pools_json: str = "[]"
+    created_at: str = Field(default_factory=_utcnow_iso)
+    updated_at: str = Field(default_factory=_utcnow_iso)
+    started_at: str | None = None
+    ended_at: str | None = None
 
 
 def resolve_db_path(workspace_root: Path | None = None) -> Path:
@@ -253,6 +369,22 @@ def _ensure_urban_sim_migrations(engine) -> None:
                 ("map_height", "ALTER TABLE urban_sim_projects ADD COLUMN map_height INTEGER"),
                 ("map_aspect_ratio", "ALTER TABLE urban_sim_projects ADD COLUMN map_aspect_ratio REAL"),
                 (
+                    "map_width_m",
+                    "ALTER TABLE urban_sim_projects ADD COLUMN map_width_m REAL NOT NULL DEFAULT 300.0",
+                ),
+                (
+                    "adaptive_tick_enabled",
+                    "ALTER TABLE urban_sim_projects ADD COLUMN adaptive_tick_enabled INTEGER NOT NULL DEFAULT 0",
+                ),
+                (
+                    "sim_days",
+                    "ALTER TABLE urban_sim_projects ADD COLUMN sim_days INTEGER NOT NULL DEFAULT 1",
+                ),
+                (
+                    "enable_emergency_skills",
+                    "ALTER TABLE urban_sim_projects ADD COLUMN enable_emergency_skills INTEGER NOT NULL DEFAULT 0",
+                ),
+                (
                     "map_image_version",
                     "ALTER TABLE urban_sim_projects ADD COLUMN map_image_version INTEGER NOT NULL DEFAULT 0",
                 ),
@@ -260,11 +392,29 @@ def _ensure_urban_sim_migrations(engine) -> None:
                     "map_image_updated_at",
                     "ALTER TABLE urban_sim_projects ADD COLUMN map_image_updated_at TEXT",
                 ),
+                (
+                    "web_app_profile_json",
+                    "ALTER TABLE urban_sim_projects ADD COLUMN web_app_profile_json TEXT",
+                ),
             ]
             for col_name, ddl in project_migrations:
                 if col_name not in cols:
                     session.exec(text(ddl))
                     changed = True
+
+        # Backfill WebAppProfile SSOT for existing projects when web_app_profile_json is NULL
+        from agentsociety2.backend.services.urban_sim.web_app_presets import (
+            resolve_project_web_app_profile,
+        )
+
+        existing_projects = session.exec(select(UrbanSimProject)).all()
+        for proj_row in existing_projects:
+            if not (getattr(proj_row, "web_app_profile_json", None) or "").strip():
+                atlas_row = session.get(UrbanSimAtlasConfig, proj_row.id)
+                profile_obj = resolve_project_web_app_profile(proj_row, atlas_row)
+                proj_row.web_app_profile_json = profile_obj.model_dump_json()
+                session.add(proj_row)
+                changed = True
 
         zone_cols = {
             row[1]
@@ -311,6 +461,14 @@ def _ensure_urban_sim_migrations(engine) -> None:
                     "avatar_icon",
                     "ALTER TABLE urban_sim_personas ADD COLUMN avatar_icon TEXT",
                 ),
+                (
+                    "persona_psych_json",
+                    "ALTER TABLE urban_sim_personas ADD COLUMN persona_psych_json TEXT",
+                ),
+                (
+                    "social_household_json",
+                    "ALTER TABLE urban_sim_personas ADD COLUMN social_household_json TEXT",
+                ),
             ]
             for col_name, ddl in persona_migrations:
                 if col_name not in persona_cols:
@@ -326,6 +484,49 @@ def _ensure_urban_sim_migrations(engine) -> None:
                 text(
                     "CREATE UNIQUE INDEX IF NOT EXISTS uq_urban_sim_checkpoints_project_key "
                     "ON urban_sim_checkpoints(project_id, checkpoint_key)"
+                )
+            )
+            changed = True
+
+        conn_cols = {
+            row[1]
+            for row in session.exec(text("PRAGMA table_info(urban_sim_connectors)")).all()
+        }
+        if conn_cols:
+            session.exec(
+                text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_urban_sim_connectors_project_key "
+                    "ON urban_sim_connectors(project_id, connector_key)"
+                )
+            )
+            changed = True
+
+        run_cols = {
+            row[1]
+            for row in session.exec(text("PRAGMA table_info(urban_sim_runs)")).all()
+        }
+        if run_cols:
+            run_migrations = [
+                ("experiment_batch_id", "ALTER TABLE urban_sim_runs ADD COLUMN experiment_batch_id TEXT"),
+                ("variant_key", "ALTER TABLE urban_sim_runs ADD COLUMN variant_key TEXT"),
+                ("run_seed", "ALTER TABLE urban_sim_runs ADD COLUMN run_seed INTEGER"),
+                ("reproducibility_label", "ALTER TABLE urban_sim_runs ADD COLUMN reproducibility_label TEXT"),
+                ("canonical_events_hash", "ALTER TABLE urban_sim_runs ADD COLUMN canonical_events_hash TEXT"),
+            ]
+            for col_name, ddl in run_migrations:
+                if col_name not in run_cols:
+                    session.exec(text(ddl))
+                    changed = True
+
+        evtpl_cols = {
+            row[1]
+            for row in session.exec(text("PRAGMA table_info(urban_sim_event_templates)")).all()
+        }
+        if evtpl_cols:
+            session.exec(
+                text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_urban_sim_event_templates_project_key "
+                    "ON urban_sim_event_templates(project_id, template_key)"
                 )
             )
             changed = True
@@ -376,7 +577,7 @@ def get_engine(workspace_root: Path | None = None):
                 cur = dbapi_conn.cursor()
                 cur.execute("PRAGMA journal_mode=WAL;")
                 cur.execute("PRAGMA synchronous=NORMAL;")
-                cur.execute("PRAGMA busy_timeout=5000;")
+                cur.execute("PRAGMA busy_timeout=15000;")
                 cur.execute("PRAGMA foreign_keys=ON;")
                 cur.close()
 

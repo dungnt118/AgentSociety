@@ -495,7 +495,7 @@ def ensure_platform_seed(workspace_root: Path | None = None) -> None:
                 blocks_json=json.dumps(
                     {
                         "UrbanCommIncidentEnv": {"enabled": True},
-                        "DemegoWebPortalEnv": {"guardrail_mode": "SAFE_WRITE"},
+                        "WebAppBrowserEnv": {"guardrail_mode": "SAFE_WRITE"},
                         "EvidenceAtlasSupportEnv": {"actor_persona": "END_USER"},
                     },
                     ensure_ascii=False,

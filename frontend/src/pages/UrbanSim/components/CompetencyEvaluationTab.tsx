@@ -62,6 +62,124 @@ const MILLER_COLORS: Record<string, string> = {
     M4: "green",
 };
 
+type ScoreSeverity = "danger" | "warning" | "success" | "neutral";
+
+const SCORE_SEVERITY_META: Record<
+    ScoreSeverity,
+    {
+        label: string;
+        tagColor: "error" | "warning" | "success" | "default";
+        background: string;
+        border: string;
+        accentBorder: string;
+        valueColor: string;
+    }
+> = {
+    danger: {
+        label: "Báo động",
+        tagColor: "error",
+        background: "#fff1f0",
+        border: "1px solid #ffa39e",
+        accentBorder: "4px solid #cf1322",
+        valueColor: "#cf1322",
+    },
+    warning: {
+        label: "Cảnh báo",
+        tagColor: "warning",
+        background: "#fffbe6",
+        border: "1px solid #ffe58f",
+        accentBorder: "4px solid #d48806",
+        valueColor: "#ad6800",
+    },
+    success: {
+        label: "Đạt yêu cầu",
+        tagColor: "success",
+        background: "#f6ffed",
+        border: "1px solid #b7eb8f",
+        accentBorder: "4px solid #389e0d",
+        valueColor: "#237804",
+    },
+    neutral: {
+        label: "Chưa có dữ liệu",
+        tagColor: "default",
+        background: "#fafafa",
+        border: "1px solid #d9d9d9",
+        accentBorder: "4px solid #bfbfbf",
+        valueColor: "#595959",
+    },
+};
+
+function evaluateScoreSeverity(
+    value: number | null | undefined,
+    successThreshold: number,
+    warningThreshold: number,
+    higherIsBetter = true
+): ScoreSeverity {
+    if (value === null || value === undefined || Number.isNaN(value)) {
+        return "neutral";
+    }
+    if (higherIsBetter) {
+        if (value >= successThreshold) return "success";
+        if (value >= warningThreshold) return "warning";
+        return "danger";
+    }
+    if (value <= successThreshold) return "success";
+    if (value <= warningThreshold) return "warning";
+    return "danger";
+}
+
+interface ScoreKpiCardProps {
+    title: string;
+    valueText: string;
+    subtitle: React.ReactNode;
+    severity: ScoreSeverity;
+    thresholdHint?: string;
+    testId?: string;
+}
+
+const ScoreKpiCard: React.FC<ScoreKpiCardProps> = ({
+    title,
+    valueText,
+    subtitle,
+    severity,
+    thresholdHint,
+    testId,
+}) => {
+    const meta = SCORE_SEVERITY_META[severity];
+    return (
+        <Card
+            size="small"
+            data-testid={testId}
+            data-severity={severity}
+            style={{
+                height: "100%",
+                background: meta.background,
+                border: meta.border,
+                borderLeft: meta.accentBorder,
+            }}
+        >
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 6 }}>
+                <Text type="secondary" style={{ fontSize: 12, fontWeight: 500 }}>
+                    {title}
+                </Text>
+                {severity !== "neutral" && (
+                    <Tooltip title={thresholdHint}>
+                        <Tag color={meta.tagColor} style={{ marginInlineEnd: 0, fontSize: 11, fontWeight: 600 }}>
+                            {meta.label}
+                        </Tag>
+                    </Tooltip>
+                )}
+            </div>
+            <div style={{ fontSize: 22, fontWeight: 700, color: meta.valueColor, marginTop: 4, lineHeight: 1.25 }}>
+                {valueText}
+            </div>
+            <Text type="secondary" style={{ fontSize: 11, display: "block", marginTop: 4 }}>
+                {subtitle}
+            </Text>
+        </Card>
+    );
+};
+
 const MILLER_LABELS_VI: Record<string, string> = {
     M0: "M0 · Chưa đăng nhập",
     M1: "M1 · Mới nhận diện",
@@ -714,58 +832,68 @@ export const CompetencyEvaluationTab: React.FC<CompetencyEvaluationTabProps> = (
                     </Card>
                 </Col>
                 <Col xs={12} sm={12} lg={4}>
-                    <Card size="small">
-                        <Text type="secondary">Effectiveness TB</Text>
-                        <div style={{ fontSize: 20, fontWeight: 700 }}>
-                            {cs.axes.effectiveness.mean !== null
+                    <ScoreKpiCard
+                        testId="kpi-effectiveness"
+                        title="Effectiveness TB"
+                        valueText={
+                            cs.axes.effectiveness.mean !== null
                                 ? `${(cs.axes.effectiveness.mean * 100).toFixed(1)}%`
-                                : "N/A"}
-                        </div>
-                        <Text type="secondary" style={{ fontSize: 11 }}>
-                            Hợp lệ: {cs.axes.effectiveness.valid_n}/{cs.eligible_bql_n} BQL
-                        </Text>
-                    </Card>
+                                : "N/A"
+                        }
+                        subtitle={`Hợp lệ: ${cs.axes.effectiveness.valid_n}/${cs.eligible_bql_n} BQL`}
+                        severity={evaluateScoreSeverity(cs.axes.effectiveness.mean, 0.7, 0.45, true)}
+                        thresholdHint="≥ 70%: Đạt yêu cầu · 45%–69%: Cảnh báo · < 45%: Báo động"
+                    />
                 </Col>
                 <Col xs={12} sm={12} lg={4}>
-                    <Card size="small">
-                        <Text type="secondary">Lostness L_first TB</Text>
-                        <div style={{ fontSize: 20, fontWeight: 700 }}>
-                            {cs.axes.lostness_l_first.mean !== null
+                    <ScoreKpiCard
+                        testId="kpi-lostness"
+                        title="Lostness L_first TB"
+                        valueText={
+                            cs.axes.lostness_l_first.mean !== null
                                 ? cs.axes.lostness_l_first.mean.toFixed(3)
-                                : "N/A"}
-                        </div>
-                        <Text type="secondary" style={{ fontSize: 11 }}>
-                            Hợp lệ: {cs.axes.lostness_l_first.valid_n}/{cs.eligible_bql_n} (≤0.4 tốt)
-                        </Text>
-                    </Card>
+                                : "N/A"
+                        }
+                        subtitle={`Hợp lệ: ${cs.axes.lostness_l_first.valid_n}/${cs.eligible_bql_n} (≤0.4 tốt)`}
+                        severity={evaluateScoreSeverity(cs.axes.lostness_l_first.mean, 0.4, 0.65, false)}
+                        thresholdHint="≤ 0.40: Đạt yêu cầu · 0.41–0.65: Cảnh báo · > 0.65: Báo động"
+                    />
                 </Col>
                 <Col xs={12} sm={12} lg={5}>
-                    <Card size="small">
-                        <Text type="secondary">Chuyển hóa CSKH TB</Text>
-                        <div style={{ fontSize: 20, fontWeight: 700 }}>
-                            {cs.axes.cskh_conversion.mean !== null
+                    <ScoreKpiCard
+                        testId="kpi-cskh-conversion"
+                        title="Chuyển hóa CSKH TB"
+                        valueText={
+                            cs.axes.cskh_conversion.mean !== null
                                 ? `${(cs.axes.cskh_conversion.mean * 100).toFixed(1)}%`
-                                : "N/A"}
-                        </div>
-                        <Text type="secondary" style={{ fontSize: 11 }}>
-                            Hỏi → mở/thao tác QLTN (0..2 tick): {cs.axes.cskh_conversion.valid_n}/{cs.eligible_bql_n}
-                        </Text>
-                    </Card>
+                                : "N/A"
+                        }
+                        subtitle={`Hỏi → mở/thao tác QLTN (0..2 tick): ${cs.axes.cskh_conversion.valid_n}/${cs.eligible_bql_n}`}
+                        severity={evaluateScoreSeverity(cs.axes.cskh_conversion.mean, 0.6, 0.3, true)}
+                        thresholdHint="≥ 60%: Đạt yêu cầu · 30%–59%: Cảnh báo · < 30%: Báo động"
+                    />
                 </Col>
                 <Col xs={12} sm={12} lg={5}>
-                    <Card size="small">
-                        <Text type="secondary">Pre → Post (Marx-Cummings c)</Text>
-                        <div style={{ fontSize: 20, fontWeight: 700 }}>
-                            {cs.quiz_summary.available && cs.axes.normalized_change_c.mean !== null
+                    <ScoreKpiCard
+                        testId="kpi-normalized-change"
+                        title="Pre → Post (Marx-Cummings c)"
+                        valueText={
+                            cs.quiz_summary.available && cs.axes.normalized_change_c.mean !== null
                                 ? cs.axes.normalized_change_c.mean.toFixed(3)
-                                : "Chưa bật Quiz"}
-                        </div>
-                        <Text type="secondary" style={{ fontSize: 11 }}>
-                            {cs.quiz_summary.available
+                                : "Chưa bật Quiz"
+                        }
+                        subtitle={
+                            cs.quiz_summary.available
                                 ? `${cs.quiz_summary.assessment_mode} · ${cs.quiz_summary.status}`
-                                : "Chế độ Open-Notes từ Run bật Quiz"}
-                        </Text>
-                    </Card>
+                                : "Chế độ Open-Notes từ Run bật Quiz"
+                        }
+                        severity={
+                            cs.quiz_summary.available
+                                ? evaluateScoreSeverity(cs.axes.normalized_change_c.mean, 0.3, 0, true)
+                                : "neutral"
+                        }
+                        thresholdHint="≥ 0.30: Đạt yêu cầu · 0.00–0.29: Cảnh báo · < 0: Báo động"
+                    />
                 </Col>
             </Row>
 
@@ -805,59 +933,68 @@ export const CompetencyEvaluationTab: React.FC<CompetencyEvaluationTabProps> = (
                                 description="Phát hiện nhân sự chấm điểm hài lòng cao bất chấp hành vi thực tế có lỗi thao tác hoặc chưa hỏi CSKH EvidenceAtlas. Cần đối chiếu log thực thi (Triangulation) trước khi kết luận."
                             />
                         )}
+                        <Space wrap size={[8, 4]}>
+                            <Text type="secondary" style={{ fontSize: 12 }}>Thang đánh giá:</Text>
+                            <Tag color="error" style={{ marginInlineEnd: 0 }}>Báo động (Cần xử lý ngay)</Tag>
+                            <Tag color="warning" style={{ marginInlineEnd: 0 }}>Cảnh báo (Dưới chuẩn tối ưu)</Tag>
+                            <Tag color="success" style={{ marginInlineEnd: 0 }}>Đạt yêu cầu</Tag>
+                        </Space>
                         <Row gutter={[12, 12]}>
                             <Col xs={12} sm={12} md={6}>
-                                <Card size="small">
-                                    <Text type="secondary">UMUX-Lite (0–100)</Text>
-                                    <div style={{ fontSize: 20, fontWeight: 700 }}>
-                                        {debriefSummary.umux_lite_mean !== null
+                                <ScoreKpiCard
+                                    testId="kpi-debrief-umux"
+                                    title="UMUX-Lite (0–100)"
+                                    valueText={
+                                        debriefSummary.umux_lite_mean !== null
                                             ? debriefSummary.umux_lite_mean.toFixed(1)
-                                            : "N/A"}
-                                    </div>
-                                    <Text type="secondary" style={{ fontSize: 11 }}>
-                                        Hữu ích &amp; Dễ dùng (Lah 2020)
-                                    </Text>
-                                </Card>
+                                            : "N/A"
+                                    }
+                                    subtitle="Hữu ích & Dễ dùng (Lah 2020 · ≥ 68 đạt)"
+                                    severity={evaluateScoreSeverity(debriefSummary.umux_lite_mean, 68, 50, true)}
+                                    thresholdHint="≥ 68: Đạt yêu cầu · 50–67.9: Cảnh báo · < 50: Báo động"
+                                />
                             </Col>
                             <Col xs={12} sm={12} md={6}>
-                                <Card size="small">
-                                    <Text type="secondary">SEQ Dễ thao tác (1–7)</Text>
-                                    <div style={{ fontSize: 20, fontWeight: 700 }}>
-                                        {debriefSummary.seq_mean !== null
+                                <ScoreKpiCard
+                                    testId="kpi-debrief-seq"
+                                    title="SEQ Dễ thao tác (1–7)"
+                                    valueText={
+                                        debriefSummary.seq_mean !== null
                                             ? debriefSummary.seq_mean.toFixed(2)
-                                            : "N/A"}
-                                    </div>
-                                    <Text type="secondary" style={{ fontSize: 11 }}>
-                                        Sauro &amp; Dumas 2009 (≥ 5.0 thuận tiện)
-                                    </Text>
-                                </Card>
+                                            : "N/A"
+                                    }
+                                    subtitle="Sauro & Dumas 2009 (≥ 5.0 thuận tiện)"
+                                    severity={evaluateScoreSeverity(debriefSummary.seq_mean, 5.0, 3.5, true)}
+                                    thresholdHint="≥ 5.0: Đạt yêu cầu · 3.5–4.99: Cảnh báo · < 3.5: Báo động"
+                                />
                             </Col>
                             <Col xs={12} sm={12} md={6}>
-                                <Card size="small">
-                                    <Text type="secondary">Áp lực Workload (0–100)</Text>
-                                    <div style={{ fontSize: 20, fontWeight: 700 }}>
-                                        {debriefSummary.workload_subset_mean_100 !== null
+                                <ScoreKpiCard
+                                    testId="kpi-debrief-workload"
+                                    title="Áp lực Workload (0–100)"
+                                    valueText={
+                                        debriefSummary.workload_subset_mean_100 !== null
                                             ? debriefSummary.workload_subset_mean_100.toFixed(1)
-                                            : "N/A"}
-                                    </div>
-                                    <Text type="secondary" style={{ fontSize: 11 }}>
-                                        Effort: {debriefSummary.workload_effort_mean_100?.toFixed(0) ?? "N/A"} · Frustration:{" "}
-                                        {debriefSummary.workload_frustration_mean_100?.toFixed(0) ?? "N/A"}
-                                    </Text>
-                                </Card>
+                                            : "N/A"
+                                    }
+                                    subtitle={`Effort: ${debriefSummary.workload_effort_mean_100?.toFixed(0) ?? "N/A"} · Frustration: ${debriefSummary.workload_frustration_mean_100?.toFixed(0) ?? "N/A"}`}
+                                    severity={evaluateScoreSeverity(debriefSummary.workload_subset_mean_100, 40, 65, false)}
+                                    thresholdHint="≤ 40: Đạt yêu cầu · 40.1–65: Cảnh báo · > 65: Báo động"
+                                />
                             </Col>
                             <Col xs={12} sm={12} md={6}>
-                                <Card size="small">
-                                    <Text type="secondary">Chất lượng CSKH (D&amp;M 1–7)</Text>
-                                    <div style={{ fontSize: 20, fontWeight: 700 }}>
-                                        {debriefSummary.cskh_quality_mean !== null
+                                <ScoreKpiCard
+                                    testId="kpi-debrief-cskh"
+                                    title="Chất lượng CSKH (D&M 1–7)"
+                                    valueText={
+                                        debriefSummary.cskh_quality_mean !== null
                                             ? debriefSummary.cskh_quality_mean.toFixed(2)
-                                            : "N/A"}
-                                    </div>
-                                    <Text type="secondary" style={{ fontSize: 11 }}>
-                                        Hợp lệ: {debriefSummary.cskh_valid_n} · CSKH lỗi toàn bộ: {debriefSummary.cskh_all_failed_n}
-                                    </Text>
-                                </Card>
+                                            : "N/A"
+                                    }
+                                    subtitle={`Hợp lệ: ${debriefSummary.cskh_valid_n} · CSKH lỗi toàn bộ: ${debriefSummary.cskh_all_failed_n}`}
+                                    severity={evaluateScoreSeverity(debriefSummary.cskh_quality_mean, 5.0, 3.5, true)}
+                                    thresholdHint="≥ 5.0: Đạt yêu cầu · 3.5–4.99: Cảnh báo · < 3.5: Báo động"
+                                />
                             </Col>
                         </Row>
 

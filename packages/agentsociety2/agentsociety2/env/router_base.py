@@ -29,6 +29,8 @@ Example::
 """
 
 import asyncio
+import inspect
+import json
 import os
 import time
 import uuid
@@ -54,7 +56,7 @@ import yaml
 from litellm import AllMessageValues
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.types.utils import ModelResponse
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from agentsociety2.agent.json_utils import loads_llm_json
 from agentsociety2.config import (
@@ -77,6 +79,24 @@ ACTIVE_CALLER_AGENT_ID: ContextVar[int | None] = ContextVar(
 def get_active_caller_agent_id() -> int | None:
     """Return the bound caller agent_id from current async task when inside Router.ask()."""
     return ACTIVE_CALLER_AGENT_ID.get()
+
+
+FASTPATH_BLOCKED_TOOLS: frozenset[str] = frozenset(
+    {
+        "login_qltn_portal",
+        "login_web_app",
+        "fill_web_input",
+        "click_web_element",
+        "click_web_text",
+        "select_web_option",
+        "navigate_web_path",
+        "open_web_url",
+        "press_web_key",
+        "dismiss_web_overlay",
+        "go_back_web",
+        "submit_web_form",
+    }
+)
 
 
 def _env_skill_catalog_row(skill_md: Path, *, module_name: str) -> str:
@@ -250,6 +270,230 @@ class RouterBase(ABC):
         self._trace_ctx: ContextVar[tuple] = ContextVar(
             f"envrouter_trace_ctx_{id(self)}", default=(None, None, None)
         )
+        # Env-side per-tick tool execution log (keyed by bound agent_id) for crash/OOM recovery (QA-V3-32)
+        self._tick_tool_calls: dict[int, list[dict[str, Any]]] = {}
+
+    @staticmethod
+    def validate_unique_tool_names(env_modules: list[EnvBase]) -> None:
+        """Fail fast at router/compile time if two env modules register the same @tool name."""
+        seen: dict[str, str] = {}
+        for module in env_modules:
+            mod_name = module.__class__.__name__
+            for tool_name in getattr(module.__class__, "_registered_tools", {}):
+                prev = seen.get(tool_name)
+                if prev is not None:
+                    raise ValueError(
+                        f"Duplicate @tool name '{tool_name}' registered by both '{prev}' and '{mod_name}'"
+                    )
+                seen[tool_name] = mod_name
+
+    def record_tick_tool_call(
+        self,
+        agent_id: Any,
+        tool_name: str,
+        *,
+        ok: bool = True,
+        args_summary: dict[str, Any] | None = None,
+    ) -> None:
+        """Record one completed env @tool call for the bound caller agent in the current tick."""
+        if agent_id is None:
+            return
+        try:
+            aid = int(agent_id)
+        except (TypeError, ValueError):
+            return
+        entry = {
+            "tool": str(tool_name),
+            "ok": bool(ok),
+            "args": dict(args_summary or {}),
+            "sim_time": self.t.isoformat() if isinstance(self.t, datetime) else str(self.t),
+        }
+        buf = self._tick_tool_calls.setdefault(aid, [])
+        if len(buf) < 50:
+            buf.append(entry)
+
+    def pop_agent_tick_tool_log(self, agent_id: int) -> list[dict[str, Any]]:
+        """Return and clear the recorded env @tool calls for ``agent_id`` in the current tick."""
+        aid = int(agent_id)
+        entries = list(self._tick_tool_calls.pop(aid, []))
+        for module in getattr(self, "env_modules", []) or []:
+            mod_log = getattr(module, "_tick_tool_calls", None)
+            if isinstance(mod_log, dict):
+                entries.extend(mod_log.pop(aid, []))
+        return entries
+
+    def clear_tick_tool_logs(self) -> None:
+        self._tick_tool_calls.clear()
+        for module in getattr(self, "env_modules", []) or []:
+            mod_log = getattr(module, "_tick_tool_calls", None)
+            if isinstance(mod_log, dict):
+                mod_log.clear()
+
+    def _find_fastpath_target(self, tool_name: str) -> tuple[EnvBase, Any, bool] | None:
+        for module in self.env_modules:
+            tools_map = getattr(module.__class__, "_registered_tools", {})
+            if tool_name in tools_map:
+                is_ro = bool(getattr(module.__class__, "_readonly_tools", {}).get(tool_name, False))
+                return module, tools_map[tool_name], is_ro
+        return None
+
+    async def _try_direct_tool_call(
+        self,
+        ctx: dict,
+        instruction: str,
+        readonly: bool,
+        *,
+        trace_id: str | None = None,
+        parent_span_id: str | None = None,
+    ) -> tuple[bool, dict, str]:
+        """Execute structured ``{"tool": ..., "args": ...}`` calls directly when allowlisted (WI-F7 / QA-V3-22).
+
+        Enforces caller ACL binding, readonly flag, allowlist, Pydantic argument validation,
+        tool_call_history recording, tick tool logs, and tracing without invoking the router LLM.
+        """
+        payload: dict[str, Any] | None = None
+        if isinstance(ctx, dict) and isinstance(ctx.get("_direct_tool_call"), dict):
+            payload = dict(ctx["_direct_tool_call"])
+        else:
+            stripped = str(instruction or "").strip()
+            if stripped.startswith("{") and stripped.endswith("}"):
+                try:
+                    parsed = json.loads(stripped)
+                    if isinstance(parsed, dict) and isinstance(parsed.get("tool"), str):
+                        payload = parsed
+                except ValueError:
+                    payload = None
+        if not payload:
+            return False, {}, ""
+
+        tool_name = str(payload.get("tool") or "").strip()
+        raw_args = payload.get("args") if isinstance(payload.get("args"), dict) else {}
+        target = self._find_fastpath_target(tool_name)
+        if target is None:
+            err_msg = f"FASTPATH_UNKNOWN_TOOL: Tool '{tool_name}' không tồn tại trong env modules."
+            return True, {"status": "fail", "error": err_msg}, err_msg
+
+        module, tool_obj, is_ro = target
+        if readonly and not is_ro:
+            err_msg = f"Tool '{tool_name}' không phải readonly, không thể gọi trong chế độ readonly=True."
+            return True, {"status": "fail", "error": err_msg}, err_msg
+
+        if tool_name in FASTPATH_BLOCKED_TOOLS:
+            err_msg = f"FASTPATH_NOT_ALLOWED: Tool '{tool_name}' thuộc nhóm portal bị chặn trên fast-path."
+            return True, {"status": "fail", "error": err_msg}, err_msg
+
+        allowed_set = getattr(module.__class__, "FASTPATH_ALLOWED_TOOLS", frozenset())
+        if (not is_ro) and (tool_name not in allowed_set):
+            err_msg = f"FASTPATH_NOT_ALLOWED: Tool ghi '{tool_name}' chưa nằm trong FASTPATH_ALLOWED_TOOLS của {module.__class__.__name__}."
+            return True, {"status": "fail", "error": err_msg}, err_msg
+
+        # Dynamic connector WRITE ops must never bypass router guardrails via fast-path
+        if str(raw_args.get("operation_kind") or "").upper() == "WRITE" or str(raw_args.get("op_kind") or "").upper() == "WRITE":
+            err_msg = "FASTPATH_NOT_ALLOWED: Connector WRITE operation không được chạy qua fast-path."
+            return True, {"status": "fail", "error": err_msg}, err_msg
+
+        tool_func = getattr(tool_obj, "fn", None)
+        if not callable(tool_func):
+            err_msg = f"FASTPATH_INVALID_TOOL: Không tìm thấy hàm cho '{tool_name}'."
+            return True, {"status": "fail", "error": err_msg}, err_msg
+
+        # Enforce caller ACL binding matching ReActRouter & CodeGenRouter
+        bound_id = get_active_caller_agent_id()
+        if bound_id is None and isinstance(ctx, dict):
+            raw_id = ctx.get("agent_id", ctx.get("id", ctx.get("person_id")))
+            if raw_id is not None:
+                try:
+                    bound_id = int(raw_id)
+                except (TypeError, ValueError):
+                    bound_id = None
+
+        call_args = dict(raw_args)
+        sig = inspect.signature(tool_func)
+        if bound_id is not None:
+            for param_key in ("agent_id", "id", "person_id", "caller_id", "sender_id"):
+                if param_key in sig.parameters:
+                    call_args[param_key] = bound_id
+
+        # Validate arguments against tool signature & type annotations with Pydantic TypeAdapter
+        validated_args: dict[str, Any] = {}
+        try:
+            for pname, pinfo in sig.parameters.items():
+                if pname == "self":
+                    continue
+                if pname in call_args:
+                    val = call_args[pname]
+                    ann = pinfo.annotation
+                    if ann is not inspect.Parameter.empty:
+                        val = TypeAdapter(ann).validate_python(val)
+                    validated_args[pname] = val
+                elif pinfo.default is inspect.Parameter.empty:
+                    raise ValueError(f"Thiếu tham số bắt buộc '{pname}' cho tool '{tool_name}'")
+            extra_keys = set(call_args) - (set(sig.parameters) - {"self"})
+            if extra_keys and not any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                raise ValueError(f"Tham số không hợp lệ cho '{tool_name}': {sorted(extra_keys)}")
+        except Exception as exc:
+            err_msg = f"FASTPATH_ARG_VALIDATION_ERROR: {exc}"
+            return True, {"status": "fail", "error": err_msg}, err_msg
+
+        prev_trace_ctx = dict(getattr(module, "_current_trace_context", {}) or {})
+        module._current_trace_context = {
+            "trace_id": trace_id,
+            "parent_span_id": parent_span_id,
+        }
+        mod_tick_map = getattr(module, "_tick_tool_calls", None)
+        before_mod_len = (
+            len(mod_tick_map.get(int(bound_id), []))
+            if bound_id is not None and isinstance(mod_tick_map, dict)
+            else 0
+        )
+        try:
+            if inspect.iscoroutinefunction(tool_func):
+                result = await tool_func(module, **validated_args)
+            else:
+                result = tool_func(module, **validated_args)
+        except Exception as exc:
+            after_mod_len = (
+                len(mod_tick_map.get(int(bound_id), []))
+                if bound_id is not None and isinstance(mod_tick_map, dict)
+                else 0
+            )
+            if bound_id is None or after_mod_len == before_mod_len:
+                self.record_tick_tool_call(
+                    bound_id, tool_name, ok=False, args_summary={k: str(v)[:80] for k, v in validated_args.items() if k != "agent_id"}
+                )
+            err_msg = f"FASTPATH_EXECUTION_ERROR: {exc}"
+            return True, {"status": "error", "error": err_msg}, err_msg
+        finally:
+            module._current_trace_context = prev_trace_ctx
+
+        res_ok = True
+        if isinstance(result, dict) and result.get("ok") is False:
+            res_ok = False
+        module._tool_call_history.append(
+            {
+                "tool": tool_name,
+                "args": {k: str(v)[:120] for k, v in validated_args.items()},
+                "via": "fast_path",
+                "ok": res_ok,
+                "sim_time": self.t.isoformat() if isinstance(self.t, datetime) else str(self.t),
+            }
+        )
+        after_mod_len = (
+            len(mod_tick_map.get(int(bound_id), []))
+            if bound_id is not None and isinstance(mod_tick_map, dict)
+            else 0
+        )
+        if bound_id is None or after_mod_len == before_mod_len:
+            self.record_tick_tool_call(
+                bound_id,
+                tool_name,
+                ok=res_ok,
+                args_summary={k: str(v)[:80] for k, v in validated_args.items() if k != "agent_id"},
+            )
+        answer_str = json.dumps(result, ensure_ascii=False, default=str) if isinstance(result, (dict, list)) else str(result)
+        return True, {"status": "success" if res_ok else "fail", "fast_path": True, "tool": tool_name, "result": result}, answer_str
 
     def set_trace_sink(self, sink: Any) -> None:
         """注入用于 env 侧 trace span 的同步 sharded-writer 适配器。
@@ -399,15 +643,9 @@ class RouterBase(ABC):
         return await self.from_workspaces()
 
     async def step(self, tick: int, t: datetime):
-        """推进环境模块一个仿真步。
-
-        每个模块有独立超时（``AGENTSOCIETY_ENV_MODULE_TIMEOUT``，默认 900s），
-        单个模块挂死不会拖住整个 tick 和 actor 串行队列。
-
-        :param tick: 本步时间跨度（秒）。
-        :param t: 本步结束后的仿真时间。
-        """
+        """推进环境模块一个仿真步（支持按 ``STEP_PHASE_ORDER`` 分阶段顺序执行）。"""
         self.t = t
+        self.clear_tick_tool_logs()
 
         async def _step_module(module):
             try:
@@ -420,16 +658,29 @@ class RouterBase(ABC):
                     f"{self._module_timeout():.0f}s"
                 ) from exc
 
-        tasks = [asyncio.create_task(_step_module(m)) for m in self.env_modules]
-        try:
-            await asyncio.gather(*tasks)
-        except BaseException:
-            # Cancel siblings so a timed-out module cannot keep mutating state
-            # while society closes or starts the next tick.
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            raise
+        async def _run_batch(mods: list[Any]) -> None:
+            tasks = [asyncio.create_task(_step_module(m)) for m in mods]
+            try:
+                await asyncio.gather(*tasks)
+            except BaseException:
+                # Cancel siblings so a timed-out module cannot keep mutating state
+                # while society closes or starts the next tick.
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                raise
+
+        grouped: dict[int, list[Any]] = {}
+        for mod in self.env_modules:
+            phase = int(getattr(mod, "STEP_PHASE_ORDER", 50))
+            grouped.setdefault(phase, []).append(mod)
+
+        if len(grouped) <= 1:
+            await _run_batch(list(self.env_modules))
+            return
+
+        for phase in sorted(grouped):
+            await _run_batch(grouped[phase])
 
     @staticmethod
     def _module_timeout() -> float:

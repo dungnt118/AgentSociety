@@ -23,11 +23,18 @@ from agentsociety2.backend.services.urban_sim.compiler import compile_run_from_d
 from agentsociety2.backend.services.urban_sim.db import (
     UrbanSimAtlasConfig,
     UrbanSimCheckpoint,
+    UrbanSimConnector,
+    UrbanSimEventSchedule,
+    UrbanSimEventTemplate,
+    UrbanSimExperimentBatch,
     UrbanSimPersona,
     UrbanSimProject,
     UrbanSimRun,
     UrbanSimZone,
     get_engine,
+)
+from agentsociety2.backend.services.urban_sim.reproducibility import (
+    evaluate_run_reproducibility,
 )
 from agentsociety2.config.llm_catalog import resolve_model_rates_usd
 from agentsociety2.logger import get_logger
@@ -151,6 +158,8 @@ class UrbanSimLifecycleManager:
         self._project_locks: dict[str, asyncio.Lock] = {}
         self._watchers: dict[str, asyncio.Task[None]] = {}
         self._processes: dict[str, asyncio.subprocess.Process] = {}
+        self._batch_tasks: dict[str, asyncio.Task[None]] = {}
+        self._batch_cancelled: set[str] = set()
 
     def _workspace_root(self) -> Path:
         if self._explicit_workspace_root is not None:
@@ -168,19 +177,35 @@ class UrbanSimLifecycleManager:
         pid_meta = _read_json_safe(run_dir / "pid.json")
         llm_stats = _read_json_safe(run_dir / LLM_STATS_JSON)
 
+        prev_step = int(run.step_count or 0)
+        prev_tokens = int(run.total_tokens or 0)
+        prev_cost = float(run.total_cost_usd or 0.0)
+        dirty = False
+
         if "step_count" in step_meta:
-            run.step_count = int(step_meta.get("step_count") or 0)
+            new_step = int(step_meta.get("step_count") or 0)
+            if new_step != prev_step:
+                run.step_count = new_step
+                dirty = True
         elif "step_count" in pid_meta:
-            run.step_count = int(pid_meta.get("step_count") or 0)
+            new_step = int(pid_meta.get("step_count") or 0)
+            if new_step != prev_step:
+                run.step_count = new_step
+                dirty = True
 
         if llm_stats:
             cost_info = compute_run_cost(llm_stats)
             totals = cost_info.get("totals") or {}
-            run.total_tokens = int(totals.get("input", 0)) + int(totals.get("output", 0))
-            run.total_cost_usd = float(cost_info.get("cost_usd", 0.0))
+            new_tokens = int(totals.get("input", 0)) + int(totals.get("output", 0))
+            new_cost = float(cost_info.get("cost_usd", 0.0))
+            if new_tokens != prev_tokens or new_cost != prev_cost:
+                run.total_tokens = new_tokens
+                run.total_cost_usd = new_cost
+                dirty = True
 
-        run.updated_at = _utcnow_iso()
-        session.add(run)
+        if dirty:
+            run.updated_at = _utcnow_iso()
+            session.add(run)
         return run
 
     async def reconcile_on_startup(self) -> None:
@@ -265,14 +290,17 @@ class UrbanSimLifecycleManager:
                 else:
                     env[k] = v
         env["WORKSPACE_PATH"] = str(ws)
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            cwd=str(ws),
-            env=env,
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.DEVNULL,
-            start_new_session=True,
-        )
+        stderr_path = run_dir / "stderr.log"
+        stderr_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(stderr_path, "ab") as stderr_fp:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                cwd=str(ws),
+                env=env,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=stderr_fp,
+                start_new_session=True,
+            )
         self._processes[run_id] = proc
         task = asyncio.create_task(self._watch_process(run_id, project_id, proc, run_dir))
         self._watchers[run_id] = task
@@ -334,31 +362,82 @@ class UrbanSimLifecycleManager:
                 else:
                     run.status = "FAILED"
                     run.ended_at = _utcnow_iso()
+                    stderr_tail = ""
+                    stderr_file = run_dir / "stderr.log"
+                    if stderr_file.is_file():
+                        try:
+                            stderr_tail = stderr_file.read_text(
+                                encoding="utf-8", errors="replace"
+                            ).strip()[-500:]
+                        except OSError:
+                            stderr_tail = ""
                     run.error_message = (
                         str(pid_meta.get("error") or "")
+                        or stderr_tail
                         or f"Tiến trình mô phỏng kết thúc bất thường (exit={rc}). Xem output.log."
                     )
                 run.updated_at = _utcnow_iso()
+                repro = evaluate_run_reproducibility(run_dir)
+                run.reproducibility_label = repro.get("label")
+                run.canonical_events_hash = repro.get("canonical_events_hash")
                 session.add(run)
                 session.commit()
         finally:
             self._processes.pop(run_id, None)
             self._watchers.pop(run_id, None)
 
-    def _assert_no_active_run(self, session: Session, project_id: str) -> None:
-        active = session.exec(
-            select(UrbanSimRun).where(
-                UrbanSimRun.project_id == project_id,
-                UrbanSimRun.status.in_(list(_ACTIVE_RUN_STATUSES)),
-            )
-        ).first()
-        if active is not None:
+    def _assert_no_active_run(
+        self,
+        session: Session,
+        project_id: str,
+        *,
+        experiment_batch_id: str | None = None,
+        max_parallel_k: int = 1,
+    ) -> None:
+        active_runs = list(
+            session.exec(
+                select(UrbanSimRun).where(
+                    UrbanSimRun.project_id == project_id,
+                    UrbanSimRun.status.in_(list(_ACTIVE_RUN_STATUSES)),
+                )
+            ).all()
+        )
+        if not active_runs:
+            return
+        if experiment_batch_id is None:
+            active = active_runs[0]
             raise HTTPException(
                 status_code=409,
                 detail=f"Dự án đang có Run '{active.id}' ở trạng thái '{active.status}'. Hãy đợi hoặc Pause trước khi bắt đầu Run mới.",
             )
+        foreign = [r for r in active_runs if r.experiment_batch_id != experiment_batch_id]
+        if foreign:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Dự án đang có Run '{foreign[0].id}' thuộc phiên khác đang chạy ({foreign[0].status}).",
+            )
+        if len(active_runs) >= max(1, int(max_parallel_k or 1)):
+            raise HTTPException(
+                status_code=409,
+                detail=f"Batch '{experiment_batch_id}' đang đạt giới hạn song song K={max_parallel_k}.",
+            )
 
-    async def start_run(self, project_id: str) -> UrbanSimRun:
+    async def start_run(
+        self,
+        project_id: str,
+        *,
+        experiment_batch_id: str | None = None,
+        variant_key: str | None = None,
+        run_seed: int | None = None,
+        enable_emergency_skills: bool | None = None,
+        disable_portal_env: bool = False,
+        connector_cache_mode_override: str | None = None,
+        connector_quota_divisor: int = 1,
+        reproducibility_mode: str = "STATISTICAL",
+        portal_credential_overrides: dict[str, dict[str, str]] | None = None,
+        max_parallel_k: int = 1,
+        extra_env_overrides: dict[str, str] | None = None,
+    ) -> UrbanSimRun:
         ws = self._workspace_root()
         engine = get_engine(ws)
         async with self._lock_for(project_id):
@@ -366,7 +445,12 @@ class UrbanSimLifecycleManager:
                 project = session.get(UrbanSimProject, project_id)
                 if project is None:
                     raise HTTPException(status_code=404, detail="Không tìm thấy dự án")
-                self._assert_no_active_run(session, project_id)
+                self._assert_no_active_run(
+                    session,
+                    project_id,
+                    experiment_batch_id=experiment_batch_id,
+                    max_parallel_k=max_parallel_k,
+                )
 
                 from agentsociety2.backend.services.platform_resources import (
                     resolve_llm_env_override,
@@ -388,6 +472,21 @@ class UrbanSimLifecycleManager:
                     .where(UrbanSimCheckpoint.project_id == project_id)
                     .order_by(UrbanSimCheckpoint.sort_order, UrbanSimCheckpoint.name)  # type: ignore[arg-type]
                 ).all()
+                connectors = session.exec(
+                    select(UrbanSimConnector)
+                    .where(UrbanSimConnector.project_id == project_id)
+                    .order_by(UrbanSimConnector.connector_key)
+                ).all()
+                event_templates = session.exec(
+                    select(UrbanSimEventTemplate)
+                    .where(UrbanSimEventTemplate.project_id == project_id)
+                    .order_by(UrbanSimEventTemplate.template_key)
+                ).all()
+                event_schedules = session.exec(
+                    select(UrbanSimEventSchedule)
+                    .where(UrbanSimEventSchedule.project_id == project_id)
+                    .order_by(UrbanSimEventSchedule.start_offset_minutes)
+                ).all()
                 prev_runs = session.exec(
                     select(UrbanSimRun).where(UrbanSimRun.project_id == project_id)
                 ).all()
@@ -402,6 +501,16 @@ class UrbanSimLifecycleManager:
                         atlas=atlas,
                         zones=list(zones),
                         checkpoints=list(checkpoints),
+                        connectors=list(connectors),
+                        event_templates=list(event_templates),
+                        event_schedules=list(event_schedules),
+                        run_seed=run_seed,
+                        enable_emergency_skills=enable_emergency_skills,
+                        disable_portal_env=disable_portal_env,
+                        connector_cache_mode_override=connector_cache_mode_override,
+                        connector_quota_divisor=connector_quota_divisor,
+                        reproducibility_mode=reproducibility_mode,
+                        portal_credential_overrides=portal_credential_overrides,
                         run_dir=run_dir,
                         workspace_root=ws,
                     )
@@ -419,11 +528,20 @@ class UrbanSimLifecycleManager:
                     active_agent_count=bundle.active_agent_count,
                     pilot_mode=bool(project.pilot_mode),
                     router_type=project.router_type,
+                    experiment_batch_id=experiment_batch_id,
+                    variant_key=variant_key,
+                    run_seed=int(run_seed if run_seed is not None else 42),
                     started_at=_utcnow_iso(),
                 )
                 session.add(run)
                 session.commit()
                 session.refresh(run)
+
+            merged_env = dict(llm_env_overrides or {})
+            merged_env["AGENTSOCIETY_SEED"] = str(int(run_seed if run_seed is not None else 42))
+            merged_env["AGENTSOCIETY_RUN_DIR"] = str(run_dir)
+            if extra_env_overrides:
+                merged_env.update(extra_env_overrides)
 
             try:
                 pid = await self._spawn_cli(
@@ -433,7 +551,7 @@ class UrbanSimLifecycleManager:
                     steps_path=bundle.steps_path,
                     run_dir=run_dir,
                     resume=False,
-                    env_overrides=llm_env_overrides,
+                    env_overrides=merged_env,
                 )
             except Exception as exc:
                 with Session(engine) as session:
@@ -573,8 +691,150 @@ class UrbanSimLifecycleManager:
                 await get_competency_audit_manager().cancel_audit_for_run(run_id)
                 if safe_dir.exists():
                     shutil.rmtree(safe_dir, ignore_errors=True)
+                from agentsociety2.backend.services.urban_sim.playback import (
+                    evict_playback_cache,
+                )
+
+                evict_playback_cache(safe_dir)
                 session.delete(run)
                 session.commit()
+
+    async def start_experiment_batch(self, project_id: str, batch_id: str) -> UrbanSimExperimentBatch:
+        ws = self._workspace_root()
+        engine = get_engine(ws)
+        with Session(engine) as session:
+            batch = session.get(UrbanSimExperimentBatch, batch_id)
+            if batch is None or batch.project_id != project_id:
+                raise HTTPException(status_code=404, detail="Không tìm thấy Batch thí nghiệm")
+            if batch.status == "RUNNING":
+                raise HTTPException(status_code=409, detail="Batch đang chạy.")
+            self._assert_no_active_run(
+                session,
+                project_id,
+                experiment_batch_id=batch_id,
+                max_parallel_k=int(batch.effective_parallel_k or 1),
+            )
+            batch.status = "RUNNING"
+            batch.started_at = _utcnow_iso()
+            batch.ended_at = None
+            batch.updated_at = _utcnow_iso()
+            session.add(batch)
+            session.commit()
+            session.refresh(batch)
+
+        self._batch_cancelled.discard(batch_id)
+        task = asyncio.create_task(self._execute_batch_task(project_id, batch_id))
+        self._batch_tasks[batch_id] = task
+        return batch
+
+    async def _execute_batch_task(self, project_id: str, batch_id: str) -> None:
+        ws = self._workspace_root()
+        engine = get_engine(ws)
+        with Session(engine) as session:
+            batch = session.get(UrbanSimExperimentBatch, batch_id)
+            if batch is None:
+                return
+            eff_k = max(1, min(4, int(batch.effective_parallel_k or 1)))
+            variants = json.loads(batch.variants_json or "[]")
+            seeds = json.loads(batch.seeds_json or "[42]")
+            disable_portal = bool(batch.disable_portal_env)
+            repro_mode = str(batch.reproducibility_mode or "STATISTICAL").upper()
+            pools = json.loads(batch.portal_account_pools_json or "[]")
+            if not isinstance(pools, list):
+                pools = []
+
+        jobs: list[tuple[dict[str, Any], int]] = []
+        for var in (variants if isinstance(variants, list) and variants else [{"variant_key": "default", "enable_emergency_skills": False}]):
+            if not isinstance(var, dict):
+                continue
+            for sd in (seeds if isinstance(seeds, list) and seeds else [42]):
+                jobs.append((var, int(sd)))
+
+        sem = asyncio.Semaphore(eff_k)
+        slot_queue: asyncio.Queue[int] = asyncio.Queue()
+        for sidx in range(eff_k):
+            slot_queue.put_nowait(sidx)
+        quota_file = str((ws / ".agentsociety" / f"batch_quota_{batch_id}.lock").resolve())
+
+        async def _run_one(var: dict[str, Any], sd: int) -> None:
+            if batch_id in self._batch_cancelled:
+                return
+            async with sem:
+                if batch_id in self._batch_cancelled:
+                    return
+                slot_idx = await slot_queue.get()
+                try:
+                    pool_ov = pools[slot_idx] if slot_idx < len(pools) and isinstance(pools[slot_idx], dict) else None
+                    extra_env = {
+                        "AGENTSOCIETY_SHARED_LLM_QUOTA": "8",
+                        "AGENTSOCIETY_SHARED_QUOTA_FILE": quota_file,
+                        "AGENTSOCIETY_MAX_CHROMIUM_PER_RUN": "1",
+                    }
+                    if repro_mode == "REPLAY_STRICT":
+                        extra_env["AGENTSOCIETY_LLM_REPLAY_MODE"] = "replay_strict"
+                        tape_p = var.get("llm_tape_path") or str((ws / ".agentsociety" / f"llm_tape_{batch_id}.jsonl").resolve())
+                        extra_env["AGENTSOCIETY_LLM_TAPE_PATH"] = str(tape_p)
+                    run_row = await self.start_run(
+                        project_id,
+                        experiment_batch_id=batch_id,
+                        variant_key=str(var.get("variant_key") or "default"),
+                        run_seed=sd,
+                        enable_emergency_skills=bool(var.get("enable_emergency_skills", False)),
+                        disable_portal_env=bool(var.get("disable_portal_env", disable_portal)),
+                        connector_cache_mode_override=var.get("connector_cache_mode_override"),
+                        connector_quota_divisor=eff_k,
+                        reproducibility_mode=repro_mode,
+                        portal_credential_overrides=pool_ov,
+                        max_parallel_k=eff_k,
+                        extra_env_overrides=extra_env,
+                    )
+                    watcher = self._watchers.get(run_row.id)
+                    if watcher is not None:
+                        await watcher
+                finally:
+                    slot_queue.put_nowait(slot_idx)
+
+        try:
+            await asyncio.gather(*[_run_one(v, s) for v, s in jobs], return_exceptions=True)
+            final_status = "CANCELLED" if batch_id in self._batch_cancelled else "COMPLETED"
+        except Exception:
+            final_status = "FAILED"
+        finally:
+            self._batch_tasks.pop(batch_id, None)
+
+        with Session(engine) as session:
+            b = session.get(UrbanSimExperimentBatch, batch_id)
+            if b is not None:
+                b.status = final_status
+                b.ended_at = _utcnow_iso()
+                b.updated_at = _utcnow_iso()
+                session.add(b)
+                session.commit()
+
+    async def cancel_experiment_batch(self, project_id: str, batch_id: str) -> UrbanSimExperimentBatch:
+        ws = self._workspace_root()
+        engine = get_engine(ws)
+        self._batch_cancelled.add(batch_id)
+        with Session(engine) as session:
+            batch = session.get(UrbanSimExperimentBatch, batch_id)
+            if batch is None or batch.project_id != project_id:
+                raise HTTPException(status_code=404, detail="Không tìm thấy Batch thí nghiệm")
+            active_runs = session.exec(
+                select(UrbanSimRun).where(
+                    UrbanSimRun.project_id == project_id,
+                    UrbanSimRun.experiment_batch_id == batch_id,
+                    UrbanSimRun.status.in_(list(_ACTIVE_RUN_STATUSES)),
+                )
+            ).all()
+            for r in active_runs:
+                atomic_write_text(Path(r.run_dir) / STOP_REQUESTED_FILE, "batch_cancelled\n")
+            batch.status = "CANCELLED"
+            batch.ended_at = _utcnow_iso()
+            batch.updated_at = _utcnow_iso()
+            session.add(batch)
+            session.commit()
+            session.refresh(batch)
+            return batch
 
 
 def _count_expected_top_level_steps(run_dir: Path) -> int:

@@ -50,6 +50,108 @@ def _str_override(overrides: Any, key: str) -> str | None:
     return None
 
 
+_WEB_ACTION_TOKENS = (
+    "login_web_app",
+    "login_qltn_portal",
+    "observe_web_app",
+    "observe_web_portal",
+    "click_web_",
+    "fill_web_input",
+    "select_web_option",
+    "navigate_web_path",
+    "press_web_key",
+    "dismiss_web_overlay",
+    "go_back_web",
+)
+_EXTERNAL_CHANNEL_TOKENS = (
+    "ask_atlas_support",
+    "call_external_channel",
+    "list_external_channels",
+    "read_external_feed",
+    "evidence_atlas",
+    "cskh thần nông",
+    "cskh than nong",
+)
+_SOCIAL_CHAT_TOKENS = (
+    "talk_to_nearby",
+    "message_contact",
+    "post_building_chat",
+    "read_building_chat",
+    "share_information_item",
+    "observe_social_feed",
+    "send_message",
+    "broadcast_message",
+    "observe_urban_inbox",
+)
+_HUMAN_STATE_OR_MOBILITY_TOKENS = (
+    "observe_human_state",
+    "perform_human_activity",
+    "move_to_checkpoint",
+    "move_to_",
+    "get_location",
+    "set_location",
+)
+_ECONOMY_OR_GAME_TOKENS = (
+    "submit_investment",
+    "submit_return",
+    "contribute",
+    "cooperate",
+    "defect",
+    "pay_",
+    "buy",
+    "sell",
+)
+_WORKSPACE_ACTIONS = frozenset(
+    {
+        "read",
+        "write",
+        "append",
+        "list",
+        "grep",
+        "activate_skill",
+        "deactivate_skill",
+        "execute_skill_script",
+    }
+)
+
+
+def classify_cognitive_action(
+    action: str, args: dict[str, Any] | None = None
+) -> str:
+    """Phân loại hành động ReAct của PersonAgent vào 8 nhóm Cognitive Telemetry chuẩn (Gate G0)."""
+    act = str(action or "").strip().lower()
+    if not act or act == "finish":
+        return "finish_or_other"
+    if act.startswith("memory_"):
+        return "memory_tool"
+    if act.startswith("todo_") or act in _WORKSPACE_ACTIONS:
+        return "todo_or_workspace"
+
+    haystack = act
+    if isinstance(args, dict):
+        instr = str(
+            args.get("instruction")
+            or args.get("tool")
+            or args.get("action")
+            or args.get("query")
+            or ""
+        ).lower()
+        if instr:
+            haystack = f"{act} {instr}"
+
+    if any(tok in haystack for tok in _WEB_ACTION_TOKENS):
+        return "web_action"
+    if any(tok in haystack for tok in _EXTERNAL_CHANNEL_TOKENS):
+        return "external_channel"
+    if any(tok in haystack for tok in _SOCIAL_CHAT_TOKENS):
+        return "social_chat"
+    if any(tok in haystack for tok in _HUMAN_STATE_OR_MOBILITY_TOKENS):
+        return "human_state_or_mobility"
+    if any(tok in haystack for tok in _ECONOMY_OR_GAME_TOKENS):
+        return "economy_or_game"
+    return "finish_or_other"
+
+
 class PersonAgent(AgentBase):
     """基于 workspace 的模拟人类 agent。
 
@@ -166,6 +268,19 @@ Minimal config example:
         self._prompt_overrides = load_prompt_overrides(
             Path(workspace_path).parent.parent
         )
+        # Materialize engine-compiled daily routine to state/routine.json (QA-V3-31)
+        compiled_routine = self._profile.get("compiled_routine")
+        if isinstance(compiled_routine, list) and self._workspace_root is not None:
+            routine_path = self._workspace_root / "state" / "routine.json"
+            if not routine_path.is_file():
+                try:
+                    routine_path.parent.mkdir(parents=True, exist_ok=True)
+                    routine_path.write_text(
+                        json.dumps(compiled_routine, ensure_ascii=False, indent=2),
+                        encoding="utf-8",
+                    )
+                except OSError:
+                    pass
         self._build_memory_runtime()
 
     def _build_memory_runtime(self) -> None:
@@ -311,22 +426,35 @@ Minimal config example:
         其余所有动作(workspace / skill / ``ask_env``)委托给
         ``await super().dispatch_react_tool(action, args, readonly=readonly)`` 。
         """
-        try:
-            if readonly and action.startswith("todo_") and action != "todo_list":
-                return ReactToolResult(
-                    False,
-                    f"{action} is disabled in readonly mode",
-                    {"action": action, "readonly": True},
-                )
-            if action.startswith("memory_"):
-                return self._dispatch_memory_tool(action, args)
-            if action.startswith("todo_"):
-                return self.dispatch_todo_tool(action, args)
-        except Exception as exc:
-            return ReactToolResult(False, str(exc), {"error": str(exc)})
-        return await super().dispatch_react_tool(
-            action, args, readonly=readonly, allow_env_tools=allow_env_tools
-        )
+        with self.trace_span(
+            "cognitive.action",
+            attributes={
+                "operation.type": "cognitive",
+                "agent.id": self.id,
+                "cognitive.action": action,
+                "cognitive.action_family": classify_cognitive_action(action, args),
+                "cognitive.readonly": readonly,
+            },
+        ) as cog_span:
+            try:
+                if readonly and action.startswith("todo_") and action != "todo_list":
+                    res = ReactToolResult(
+                        False,
+                        f"{action} is disabled in readonly mode",
+                        {"action": action, "readonly": True},
+                    )
+                elif action.startswith("memory_"):
+                    res = self._dispatch_memory_tool(action, args)
+                elif action.startswith("todo_"):
+                    res = self.dispatch_todo_tool(action, args)
+                else:
+                    res = await super().dispatch_react_tool(
+                        action, args, readonly=readonly, allow_env_tools=allow_env_tools
+                    )
+            except Exception as exc:
+                res = ReactToolResult(False, str(exc), {"error": str(exc)})
+            cog_span.attributes["cognitive.ok"] = bool(res.ok)
+            return res
 
     def _react_tool_overrides(self, *, readonly: bool) -> dict[str, Any]:
         """按模式替换 ``finish`` 工具,并在开启 opt-in 时为 ``ask_env`` 增加行动前自述意图。
@@ -547,17 +675,46 @@ Minimal config example:
     # 无争议静态段;扩展该集合须先配 T2 JSD 行为保真对照。
     _IDLE_SKIP_ACTIVITIES = frozenset({"sleep"})
 
-    def _idle_skip_segment(self, pre_hooks: list[dict[str, Any]] | None) -> dict | None:
-        """从 ``pre_step`` hook 输出中判定当前是否处于可跳过的静态活动段。
+    def _idle_skip_segment(
+        self,
+        pre_hooks: list[dict[str, Any]] | None,
+        t: datetime | None = None,
+    ) -> dict | None:
+        """Từ ``pre_step`` hooks hoặc ``state/routine.json`` (đã biên dịch từ Engine) xác định đoạn nghỉ tĩnh (QA-V3-31)."""
+        if not self._idle_skip_enabled:
+            return None
+        ws_root = getattr(self, "_workspace_root", None)
+        if ws_root is not None and isinstance(t, datetime):
+            wake_sig = ws_root / "state" / "wake_signal.json"
+            routine_path = ws_root / "state" / "routine.json"
+            routine_data: Any = None
+            if not wake_sig.is_file():
+                if routine_path.is_file():
+                    try:
+                        routine_data = json.loads(routine_path.read_text(encoding="utf-8"))
+                    except Exception:
+                        routine_data = None
+                elif isinstance(getattr(self, "_profile", None), dict):
+                    routine_data = self._profile.get("compiled_routine")
+            if isinstance(routine_data, list) and routine_data:
+                try:
+                    from agentsociety2.backend.services.urban_sim.routine_compiler import (
+                        resolve_active_routine_slot,
+                    )
 
-        daily-guidance 的 ``pre_step`` hook 以 YAML 返回 ``active_segment``
-        (含 activity/start/end 等);活动命中 ``_IDLE_SKIP_ACTIVITIES``
-        即认为该 step 可按剧本确定性执行。任何缺失/解析失败/未开启都返回 ``None``,调用方回退完整 ReAct 路径(fail-open,绝不让优化吞掉判断)。
-
-        :param pre_hooks: ``run_lifecycle_hooks`` 的原始返回项。
-        :returns: 命中的活动段字典,无则 ``None`` 。
-        """
-        if not self._idle_skip_enabled or not pre_hooks:
+                    slot = resolve_active_routine_slot(routine_data, t)
+                    if isinstance(slot, dict) and slot.get("idle_skip"):
+                        s_m = int(slot.get("start_min") or 0)
+                        e_m = int(slot.get("end_min") or 0)
+                        return {
+                            "activity": str(slot.get("activity") or "sleep"),
+                            "start": f"{s_m // 60:02d}:{s_m % 60:02d}",
+                            "end": f"{e_m // 60:02d}:{e_m % 60:02d}",
+                            "source": "engine_routine",
+                        }
+                except Exception:
+                    logger.debug("Engine routine idle-skip check failed", exc_info=True)
+        if not pre_hooks:
             return None
         try:
             import yaml
@@ -578,6 +735,44 @@ Minimal config example:
             logger.debug("idle-skip hook output parse failed", exc_info=True)
         return None
 
+    _BLOCKED_LIFE_STATES = frozenset({"HOSPITALIZED", "INCAPACITATED", "DECEASED"})
+
+    def _read_blocked_life_state(self) -> dict[str, Any] | None:
+        """Read ``state/life.json`` and return payload if agent is blocked by life-state gate (WI-B7)."""
+        if self._workspace_root is None:
+            return None
+        life_path = self._workspace_root / "state" / "life.json"
+        if not life_path.is_file():
+            return None
+        try:
+            data = json.loads(life_path.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+        if not isinstance(data, dict):
+            return None
+        raw_ls = str(data.get("life_state") or "ACTIVE").strip().upper()
+        norm_ls = "HOSPITALIZED" if raw_ls == "DECEASED" else raw_ls
+        allow_llm = data.get("allow_llm")
+        if norm_ls in self._BLOCKED_LIFE_STATES or allow_llm is False:
+            return {**data, "life_state": norm_ls}
+        return None
+
+    def _read_human_state_observation(self) -> str | None:
+        """Read dynamic engine-rendered ``state/human_state.json`` placed after base_rules (INV-V3-03)."""
+        if self._workspace_root is None:
+            return None
+        hs_path = self._workspace_root / "state" / "human_state.json"
+        if not hs_path.is_file():
+            return None
+        try:
+            data = json.loads(hs_path.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+        if isinstance(data, dict):
+            txt = str(data.get("rendered_text") or "").strip()
+            return txt or None
+        return None
+
     async def step(self, tick: int, t: datetime) -> str:
         """运行一个模拟 step。"""
         await self._ensure_initialized()
@@ -593,6 +788,40 @@ Minimal config example:
                 "input.summary": {"time": t.isoformat(), "tick": tick},
             },
         ) as span:
+            blocked_life = self._read_blocked_life_state()
+            if blocked_life is not None:
+                ls = str(blocked_life.get("life_state") or "HOSPITALIZED")
+                reason_txt = str(blocked_life.get("reason") or "").strip()
+                reason_suffix = f" — {reason_txt}" if reason_txt else ""
+                result = f"[life-gate] Không thể hành động (trạng thái: {ls}{reason_suffix})."
+                span.attributes.update(
+                    {
+                        "life_gate.blocked": True,
+                        "life_gate.state": ls,
+                        "output.summary": {"result": result},
+                    }
+                )
+                memory_episodes = await self._memory_runtime.after_step(
+                    tick=tick,
+                    t=t,
+                    step_count=self._step_count,
+                    finish_memories=[
+                        {
+                            "type": "observation",
+                            "importance": 0.25,
+                            "keywords": ["life-gate", ls.lower()],
+                            "text": result,
+                        }
+                    ],
+                )
+                span.attributes.update(
+                    {
+                        "step.count": self._step_count,
+                        "memory.episode_count": len(memory_episodes),
+                    }
+                )
+                return result
+
             self._refresh_visible_skills()
 
             initial_obs: list[dict[str, Any]] = []
@@ -601,7 +830,16 @@ Minimal config example:
             # 闲置跳过(Reflex 快路径):静态活动段(夜间睡眠等)按剧本
             # 确定性推进,不进 LLM 循环。任何解析失败/无段/未开启一律
             # 回退完整 ReAct 路径(fail-open)。
-            idle_seg = self._idle_skip_segment(pre_hooks)
+            # Avoid skipping step when recovery_notice from last failed step is pending
+            _has_pending_recovery = (
+                self._workspace_root is not None
+                and (self._workspace_root / "state" / "last_failed_step.json").is_file()
+            )
+            idle_seg = (
+                None
+                if _has_pending_recovery
+                else self._idle_skip_segment(pre_hooks, t=t)
+            )
             if idle_seg is not None:
                 result = (
                     f"[idle-skip] {idle_seg.get('activity')} "
@@ -659,6 +897,41 @@ Minimal config example:
                     if item.get("ok") and item.get("stdout")
                 ] or None
 
+            if self._workspace_root is not None:
+                _last_fail_path = self._workspace_root / "state" / "last_failed_step.json"
+                if _last_fail_path.is_file():
+                    try:
+                        _fail_data = json.loads(_last_fail_path.read_text(encoding="utf-8"))
+                        _done_tools = [
+                            str(item.get("tool") or "")
+                            for item in (_fail_data.get("completed_tools") or [])
+                            if isinstance(item, dict) and item.get("ok", True) and item.get("tool")
+                        ]
+                        _tools_str = (
+                            ", ".join(_done_tools)
+                            if _done_tools
+                            else "(chưa hoàn tất tool ghi nào / none)"
+                        )
+                        _warn_text = (
+                            "[CẢNH BÁO PHỤC HỒI LỖI BƯỚC TRƯỚC / RECOVERY NOTICE] "
+                            f"Bước trước (tick {_fail_data.get('step_count', '?')}, {_fail_data.get('sim_time', '')}) "
+                            f"bị gián đoạn bởi lỗi: {_fail_data.get('error', 'unknown')}. "
+                            f"Các thao tác env ĐÃ ĐƯỢC THỰC THI thành công trước khi gián đoạn: [{_tools_str}]. "
+                            "KHÔNG lặp lại các thao tác ghi đã hoàn thành này ở bước hiện tại."
+                        )
+                        initial_obs.append(
+                            {
+                                "turn": 0,
+                                "action": "recovery_notice",
+                                "ok": False,
+                                "observation": _warn_text,
+                            }
+                        )
+                        _prev_fail_path = _last_fail_path.with_name("last_failed_step.prev.json")
+                        _last_fail_path.replace(_prev_fail_path)
+                    except Exception:
+                        logger.debug("Failed to process last_failed_step.json", exc_info=True)
+
             if self._env is not None:
                 try:
                     with self.trace_span(
@@ -694,6 +967,17 @@ Minimal config example:
                 except Exception:
                     logger.debug("Observation failed for agent", exc_info=True)
 
+            hs_obs_text = self._read_human_state_observation()
+            if hs_obs_text:
+                initial_obs.append(
+                    {
+                        "turn": 0,
+                        "action": "human_state_snapshot",
+                        "ok": True,
+                        "observation": hs_obs_text,
+                    }
+                )
+
             result = await self.run_react_loop(
                 tick=tick, t=t, observations=initial_obs, skill_hooks=skill_hooks
             )
@@ -711,6 +995,7 @@ Minimal config example:
                     "skill.pre_hook_count": len(pre_hooks),
                     "skill.post_hook_count": len(post_hooks),
                     "memory.episode_count": len(memory_episodes),
+                    **self._memory_runtime.telemetry_summary(),
                     "output.summary": {"result": result},
                 }
             )
@@ -743,6 +1028,19 @@ Minimal config example:
             try:
                 now = t or self._current_time or datetime.now()
                 self._current_time = now
+                blocked_life = self._read_blocked_life_state()
+                if blocked_life is not None:
+                    ls = str(blocked_life.get("life_state") or "HOSPITALIZED")
+                    self.persist_agent_json(tick=None, t=now)
+                    answer_text = f"Không thể phản hồi (trạng thái: {ls})."
+                    span.attributes.update(
+                        {
+                            "life_gate.blocked": True,
+                            "life_gate.state": ls,
+                            "output.summary": {"answer_chars": len(answer_text)},
+                        }
+                    )
+                    return answer_text
                 self._refresh_visible_skills()
                 self.persist_agent_json(tick=None, t=now)
                 answer_text = await self.run_react_loop(

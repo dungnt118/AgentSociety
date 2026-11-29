@@ -39,9 +39,11 @@ import {
     UrbanSimCheckpoint,
     UrbanSimPersona,
     UrbanSimZone,
+    WorldEventsState,
     ZoneTopologyCard,
     ZoneType,
 } from "../../../services/urbanSimApi";
+import { PositionedAgent, ReplayCommArc, ReplayEventBadge } from "../utils/playbackEngine";
 import { DigitalUrbanMapCanvas } from "./DigitalUrbanMapCanvas";
 
 const { Text } = Typography;
@@ -93,7 +95,15 @@ interface UrbanZoneMapProps {
     staticPersonas?: UrbanSimPersona[];
     agentStatuses?: AgentStatusRow[];
     recentMovements?: RecentMovementEvent[];
+    visualSimEpochMs?: number | null;
+    worldEvents?: WorldEventsState;
     editableMap?: boolean;
+    replayMode?: boolean;
+    replayPositionedAgents?: PositionedAgent[];
+    replayCommArcs?: ReplayCommArc[];
+    replayEventBadges?: ReplayEventBadge[];
+    followAgentId?: number | null;
+    showCommArcs?: boolean;
     onOpenAgentTimeline?: (agentId: number) => void;
     onMapUpdated?: (hasImage: boolean) => void;
 }
@@ -110,7 +120,15 @@ export const UrbanZoneMap: React.FC<UrbanZoneMapProps> = ({
     staticPersonas,
     agentStatuses = [],
     recentMovements = [],
+    visualSimEpochMs = null,
+    worldEvents,
     editableMap = false,
+    replayMode = false,
+    replayPositionedAgents,
+    replayCommArcs,
+    replayEventBadges,
+    followAgentId = null,
+    showCommArcs = true,
     onOpenAgentTimeline,
     onMapUpdated,
 }) => {
@@ -712,6 +730,14 @@ export const UrbanZoneMap: React.FC<UrbanZoneMapProps> = ({
                                     imgCacheKey={imgVersion}
                                     agentStatuses={agentStatuses}
                                     recentMovements={recentMovements}
+                                    visualSimEpochMs={visualSimEpochMs}
+                                    worldEvents={worldEvents}
+                                    replayMode={replayMode}
+                                    replayPositionedAgents={replayPositionedAgents}
+                                    replayCommArcs={replayCommArcs}
+                                    replayEventBadges={replayEventBadges}
+                                    followAgentId={followAgentId}
+                                    showCommArcs={showCommArcs}
                                     onOpenAgentTimeline={onOpenAgentTimeline}
                                     onRefreshMap={() => onMapUpdated?.(hasZoneMapImage)}
                                     onEditZoneDetails={editableMap ? openZoneModal : undefined}

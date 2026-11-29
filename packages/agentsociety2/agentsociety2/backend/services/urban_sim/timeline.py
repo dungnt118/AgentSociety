@@ -91,10 +91,27 @@ def classify_screenshot_file(
     return "READY", size_bytes
 
 _INCIDENT_ID_RE = re.compile(r"\bINC-\d+\b")
+_TICKET_ID_RE = re.compile(r"\bATL-\d+\b")
+_URL_RE = re.compile(r"https?://[^\s\"'<>\\}]+")
 _SENSITIVE_KEY_RE = re.compile(
     r"(password|passwd|pwd|pin|secret|token|api[_-]?key|authorization|cookie|credential)",
     re.IGNORECASE,
 )
+
+
+def _span_unix_ns(span: dict[str, Any], prefix: str) -> int:
+    return int(span.get(f"{prefix}_time_unix_nano") or span.get(f"{prefix}_time_ns") or 0)
+
+
+def _extract_json_str_field(text: str, field_name: str) -> str:
+    m = re.search(rf'"{re.escape(field_name)}"\s*:\s*"([^"\\]*(?:\\.[^"\\]*)*)"', text)
+    if not m:
+        return ""
+    raw = m.group(1)
+    try:
+        return json.loads(f'"{raw}"')
+    except ValueError:
+        return raw
 
 
 def _redact_args(value: Any, *, max_str: int = 500, depth: int = 0) -> Any:
@@ -215,15 +232,51 @@ def _friendly_env_tool_label(action: str, obs_preview: str, args: Any = None) ->
     base_label = _TOOL_LABELS_VI.get(action, action)
     if action != "ask_env":
         return base_label
-    # Ưu tiên nhận diện hành động thực tế trước login_qltn_portal (already_logged_in) và observe_*
+    instr_lower = str(args.get("instruction") or "").lower() if isinstance(args, dict) else ""
+    ctx = args.get("ctx") if isinstance(args, dict) and isinstance(args.get("ctx"), dict) else {}
+
+    # Hỗ trợ tool v3 ExternalChannelGatewayEnv & đánh giá CSKH
+    if "rate_support_answer" in obs_preview or (
+        "call_channel" in obs_preview and "rate_answer" in obs_preview
+    ) or "rate_answer" in instr_lower:
+        return "Đánh giá câu trả lời CSKH"
+    if "call_channel" in obs_preview or "call_channel" in instr_lower:
+        if (
+            "evidence_atlas" in obs_preview
+            or "ask_support" in obs_preview
+            or "ask_support" in instr_lower
+            or "cskh" in instr_lower
+            or "hỗ trợ" in instr_lower
+            or ctx.get("attach_screenshot")
+        ):
+            return "Nhắn hỏi CSKH Thần Nông"
+        return "Gọi kênh dịch vụ bên ngoài"
+    if "observe_channels" in obs_preview or "poll_channel_ticket" in obs_preview or "get_channel_history" in obs_preview:
+        return "Quan sát kênh hỗ trợ & dịch vụ ngoài"
+    if "observe_atlas_support" in obs_preview or "get_recent_support_qa" in obs_preview:
+        return "Kiểm tra phản hồi hỗ trợ"
+
+    # Ưu tiên nhận diện hành động thực tế trước login_qltn_portal/login_web_app (already_logged_in) và observe_*
+    if "rate_support_answer" in obs_preview or "rate_answer" in obs_preview:
+        return "Đánh giá câu trả lời hỗ trợ"
     if "ask_atlas_support" in obs_preview:
-        return "Nhắn hỏi CSKH Thần Nông"
+        return "Nhắn hỏi Đội ngũ hỗ trợ"
+    if "dismiss_web_overlay" in obs_preview:
+        return "Đóng lớp phủ màn hình Web"
+    if "press_web_key" in obs_preview:
+        return "Nhấn phím thao tác Web"
+    if "go_back_web" in obs_preview:
+        return "Quay lại trang Web trước"
     if "click_web_" in obs_preview:
-        return "Bấm thao tác trên QLTN"
+        return (
+            "Bấm thao tác trên QLTN"
+            if ("login_qltn_portal" in obs_preview.lower() or "qltn" in instr_lower)
+            else "Bấm thao tác trên Web"
+        )
     if "fill_web_input" in obs_preview or "select_web_option" in obs_preview:
-        return "Nhập liệu biểu mẫu QLTN"
+        return "Nhập liệu biểu mẫu Web"
     if "navigate_web_path" in obs_preview:
-        return "Chuyển màn hình QLTN"
+        return "Chuyển màn hình Web"
     if "report_resident_incident" in obs_preview:
         return "Gửi báo cáo sự cố cư dân"
     if "send_urban_message" in obs_preview:
@@ -234,27 +287,571 @@ def _friendly_env_tool_label(action: str, obs_preview: str, args: Any = None) ->
         return "Di chuyển tới Chốt/Địa điểm trên Bản đồ Số"
     if "move_to_zone" in obs_preview:
         return "Di chuyển khu vực"
-    if "login_qltn_portal" in obs_preview and '"already_logged_in": true' not in obs_preview.lower():
-        return "Đăng nhập cổng QLTN"
+    if (
+        ("login_qltn_portal" in obs_preview or "login_web_app" in obs_preview)
+        and '"already_logged_in": true' not in obs_preview.lower()
+    ):
+        return "Đăng nhập Ứng dụng Web"
 
     # Nếu observation bị cắt ngắn hoặc bị shadowed bởi already_logged_in, suy từ instruction/ctx
     if isinstance(args, dict):
-        ctx = args.get("ctx") if isinstance(args.get("ctx"), dict) else {}
-        instr = str(args.get("instruction") or "").lower()
-        if ctx.get("attach_screenshot") or "ask_atlas_support" in instr or "cskh" in instr or "đội hỗ trợ" in instr or "đội ngũ hỗ trợ" in instr:
-            return "Nhắn hỏi CSKH Thần Nông"
-        if "bấm [" in instr or "bấm mục" in instr or "click" in instr:
-            return "Bấm thao tác trên QLTN"
-        if "điền" in instr or "chọn" in instr:
-            return "Nhập liệu biểu mẫu QLTN"
+        if "rate_support_answer" in instr_lower or "rate_answer" in instr_lower or "đánh giá câu trả lời" in instr_lower:
+            return "Đánh giá câu trả lời hỗ trợ"
+        if ctx.get("attach_screenshot") or "ask_atlas_support" in instr_lower or "cskh" in instr_lower or "đội hỗ trợ" in instr_lower or "đội ngũ hỗ trợ" in instr_lower:
+            if (
+                "login_qltn_portal" in obs_preview.lower()
+                or "qltn" in instr_lower
+                or "thần nông" in instr_lower
+                or "cskh" in instr_lower
+            ):
+                return "Nhắn hỏi CSKH Thần Nông"
+            return "Nhắn hỏi Đội ngũ hỗ trợ"
+        if "dismiss_web_overlay" in instr_lower or "đóng lớp phủ" in instr_lower:
+            return "Đóng lớp phủ màn hình Web"
+        if "press_web_key" in instr_lower or "escape" in instr_lower:
+            return "Nhấn phím thao tác Web"
+        if "go_back_web" in instr_lower or "quay lại trang" in instr_lower:
+            return "Quay lại trang Web trước"
+        if any(tok in instr_lower for tok in ("bấm [", "bấm mục", "mở mục", "mở phân hệ", "mở trang", "click")):
+            return (
+                "Bấm thao tác trên QLTN"
+                if ("login_qltn_portal" in obs_preview.lower() or "qltn" in instr_lower)
+                else "Bấm thao tác trên Web"
+            )
+        if "chuyển trang" in instr_lower or "điều hướng" in instr_lower:
+            return "Chuyển màn hình Web"
+        if "điền" in instr_lower or "chọn" in instr_lower:
+            return "Nhập liệu biểu mẫu Web"
+        if '"already_logged_in": true' in obs_preview.lower() and ("qltn" in instr_lower or "web" in instr_lower) and "đăng nhập" not in instr_lower:
+            return (
+                "Bấm thao tác trên QLTN"
+                if ("login_qltn_portal" in obs_preview.lower() or "qltn" in instr_lower)
+                else "Bấm thao tác trên Web"
+            )
 
-    if "observe_web_portal" in obs_preview:
-        return "Quan sát màn hình QLTN"
+    if "observe_web_portal" in obs_preview or "observe_web_app" in obs_preview:
+        return "Quan sát màn hình Web"
     if "observe_urban_inbox" in obs_preview:
-        return "Quan sát hộp thư & bối cảnh tòa nhà"
-    if "login_qltn_portal" in obs_preview:
-        return "Đăng nhập cổng QLTN"
+        return "Quan sát hộp thư & bối cảnh"
+    if "login_qltn_portal" in obs_preview or "login_web_app" in obs_preview:
+        return "Đăng nhập Ứng dụng Web"
     return base_label
+
+
+def _summarize_tool_outcome(
+    action: str,
+    label_vi: str,
+    ok: bool,
+    obs_preview: str,
+    args: Any = None,
+) -> tuple[str, str, dict[str, Any] | None]:
+    """Tạo tóm tắt kết quả công cụ bằng tiếng Việt tự nhiên + trích ticket_ref nếu có."""
+    text = str(obs_preview or "").strip()
+    tid_match = _TICKET_ID_RE.search(text)
+    tid = tid_match.group(0) if tid_match else None
+    url_match = _URL_RE.search(text)
+    url = url_match.group(0).rstrip(".,;\"'") if url_match else ""
+    text_lower = text.lower()
+
+    if "ALREADY_PENDING" in text:
+        msg = (
+            f"Đã gửi câu hỏi tới CSKH nhưng bị chặn trùng vì phiếu {tid} vẫn đang chờ phản hồi nền (ALREADY_PENDING)."
+            if tid
+            else "Đã gửi câu hỏi tới CSKH nhưng phiếu trước đó vẫn đang chờ phản hồi nền (ALREADY_PENDING)."
+        )
+        return "pending", msg, {"ticket_id": tid, "status": "ALREADY_PENDING"} if tid else {"status": "ALREADY_PENDING"}
+
+    if "QUEUED_AWAITING_REPLY" in text:
+        msg = (
+            f"Đã gửi phiếu {tid} tới CSKH và xếp hàng chờ phản hồi nền (nhân vật chuyển sang việc khác trong lúc chờ)."
+            if tid
+            else "Đã gửi câu hỏi tới CSKH và xếp hàng chờ phản hồi nền."
+        )
+        return "pending", msg, {"ticket_id": tid, "status": "QUEUED_AWAITING_REPLY"} if tid else {"status": "QUEUED_AWAITING_REPLY"}
+
+    if label_vi == "Nhắn hỏi CSKH Thần Nông" or "ask_atlas_support" in text:
+        is_err = (
+            not ok
+            or '"ok": false' in text_lower
+            or "http 502" in text_lower
+            or "http 504" in text_lower
+            or "atlas_http_" in text_lower
+            or "timeout" in text_lower
+        )
+        if is_err:
+            msg = f"Hỏi CSKH ({tid or 'Atlas'}) gặp lỗi từ máy chủ hỗ trợ."
+            return "error", msg, {"ticket_id": tid, "status": "ERROR"} if tid else None
+        if tid or "bot_session_id" in text or "assistant_message_id" in text:
+            msg = f"CSKH đã trả lời đồng bộ phiếu {tid}." if tid else "CSKH đã trả lời đồng bộ."
+            return "ok", msg, {"ticket_id": tid, "status": "REPLIED"} if tid else None
+
+    if "move_to_checkpoint" in text:
+        cp_name = _extract_json_str_field(text, "checkpoint_name") or _extract_json_str_field(text, "checkpoint_key")
+        act_txt = _extract_json_str_field(text, "activity")
+        if "ALREADY_HERE" in text or '"moved": false' in text_lower:
+            return "warn", f"Đang ở sẵn tại {cp_name or 'chốt hiện tại'} (không đổi vị trí).", None
+        base = f"Đã di chuyển tới {cp_name}" if cp_name else "Đã di chuyển tới chốt an ninh"
+        return ("ok" if ok else "warn"), (f"{base} ({act_txt})." if act_txt else f"{base}."), None
+
+    if "move_to_zone" in text:
+        z_name = _extract_json_str_field(text, "zone_name") or _extract_json_str_field(text, "current_zone")
+        act_txt = _extract_json_str_field(text, "activity")
+        base = f"Đã di chuyển tới khu vực {z_name}" if z_name else "Đã di chuyển sang khu vực khác"
+        return ("ok" if ok else "warn"), (f"{base} ({act_txt})." if act_txt else f"{base}."), None
+
+    if action in {"write", "append", "read", "list", "grep"}:
+        rel_path = str(args.get("path") or "").strip() if isinstance(args, dict) else ""
+        if action in {"write", "append"}:
+            return ("ok" if ok else "error"), (f"Đã ghi/cập nhật tệp `{rel_path}`." if rel_path else "Đã cập nhật tệp ghi chú."), None
+        if action == "list":
+            return "ok", (f"Đã kiểm tra thư mục `{rel_path}`." if rel_path else "Đã kiểm tra danh sách tệp."), None
+        return ("ok" if ok else "warn"), (f"Đã đọc/tìm trong `{rel_path}`." if rel_path else "Đã đọc tệp ghi chú."), None
+
+    if "observe_urban_inbox" in text:
+        cp = _extract_json_str_field(text, "current_checkpoint_key")
+        zone = _extract_json_str_field(text, "current_zone")
+        loc = cp or zone or "hệ thống"
+        return "ok", f"Đã kiểm tra hộp thư & bối cảnh khu vực ({loc}).", None
+
+    if (
+        any(
+            tok in text
+            for tok in (
+                "login_qltn_portal",
+                "login_web_app",
+                "observe_web_portal",
+                "observe_web_app",
+                "click_web_",
+                "fill_web_",
+                "select_web_",
+                "navigate_web_",
+                "press_web_key",
+                "dismiss_web_overlay",
+                "go_back_web",
+            )
+        )
+        or "QLTN" in label_vi
+        or "Web" in label_vi
+    ):
+        is_fail = (not ok) or ('"status": "fail"' in text_lower) or ('"ok": false' in text_lower)
+        is_timeout = "LOADING_TIMEOUT" in text
+        has_search_overlay = (
+            "Không tìm thấy kết quả phù hợp" in text
+            or "ACTIVE_OVERLAY_BLOCKING" in text
+        )
+        if is_fail and has_search_overlay:
+            return "error", f"Thao tác Web thất bại tại {url or 'ứng dụng Web'} — lớp phủ tìm nhanh/modal đang che màn hình.", None
+        if is_fail:
+            return "error", f"Thao tác Web thất bại tại {url or 'ứng dụng Web'} (không tìm thấy mục hoặc bị chặn).", None
+        if is_timeout:
+            return "warn", f"Màn hình Web tải quá thời gian (LOADING_TIMEOUT) tại {url or 'ứng dụng Web'}.", None
+        if '"already_logged_in": true' in text_lower:
+            return "ok", f"Đã thao tác/kiểm tra màn hình Web ({url or 'ứng dụng Web'}).", None
+        return "ok", f"Đã thao tác trên ứng dụng Web ({url or 'ứng dụng Web'}).", None
+
+    if any(tok in text for tok in ("send_urban_message", "report_resident_incident", "manage_incident", "update_incident_status")):
+        return ("ok" if ok else "error"), (f"{label_vi} thành công." if ok else f"{label_vi} thất bại."), None
+
+    if "observe_channels" in text or "observe_atlas_support" in text:
+        return "ok", "Đã kiểm tra hộp thư hỗ trợ & các kênh dịch vụ ngoài.", None
+
+    err_txt = _extract_json_str_field(text, "error")
+    if err_txt:
+        return "error", err_txt[:180], None
+    sum_txt = _extract_json_str_field(text, "summary") or _extract_json_str_field(text, "message")
+    if sum_txt:
+        return ("ok" if ok else "warn"), sum_txt[:180], None
+    return ("ok" if ok else "error"), (f"{label_vi} hoàn tất." if ok else f"{label_vi} gặp lỗi."), None
+
+
+def _event_wall_ns(ev: dict[str, Any]) -> int | None:
+    ts = _parse_iso_ts(ev.get("wall_time"))
+    if ts is None:
+        return None
+    return int(ts * 1_000_000_000)
+
+
+def _match_action_group(stream: str, action: str, label_vi: str, act_name: str) -> int:
+    """Trả về điểm ưu tiên (0..3) mức độ khớp giữa event và tool call trong cùng lượt."""
+    s = stream.upper()
+    act_l = f"{act_name} {label_vi}".lower()
+    ev_act = action.lower()
+    if s == "WEB" and ("qltn" in act_l or "web" in act_l or "login" in act_l or "bấm" in act_l or "nhập" in act_l or "chuyển màn hình" in act_l):
+        return 3
+    if s == "ATLAS" and ("cskh" in act_l or "atlas" in act_l or "kênh" in act_l):
+        return 3
+    if s in {"COMM", "INCIDENT"}:
+        if "move_to_" in ev_act and ("chốt" in act_l or "khu vực" in act_l or "di chuyển" in act_l):
+            return 3
+        if ("tin nhắn" in act_l or "sự vụ" in act_l or "cư dân" in act_l) and "move_to_" not in ev_act:
+            return 3
+        if "chốt" in act_l or "khu vực" in act_l or "tin nhắn" in act_l or "sự vụ" in act_l:
+            return 2
+    if act_name == "ask_env":
+        return 1
+    return 0
+
+
+def _enrich_and_link_step_events(
+    *,
+    step_idx: int,
+    next_step_idx: int | None,
+    step_end_ns: int,
+    tech_turns: list[dict[str, Any]],
+    w_evs: list[dict[str, Any]],
+    a_evs: list[dict[str, Any]],
+    c_evs: list[dict[str, Any]],
+    ticket_origin_map: dict[str, dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Gắn event vào đúng action trong từng lượt (`causal_turns`) và tách phản hồi đến sau bước (`post_step_events`)."""
+    causal_turns: list[dict[str, Any]] = []
+    action_slots: list[dict[str, Any]] = []
+
+    for t in tech_turns:
+        tno = int(t.get("turn") or 0)
+        if tno <= 0:
+            continue
+        actions_out: list[dict[str, Any]] = []
+        for a in (t.get("actions") or []):
+            act_copy = {
+                "action": a.get("action"),
+                "label_vi": a.get("label_vi"),
+                "ok": bool(a.get("ok", True)),
+                "outcome_status": a.get("outcome_status") or ("ok" if a.get("ok", True) else "error"),
+                "outcome_summary_vi": a.get("outcome_summary_vi") or "",
+                "ticket_ref": dict(a["ticket_ref"]) if isinstance(a.get("ticket_ref"), dict) else None,
+                "linked_events": [],
+            }
+            actions_out.append(act_copy)
+            action_slots.append(
+                {
+                    "action_obj": act_copy,
+                    "start_ns": int(a.get("_start_ns") or t.get("_start_ns") or 0),
+                    "end_ns": int(a.get("_end_ns") or t.get("_end_ns") or 0),
+                    "turn": tno,
+                }
+            )
+        if t.get("thought") or actions_out:
+            causal_turns.append(
+                {
+                    "turn": tno,
+                    "thought": t.get("thought"),
+                    "actions": actions_out,
+                }
+            )
+
+    post_step_events: list[dict[str, Any]] = []
+    all_step_evs = [*w_evs, *a_evs, *c_evs]
+    all_step_evs.sort(key=lambda e: int(e.get("seq") or 0))
+    window_pad_ns = 2_000_000_000
+
+    for ev in all_step_evs:
+        stream = str(ev.get("stream") or "").upper()
+        ev_act = str(ev.get("action") or "")
+        details = ev.get("details") if isinstance(ev.get("details"), dict) else {}
+        wall_ns = _event_wall_ns(ev)
+
+        if stream == "ATLAS":
+            tid = str(details.get("ticket_id") or "").strip()
+            origin = ticket_origin_map.get(tid) if tid else None
+            asked_step = details.get("asked_step") or (origin.get("asked_step") if origin else None)
+            asked_sim = details.get("asked_sim_time") or (origin.get("asked_sim_time") if origin else None)
+            if asked_step is not None:
+                ev["asked_step"] = asked_step
+            if asked_sim:
+                ev["asked_sim_time"] = asked_sim
+
+            arrived_after = bool(
+                ev_act == "ask_atlas_support"
+                and step_end_ns > 0
+                and wall_ns is not None
+                and wall_ns > step_end_ns + 1_000_000_000
+            )
+            has_atlas_ask_in_step = any(
+                "cskh" in str(sl["action_obj"].get("label_vi") or "").lower()
+                for sl in action_slots
+            )
+            is_delayed_async = bool(
+                ev_act == "ask_atlas_support"
+                and (arrived_after or (asked_step is not None and asked_step != step_idx and not has_atlas_ask_in_step))
+            )
+            if arrived_after:
+                ev["arrived_after_step_finished"] = True
+                if next_step_idx is not None:
+                    ev["read_in_step"] = next_step_idx
+            elif is_delayed_async:
+                ev["arrived_after_step_finished"] = False
+                if ev.get("ok") is True:
+                    ev["read_in_step"] = step_idx
+
+            if is_delayed_async:
+                post_step_events.append(dict(ev))
+                continue
+
+        # Ghép event phát sinh TRONG khi bước đang chạy vào đúng Lượt/Hành động
+        best_slot: dict[str, Any] | None = None
+        best_score = -1
+        for sl in action_slots:
+            s_ns = sl["start_ns"]
+            e_ns = sl["end_ns"]
+            type_score = _match_action_group(
+                stream,
+                ev_act,
+                str(sl["action_obj"].get("label_vi") or ""),
+                str(sl["action_obj"].get("action") or ""),
+            )
+            if wall_ns is not None and s_ns > 0 and e_ns >= s_ns:
+                in_window = (s_ns - window_pad_ns) <= wall_ns <= (e_ns + window_pad_ns)
+                score = (100 if in_window else 0) + type_score * 10
+            else:
+                score = type_score * 10
+            if score > best_score and (type_score > 0 or (wall_ns is not None and s_ns > 0 and (s_ns - window_pad_ns) <= wall_ns <= (e_ns + window_pad_ns))):
+                best_score = score
+                best_slot = sl
+
+        if best_slot is not None:
+            best_slot["action_obj"]["linked_events"].append(dict(ev))
+        elif ev_act == "ask_atlas_support" and stream == "ATLAS":
+            post_step_events.append(dict(ev))
+
+    return causal_turns, post_step_events
+
+
+def _build_support_threads(
+    steps_out: list[dict[str, Any]],
+    traces_rate_hits: set[str],
+    ticket_origin_map: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Tổng hợp toàn bộ vòng đời hỏi CSKH -> Chờ -> Phản hồi -> Ghi sổ tay -> Kiểm chứng QLTN -> Đánh giá."""
+    ordered_indices = [int(s["step_index"]) for s in steps_out]
+    step_map = {int(s["step_index"]): s for s in steps_out}
+
+    rate_hits: set[str] = set(traces_rate_hits)
+    for st_obj in steps_out:
+        for ev in (st_obj.get("atlas_events") or []):
+            ev_act = str(ev.get("action") or "")
+            if ev_act in {"rate_support_answer", "rate_answer"} and bool(ev.get("ok", True)):
+                details = ev.get("details") if isinstance(ev.get("details"), dict) else {}
+                r_msg_id = str(details.get("message_id") or "").strip()
+                rate_hits.add(r_msg_id or "*")
+
+    threads: dict[str, dict[str, Any]] = {}
+    for tid, orig in ticket_origin_map.items():
+        threads[tid] = {
+            "ticket_id": tid,
+            "bot_session_id": orig.get("bot_session_id") or "",
+            "asked_step": orig.get("asked_step"),
+            "asked_sim_time": orig.get("asked_sim_time"),
+            "question": orig.get("question") or "",
+            "pending_blocked_steps": [],
+            "reply_step": None,
+            "reply_sim_time": None,
+            "reply_seq": None,
+            "reply_ok": None,
+            "reply_arrived_after_step": False,
+            "read_and_applied_step": None,
+            "saved_to_notes": False,
+            "qltn_verification_status": "AWAITING_REPLY",
+            "verification_step": None,
+            "verification_events": [],
+            "feedback_rated": False,
+            "answer_preview": "",
+            "error": "",
+        }
+
+    # Ghi nhận các bước gặp ALREADY_PENDING & bot_session_id từ technical_turns
+    for st_obj in steps_out:
+        st_idx = int(st_obj["step_index"])
+        for t in (st_obj.get("technical_turns") or []):
+            for a in (t.get("actions") or []):
+                tref = a.get("ticket_ref") if isinstance(a.get("ticket_ref"), dict) else None
+                if tref and tref.get("ticket_id"):
+                    tid = str(tref["ticket_id"])
+                    th = threads.setdefault(
+                        tid,
+                        {
+                            "ticket_id": tid,
+                            "bot_session_id": "",
+                            "asked_step": st_idx,
+                            "asked_sim_time": st_obj.get("sim_time"),
+                            "question": "",
+                            "pending_blocked_steps": [],
+                            "reply_step": None,
+                            "reply_sim_time": None,
+                            "reply_seq": None,
+                            "reply_ok": None,
+                            "reply_arrived_after_step": False,
+                            "read_and_applied_step": None,
+                            "saved_to_notes": False,
+                            "qltn_verification_status": "AWAITING_REPLY",
+                            "verification_step": None,
+                            "verification_events": [],
+                            "feedback_rated": False,
+                            "answer_preview": "",
+                            "error": "",
+                        },
+                    )
+                    if tref.get("status") == "ALREADY_PENDING" and st_idx not in th["pending_blocked_steps"]:
+                        th["pending_blocked_steps"].append(st_idx)
+
+        for ev in (st_obj.get("atlas_events") or []):
+            details = ev.get("details") if isinstance(ev.get("details"), dict) else {}
+            ev_act = str(ev.get("action") or "")
+            if ev_act == "ask_atlas_support_pending":
+                for pt in (details.get("pending_tickets") or []):
+                    tid = str(pt.get("ticket_id") or "").strip() if isinstance(pt, dict) else ""
+                    if tid and tid in threads and st_idx not in threads[tid]["pending_blocked_steps"]:
+                        threads[tid]["pending_blocked_steps"].append(st_idx)
+                continue
+            if ev_act in {"ask_atlas_support_queued"}:
+                continue
+            if ev_act in {"rate_support_answer", "rate_answer"}:
+                if bool(ev.get("ok", True)):
+                    r_msg_id = str(details.get("message_id") or "").strip()
+                    rate_hits.add(r_msg_id or "*")
+                continue
+
+            tid = str(details.get("ticket_id") or "").strip()
+            if not tid:
+                continue
+            th = threads.setdefault(
+                tid,
+                {
+                    "ticket_id": tid,
+                    "bot_session_id": str(details.get("bot_session_id") or ""),
+                    "asked_step": details.get("asked_step") or st_idx,
+                    "asked_sim_time": details.get("asked_sim_time") or st_obj.get("sim_time"),
+                    "question": str(details.get("question") or ""),
+                    "pending_blocked_steps": [],
+                    "reply_step": None,
+                    "reply_sim_time": None,
+                    "reply_seq": None,
+                    "reply_ok": None,
+                    "reply_arrived_after_step": False,
+                    "read_and_applied_step": None,
+                    "saved_to_notes": False,
+                    "qltn_verification_status": "AWAITING_REPLY",
+                    "verification_step": None,
+                    "verification_events": [],
+                    "feedback_rated": False,
+                    "answer_preview": "",
+                    "error": "",
+                },
+            )
+            if not th["question"] and details.get("question"):
+                th["question"] = str(details["question"])
+            if details.get("bot_session_id"):
+                th["bot_session_id"] = str(details["bot_session_id"])
+            th["reply_step"] = st_idx
+            th["reply_sim_time"] = ev.get("sim_time")
+            th["reply_seq"] = ev.get("seq")
+            th["reply_ok"] = bool(ev.get("ok", True))
+            arrived_after = bool(ev.get("arrived_after_step_finished"))
+            th["reply_arrived_after_step"] = arrived_after
+            if details.get("answer"):
+                th["answer_preview"] = str(details["answer"])[:600]
+            if details.get("error"):
+                th["error"] = str(details["error"])[:300]
+
+            if th["reply_ok"] is False:
+                th["qltn_verification_status"] = "BLOCKED_BY_CSKH_ERROR"
+            else:
+                read_step = ev.get("read_in_step")
+                if not read_step:
+                    if arrived_after:
+                        pos = ordered_indices.index(st_idx) if st_idx in ordered_indices else -1
+                        read_step = ordered_indices[pos + 1] if (0 <= pos + 1 < len(ordered_indices)) else st_idx
+                    else:
+                        read_step = st_idx
+                th["read_and_applied_step"] = read_step
+
+            msg_id = str(details.get("assistant_message_id") or "")
+            if (msg_id and msg_id in rate_hits) or ("*" in rate_hits):
+                th["feedback_rated"] = True
+
+    # Kiểm tra bước đọc/áp dụng có ghi sổ tay & thao tác kiểm chứng lại trên QLTN hay không
+    for th in threads.values():
+        th["pending_blocked_steps"].sort()
+        if th["reply_ok"] is not True:
+            continue
+        read_st = int(th.get("read_and_applied_step") or th.get("reply_step") or 1)
+        pos = ordered_indices.index(read_st) if read_st in ordered_indices else -1
+        other_reply_steps = {
+            int(oth["reply_step"])
+            for oid, oth in threads.items()
+            if (
+                oid != th["ticket_id"]
+                and oth.get("reply_ok") is True
+                and oth.get("reply_step") is not None
+                and int(oth["reply_step"]) > read_st
+            )
+        }
+        check_steps: list[int] = []
+        for cs in (ordered_indices[pos : pos + 3] if pos >= 0 else [read_st]):
+            if cs > read_st and cs in other_reply_steps:
+                break
+            check_steps.append(cs)
+
+        for cs in check_steps[:2]:
+            cs_obj = step_map.get(cs) or {}
+            for wa in (cs_obj.get("workspace_actions") or []):
+                if str(wa.get("action") or "") in {"workspace.write_text", "workspace.append_text"} and "notes/" in str(wa.get("path") or ""):
+                    th["saved_to_notes"] = True
+                    break
+
+        verif_events: list[dict[str, Any]] = []
+        has_ok_nav = False
+        for cs in check_steps:
+            cs_obj = step_map.get(cs) or {}
+            for wev in (cs_obj.get("web_events") or []):
+                w_act = str(wev.get("action") or "")
+                if w_act in {"login_qltn_portal", "login_web_app"}:
+                    continue
+                if th["verification_step"] is None:
+                    th["verification_step"] = cs
+                verif_events.append(
+                    {
+                        "seq": wev.get("seq"),
+                        "step_index": cs,
+                        "ok": bool(wev.get("ok", True)),
+                        "action": w_act,
+                        "summary": str(wev.get("summary") or "")[:180],
+                    }
+                )
+                if bool(wev.get("ok")) and w_act in {
+                    "click_web_text",
+                    "click_web_element",
+                    "navigate_web_path",
+                    "dismiss_web_overlay",
+                    "press_web_key",
+                    "go_back_web",
+                }:
+                    has_ok_nav = True
+        th["verification_events"] = verif_events[:4]
+        if has_ok_nav:
+            th["qltn_verification_status"] = "VERIFIED_OK"
+        elif verif_events:
+            th["qltn_verification_status"] = "VERIFIED_FAILED"
+        else:
+            th["qltn_verification_status"] = "NOT_ATTEMPTED"
+
+    # Gắn ngược liên kết reply_step / asked_step vào các ticket_ref trong causal_turns
+    for st_obj in steps_out:
+        for ct in (st_obj.get("causal_turns") or []):
+            for a in (ct.get("actions") or []):
+                tref = a.get("ticket_ref")
+                if isinstance(tref, dict) and tref.get("ticket_id"):
+                    th = threads.get(str(tref["ticket_id"]))
+                    if th:
+                        tref["asked_step"] = th.get("asked_step")
+                        tref["reply_step"] = th.get("reply_step")
+                        tref["reply_seq"] = th.get("reply_seq")
+                        tref["reply_ok"] = th.get("reply_ok")
+
+    return sorted(
+        threads.values(),
+        key=lambda item: (int(item.get("asked_step") or 999999), str(item.get("ticket_id") or "")),
+    )
 
 
 def _resolve_event_step(
@@ -378,17 +975,18 @@ def build_agent_timeline(
             continue
 
     step_data: dict[int, dict[str, Any]] = {}
+    traces_rate_hits: set[str] = set()
     agent_step_traces: list[tuple[int, int, str, dict[str, Any]]] = []
     for tid, spans in spans_by_trace.items():
         for sp in spans:
             if sp.get("name") == "agent.step":
                 attrs = sp.get("attributes") if isinstance(sp.get("attributes"), dict) else {}
                 step_idx = int(attrs.get("step.count") or 0)
-                start_ns = int(sp.get("start_time_ns") or 0)
+                start_ns = _span_unix_ns(sp, "start")
                 agent_step_traces.append((step_idx, start_ns, tid, sp))
 
     agent_step_traces.sort(key=lambda item: (item[0] if item[0] > 0 else 999999, item[1]))
-    for idx_pos, (raw_step, _, tid, root_sp) in enumerate(agent_step_traces, start=1):
+    for idx_pos, (raw_step, step_start_ns, tid, root_sp) in enumerate(agent_step_traces, start=1):
         step_idx = raw_step if raw_step > 0 else idx_pos
         root_attrs = root_sp.get("attributes") if isinstance(root_sp.get("attributes"), dict) else {}
         in_sum = root_attrs.get("input.summary") if isinstance(root_attrs.get("input.summary"), dict) else {}
@@ -396,13 +994,14 @@ def build_agent_timeline(
 
         sim_time = str(in_sum.get("time") or "").strip() or None
         step_summary = str(out_sum.get("result") or "").strip()
+        step_end_ns = _span_unix_ns(root_sp, "end")
         end_reason = ""
 
         child_spans = sorted(
             spans_by_trace.get(tid, []),
             key=lambda s: (
                 int((s.get("attributes") or {}).get("event.sequence") or 0),
-                int(s.get("start_time_ns") or 0),
+                _span_unix_ns(s, "start"),
             ),
         )
 
@@ -432,6 +1031,8 @@ def build_agent_timeline(
                     "turn": turn_no,
                     "thought": thought or None,
                     "actions": [],
+                    "_start_ns": _span_unix_ns(sp, "start"),
+                    "_end_ns": _span_unix_ns(sp, "end"),
                 }
                 turn_spans_map[str(sp.get("span_id") or "")] = turn_obj
                 turns_order.append(turn_obj)
@@ -452,12 +1053,50 @@ def build_agent_timeline(
                 observe_ctx = _extract_observe_context(obs_prev)
             raw_args = attrs.get("input.args")
             clean_args = _redact_args(raw_args) if isinstance(raw_args, (dict, list)) else raw_args
+            label_vi = _friendly_env_tool_label(act, obs_prev, raw_args)
+            ok_flag = bool(attrs.get("result.ok", True))
+            sub_args = (
+                raw_args.get("args")
+                if isinstance(raw_args, dict) and isinstance(raw_args.get("args"), dict)
+                else {}
+            )
+            is_rate_action = (
+                act in {"rate_support_answer", "rate_answer"}
+                or (
+                    act == "call_channel"
+                    and isinstance(raw_args, dict)
+                    and str(raw_args.get("operation") or "") == "rate_answer"
+                )
+                or "rate_support_answer" in obs_prev
+                or "rate_answer" in obs_prev
+            )
+            if is_rate_action and ok_flag:
+                msg_id = ""
+                if isinstance(raw_args, dict):
+                    sub_vars = raw_args.get("variables") if isinstance(raw_args.get("variables"), dict) else {}
+                    msg_id = str(
+                        raw_args.get("message_id")
+                        or sub_args.get("message_id")
+                        or sub_vars.get("message_id")
+                        or ""
+                    ).strip()
+                if not msg_id:
+                    msg_id = _extract_json_str_field(str(raw_args or ""), "message_id")
+                traces_rate_hits.add(msg_id or "*")
+            out_status, out_summary_vi, ticket_ref = _summarize_tool_outcome(
+                act, label_vi, ok_flag, obs_prev, raw_args
+            )
             tool_item = {
                 "action": act,
-                "label_vi": _friendly_env_tool_label(act, obs_prev, raw_args),
-                "ok": bool(attrs.get("result.ok", True)),
+                "label_vi": label_vi,
+                "ok": ok_flag,
                 "args": clean_args,
                 "observation_preview": obs_prev,
+                "outcome_status": out_status,
+                "outcome_summary_vi": out_summary_vi,
+                "ticket_ref": ticket_ref,
+                "_start_ns": _span_unix_ns(sp, "start"),
+                "_end_ns": _span_unix_ns(sp, "end"),
             }
             parent_id = str(sp.get("parent_span_id") or "")
             if parent_id in turn_spans_map:
@@ -486,6 +1125,8 @@ def build_agent_timeline(
             "thoughts": thoughts,
             "workspace_actions": workspace_actions,
             "technical_turns": technical_turns,
+            "_start_ns": step_start_ns,
+            "_end_ns": step_end_ns,
         }
 
     # 3. Hợp nhất dữ liệu replay/urban_comm_and_incident_agent_state.*.jsonl (zone theo từng step)
@@ -524,6 +1165,8 @@ def build_agent_timeline(
                 "thoughts": [],
                 "workspace_actions": [],
                 "technical_turns": [],
+                "_start_ns": 0,
+                "_end_ns": 0,
             },
         )
         if row.get("t") and not slot.get("sim_time"):
@@ -551,6 +1194,8 @@ def build_agent_timeline(
                 "thoughts": [],
                 "workspace_actions": [],
                 "technical_turns": [],
+                "_start_ns": 0,
+                "_end_ns": 0,
             },
         )
         if not slot.get("sim_time") and eps and eps[0].get("time"):
@@ -613,10 +1258,13 @@ def build_agent_timeline(
                         "thoughts": [],
                         "workspace_actions": [],
                         "technical_turns": [],
+                        "_start_ns": 0,
+                        "_end_ns": 0,
                     },
                 )
                 step_ts = _parse_iso_ts(ev_sim) or 0.0
                 step_slots = [(1, step_ts)]
+                ordered_steps = sorted(step_data.keys())
                 if ev_sim:
                     sim_time_to_step[ev_sim] = 1
 
@@ -640,6 +1288,52 @@ def build_agent_timeline(
                 comm_by_step.setdefault(target_step, []).append(ev)
                 comm_count += 1
 
+    # Xây bảng truy xuất gốc phiếu CSKH (asked_step, asked_sim_time, question) trên toàn run
+    ticket_origin_map: dict[str, dict[str, Any]] = {}
+    for st in ordered_steps:
+        base = step_data[st]
+        for t in (base.get("technical_turns") or []):
+            for a in (t.get("actions") or []):
+                tref = a.get("ticket_ref") if isinstance(a.get("ticket_ref"), dict) else None
+                tid_val = str(tref.get("ticket_id") or "").strip() if tref else ""
+                if not tid_val:
+                    continue
+                if tref and tref.get("status") in {"QUEUED_AWAITING_REPLY", "REPLIED", "ERROR"}:
+                    q_txt = ""
+                    raw_args = a.get("args")
+                    if isinstance(raw_args, dict):
+                        q_txt = str(raw_args.get("instruction") or "")
+                        if not q_txt and isinstance(raw_args.get("args"), dict):
+                            q_txt = str(raw_args["args"].get("question") or "")
+                    ticket_origin_map.setdefault(
+                        tid_val,
+                        {
+                            "asked_step": st,
+                            "asked_sim_time": base.get("sim_time"),
+                            "question": q_txt[:300],
+                            "bot_session_id": _extract_json_str_field(str(a.get("observation_preview") or ""), "bot_session_id"),
+                        },
+                    )
+        for ev in atlas_by_step.get(st, []):
+            details = ev.get("details") if isinstance(ev.get("details"), dict) else {}
+            ev_act = str(ev.get("action") or "")
+            tid_val = str(details.get("ticket_id") or "").strip()
+            if tid_val and ev_act == "ask_atlas_support_queued":
+                ticket_origin_map[tid_val] = {
+                    "asked_step": int(details.get("asked_step") or st),
+                    "asked_sim_time": details.get("asked_sim_time") or ev.get("sim_time") or base.get("sim_time"),
+                    "question": str(details.get("question") or "")[:300],
+                    "bot_session_id": str(details.get("bot_session_id") or ""),
+                }
+            elif tid_val and ev_act == "ask_atlas_support" and tid_val not in ticket_origin_map:
+                if details.get("asked_step"):
+                    ticket_origin_map[tid_val] = {
+                        "asked_step": int(details["asked_step"]),
+                        "asked_sim_time": details.get("asked_sim_time") or ev.get("sim_time"),
+                        "question": str(details.get("question") or "")[:300],
+                        "bot_session_id": str(details.get("bot_session_id") or ""),
+                    }
+
     comm_state = _safe_read_json(run_dir / "env" / "UrbanCommAndIncidentEnv" / "state" / "ENV_STATE.json")
     incidents_map = comm_state.get("incidents") if isinstance(comm_state.get("incidents"), dict) else {}
     mailboxes = comm_state.get("mailboxes") if isinstance(comm_state.get("mailboxes"), dict) else {}
@@ -660,9 +1354,11 @@ def build_agent_timeline(
         ):
             all_related_ids.add(str(iid))
 
+    sorted_keys = sorted(step_data.keys())[:max_steps]
     steps_out: list[dict[str, Any]] = []
-    for st in sorted(step_data.keys())[:max_steps]:
+    for pos_idx, st in enumerate(sorted_keys):
         base = step_data[st]
+        next_step_idx = sorted_keys[pos_idx + 1] if (pos_idx + 1 < len(sorted_keys)) else None
         eps = episodes_by_step.get(st, [])
         w_evs = web_by_step.get(st, [])
         a_evs = atlas_by_step.get(st, [])
@@ -690,6 +1386,38 @@ def build_agent_timeline(
         ]
 
         tech_turns = base.get("technical_turns") or []
+        causal_turns, post_step_events = _enrich_and_link_step_events(
+            step_idx=st,
+            next_step_idx=next_step_idx,
+            step_end_ns=int(base.get("_end_ns") or 0),
+            tech_turns=tech_turns,
+            w_evs=w_evs,
+            a_evs=a_evs,
+            c_evs=c_evs,
+            ticket_origin_map=ticket_origin_map,
+        )
+
+        # Dọn các field _start_ns / _end_ns nội bộ trước khi xuất technical_turns
+        for t in tech_turns:
+            t.pop("_start_ns", None)
+            t.pop("_end_ns", None)
+            for a in (t.get("actions") or []):
+                a.pop("_start_ns", None)
+                a.pop("_end_ns", None)
+
+        raw_summary = str(base.get("step_summary") or "").strip()
+        if (
+            eps
+            and raw_summary
+            and len(raw_summary) >= 80
+            and len(eps[0].get("text") or "") > len(raw_summary)
+            and str(eps[0].get("text") or "").startswith(raw_summary[:80])
+        ):
+            raw_summary = str(eps[0]["text"]).strip()
+        step_summary_matches_first_ep = bool(
+            eps and raw_summary and raw_summary == str(eps[0].get("text") or "").strip()
+        )
+
         tool_call_count = sum(len(t.get("actions") or []) for t in tech_turns)
         turn_thoughts = [
             {
@@ -713,7 +1441,8 @@ def build_agent_timeline(
                 "time_band": base.get("time_band"),
                 "unread_messages": base.get("unread_messages"),
                 "open_incidents_owned": base.get("open_incidents_owned"),
-                "step_summary": base.get("step_summary") or "",
+                "step_summary": raw_summary,
+                "step_summary_matches_first_episode": step_summary_matches_first_ep,
                 "end_reason": base.get("end_reason") or "",
                 "thoughts": base.get("thoughts") or [],
                 "turn_thoughts": turn_thoughts,
@@ -722,6 +1451,8 @@ def build_agent_timeline(
                 "web_events": w_evs,
                 "atlas_events": a_evs,
                 "comm_events": c_evs,
+                "causal_turns": causal_turns,
+                "post_step_events": post_step_events,
                 "related_incidents": related_incs,
                 "technical_turns": tech_turns,
                 "technical_turn_count": len([t for t in tech_turns if int(t.get("turn") or 0) > 0]),
@@ -729,12 +1460,31 @@ def build_agent_timeline(
             }
         )
 
+    support_threads = _build_support_threads(steps_out, traces_rate_hits, ticket_origin_map)
+
     all_related_incidents = sorted(
         [incidents_map[iid] for iid in all_related_ids if isinstance(incidents_map.get(iid), dict)],
         key=lambda x: str(x.get("incident_id") or ""),
     )
 
+    init_cfg_tl = _safe_read_json(run_dir / "init" / "init_config.json")
+    v3_man_path = run_dir / "init" / "v3_manifest.json"
+    web_app_name = "Ứng dụng Web"
+    if v3_man_path.is_file():
+        try:
+            v3m = json.loads(v3_man_path.read_text(encoding="utf-8"))
+            if isinstance(v3m, dict) and str(v3m.get("web_app_name") or "").strip():
+                web_app_name = str(v3m["web_app_name"]).strip()
+        except Exception:
+            pass
+    elif any(
+        isinstance(mod, dict) and mod.get("module_type") == "DemegoWebPortalEnv"
+        for mod in (init_cfg_tl.get("env_modules") or [])
+    ):
+        web_app_name = "Demego QLTN"
+
     return {
+        "web_app_name": web_app_name,
         "agent": {
             "agent_id": aid,
             "full_name": persona.get("full_name", f"Tác nhân #{aid}"),
@@ -753,11 +1503,13 @@ def build_agent_timeline(
             "loading_screenshots_count": loading_shots_count,
             "atlas_events_count": atlas_count,
             "comm_events_count": comm_count,
+            "support_threads_count": len(support_threads),
             "related_incidents_count": len(all_related_incidents),
             "notes_count": len(notes),
             "todos_count": len(todos),
         },
         "steps": steps_out,
+        "support_threads": support_threads,
         "memory_md": memory_md,
         "todos": todos,
         "notes": notes,

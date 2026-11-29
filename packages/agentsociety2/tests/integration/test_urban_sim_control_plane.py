@@ -984,9 +984,20 @@ async def test_l1_tc_08_autonomous_resident_profile_and_building_context(tmp_pat
         desc = a["kwargs"]["profile"]["description"]
         assert "Behavior Mode: AUTONOMOUS" in desc
         assert "Initial Tasks / Incidents:" not in desc
-        assert a["kwargs"]["default_activated_skill_ids"] == ["env:UrbanCommAndIncidentEnv@urban-resident-vn"]
+        act = a["kwargs"]["default_activated_skill_ids"]
+        assert "env:UrbanCommAndIncidentEnv@urban-resident-vn" in act
+        assert "env:WebAppBrowserEnv@web-app-closed-loop-ops" not in act
+        assert "env:DemegoWebPortalEnv@bql-qltn-ops-vn" not in act
+        assert all(s.startswith("env:UrbanCommAndIncidentEnv@") for s in act)
     for a in bql_cfgs:
-        assert a["kwargs"]["default_activated_skill_ids"] == ["env:DemegoWebPortalEnv@bql-qltn-ops-vn"]
+        act = a["kwargs"]["default_activated_skill_ids"]
+        assert "env:WebAppBrowserEnv@web-app-closed-loop-ops" in act
+        assert "env:UrbanCommAndIncidentEnv@urban-resident-vn" not in act
+        assert all(
+            s == "env:WebAppBrowserEnv@web-app-closed-loop-ops"
+            or s.startswith("env:UrbanCommAndIncidentEnv@")
+            for s in act
+        )
 
     # Verify Vietnamese SKILL.md files exist inside env skill_dirs()
     res_dirs = UrbanCommAndIncidentEnv.skill_dirs()

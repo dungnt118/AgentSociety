@@ -159,6 +159,16 @@ class EnvRouterProxy:
             timeout=_env_call_timeout("AGENTSOCIETY_ENV_STEP_TIMEOUT", 900),
         )
 
+    async def pop_agent_tick_tool_log(self, agent_id: int) -> list[dict[str, Any]]:
+        try:
+            return await _await_actor_call(
+                self._actor.pop_agent_tick_tool_log.remote(int(agent_id)),
+                operation="pop_agent_tick_tool_log",
+                timeout=_env_call_timeout("AGENTSOCIETY_ENV_RPC_TIMEOUT", 30),
+            )
+        except Exception:
+            return []
+
     async def to_workspaces(self) -> None:
         """转发每步 env 状态持久化到 actor。"""
         await _await_actor_call(

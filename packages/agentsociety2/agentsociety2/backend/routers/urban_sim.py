@@ -19,7 +19,7 @@ import yaml
 from fastapi import APIRouter, File, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
-from sqlmodel import Session, select
+from sqlmodel import Session, col, select
 
 from agentsociety2.backend.path_security import (
     _configured_workspace_root,
@@ -41,9 +41,52 @@ from agentsociety2.backend.services.urban_sim.crypto import (
     mask_secret,
     validate_external_url,
 )
+from agentsociety2.backend.services.urban_sim.state_registry import (
+    GLOBAL_EVENTS_INDEX,
+    STANDARD_STREAMS,
+    load_registered_env_states,
+)
+from agentsociety2.backend.services.urban_sim.web_app_presets import (
+    WebAppProfile,
+    get_web_app_presets,
+    is_web_app_skill,
+    resolve_project_web_app_profile,
+    sync_web_app_profile_tx,
+)
+from agentsociety2.backend.services.urban_sim.persona_psych import (
+    normalize_persona_psych,
+    parse_persona_psych,
+    sample_project_personas_psych,
+)
+from agentsociety2.backend.services.urban_sim.skill_matcher import (
+    load_skill_applies_catalog,
+)
+from agentsociety2.backend.services.urban_sim.connectors import (
+    ConnectorAccessSelector,
+    ConnectorFeedConfig,
+    ConnectorOperationSpec,
+    async_translate_mapped_response,
+    build_atlas_connector_dict_from_legacy,
+    execute_connector_http,
+    get_connector_preset,
+    list_connector_presets,
+    map_response_deterministic,
+    normalize_connector_key,
+    parse_json_dict as _parse_conn_dict,
+    parse_json_list as _parse_conn_list,
+    redact_secrets,
+    render_request_spec,
+    resolve_feed_payload,
+    validate_no_crlf,
+    validate_operation_templates,
+)
 from agentsociety2.backend.services.urban_sim.db import (
     UrbanSimAtlasConfig,
     UrbanSimCheckpoint,
+    UrbanSimConnector,
+    UrbanSimEventSchedule,
+    UrbanSimEventTemplate,
+    UrbanSimExperimentBatch,
     UrbanSimPersona,
     UrbanSimProject,
     UrbanSimRun,
@@ -52,10 +95,27 @@ from agentsociety2.backend.services.urban_sim.db import (
     init_urban_sim_db,
     resolve_default_persona_icon,
 )
+from agentsociety2.backend.services.urban_sim.experiments_lab import (
+    build_batch_statistical_report,
+    evaluate_batch_admission,
+)
 from agentsociety2.backend.services.urban_sim.lifecycle import (
     UrbanSimLifecycleManager,
     compute_run_cost,
     derive_execution_phase,
+)
+from agentsociety2.backend.services.urban_sim.reproducibility import (
+    evaluate_run_reproducibility,
+)
+from agentsociety2.backend.services.urban_sim.world_events import (
+    DryRunRequest,
+    EventInjectCommandPayload,
+    EventSchedulePayload,
+    EventTemplatePayload,
+    enqueue_event_command,
+    ensure_default_event_templates,
+    list_event_commands,
+    simulate_event_schedule_dry_run,
 )
 from agentsociety2.backend.services.urban_sim.map_generator import (
     MAX_CHECKPOINT_MD_CHARS,
@@ -191,6 +251,8 @@ def _serialize_persona(p: UrbanSimPersona) -> dict[str, Any]:
             else None
         ),
         "profile_traits": _parse_json_dict(getattr(p, "profile_traits_json", None)),
+        "persona_psych": parse_persona_psych(getattr(p, "persona_psych_json", None)),
+        "social_household": _parse_json_dict(getattr(p, "social_household_json", None)) or None,
         "portal_url": p.portal_url,
         "login_username": p.login_username,
         "has_password": has_pw,
@@ -203,7 +265,12 @@ def _serialize_persona(p: UrbanSimPersona) -> dict[str, Any]:
     }
 
 
-def _serialize_atlas(cfg: UrbanSimAtlasConfig | None, project_id: str) -> dict[str, Any]:
+def _serialize_atlas(
+    cfg: UrbanSimAtlasConfig | None,
+    project_id: str,
+    project: UrbanSimProject | None = None,
+) -> dict[str, Any]:
+    prof = resolve_project_web_app_profile(project, cfg) if project is not None else None
     if cfg is None:
         return {
             "project_id": project_id,
@@ -216,9 +283,9 @@ def _serialize_atlas(cfg: UrbanSimAtlasConfig | None, project_id: str) -> dict[s
             "attach_screenshot_on_ask": False,
             "quota_per_min": 25,
             "max_asks_per_tick": 2,
-            "guardrail_mode": "SAFE_WRITE",
-            "record_prefix": "[SIM-BQL]",
-            "blocked_keywords": [],
+            "guardrail_mode": prof.guardrail_mode if prof else "SAFE_WRITE",
+            "record_prefix": prof.record_prefix if prof else "[SIM]",
+            "blocked_keywords": list(prof.blocked_keywords) if prof else [],
             "last_verified_at": None,
             "last_verified_project_id": None,
             "last_verified_project_name": None,
@@ -236,9 +303,13 @@ def _serialize_atlas(cfg: UrbanSimAtlasConfig | None, project_id: str) -> dict[s
         "attach_screenshot_on_ask": bool(cfg.attach_screenshot_on_ask),
         "quota_per_min": int(cfg.quota_per_min),
         "max_asks_per_tick": int(cfg.max_asks_per_tick),
-        "guardrail_mode": cfg.guardrail_mode,
-        "record_prefix": cfg.record_prefix,
-        "blocked_keywords": [str(k) for k in _parse_json_list(cfg.blocked_keywords_json)],
+        "guardrail_mode": prof.guardrail_mode if prof else cfg.guardrail_mode,
+        "record_prefix": prof.record_prefix if prof else cfg.record_prefix,
+        "blocked_keywords": (
+            list(prof.blocked_keywords)
+            if prof is not None
+            else [str(k) for k in _parse_json_list(cfg.blocked_keywords_json)]
+        ),
         "last_verified_at": cfg.last_verified_at,
         "last_verified_project_id": cfg.last_verified_project_id,
         "last_verified_project_name": cfg.last_verified_project_name,
@@ -264,6 +335,11 @@ def _serialize_run(run: UrbanSimRun) -> dict[str, Any]:
         "total_tokens": int(run.total_tokens),
         "total_cost_usd": float(run.total_cost_usd),
         "error_message": run.error_message,
+        "experiment_batch_id": getattr(run, "experiment_batch_id", None),
+        "variant_key": getattr(run, "variant_key", None),
+        "run_seed": getattr(run, "run_seed", None),
+        "reproducibility_label": getattr(run, "reproducibility_label", None),
+        "canonical_events_hash": getattr(run, "canonical_events_hash", None),
         "started_at": run.started_at,
         "paused_at": run.paused_at,
         "ended_at": run.ended_at,
@@ -302,12 +378,14 @@ def _serialize_project_summary(
         for p in bql
         if (p.login_username or "").strip() and (p.login_password_enc or "").strip()
     ]
+    web_profile = resolve_project_web_app_profile(project, atlas)
     return {
         "id": project.id,
         "slug": project.slug,
         "name": project.name,
         "description": project.description,
-        "default_portal_url": project.default_portal_url,
+        "default_portal_url": web_profile.default_url if web_profile.enabled else project.default_portal_url,
+        "web_app_profile": web_profile.model_dump(mode="json"),
         "router_type": project.router_type,
         "num_steps": int(project.num_steps),
         "tick_seconds": int(project.tick_seconds),
@@ -328,6 +406,11 @@ def _serialize_project_summary(
         "enable_sociological_debrief": bool(getattr(project, "enable_sociological_debrief", True)),
         "enable_competency_prepost_quiz": bool(getattr(project, "enable_competency_prepost_quiz", False)),
         "competency_rubric_json": getattr(project, "competency_rubric_json", None),
+        "map_width_m": float(getattr(project, "map_width_m", None) or 300.0),
+        "map_width_m_is_default": getattr(project, "map_width_m", None) in (None, 300.0),
+        "adaptive_tick_enabled": bool(getattr(project, "adaptive_tick_enabled", False)),
+        "sim_days": int(getattr(project, "sim_days", 1) or 1),
+        "enable_emergency_skills": bool(getattr(project, "enable_emergency_skills", False)),
         "stats": {
             "total_personas": len(personas),
             "active_personas": sum(1 for p in personas if p.is_active),
@@ -360,7 +443,9 @@ class ProjectCreateRequest(BaseModel):
     slug: str = Field(..., min_length=2, max_length=64)
     name: str = Field(..., min_length=2, max_length=200)
     description: str = ""
-    default_portal_url: str = "https://mulberrylane.sandbox.demego.vn"
+    default_portal_url: str = ""
+    web_app_preset: Literal["generic_web_app", "demego_qltn_pilot", "no_web_app"] | None = None
+    web_app_profile: dict[str, Any] | None = None
     router_type: Literal["react", "codegen"] = "react"
     num_steps: int = Field(8, ge=1, le=200)
     tick_seconds: int = Field(900, ge=60, le=86400)
@@ -372,13 +457,19 @@ class ProjectCreateRequest(BaseModel):
     enable_sociological_debrief: bool = True
     enable_competency_prepost_quiz: bool = False
     competency_rubric_json: str | None = None
-    seed_mulberrylane_template: bool = True
+    map_width_m: float = Field(300.0, ge=20.0, le=10000.0)
+    adaptive_tick_enabled: bool = False
+    sim_days: int = Field(1, ge=1, le=30)
+    enable_emergency_skills: bool = False
+    seed_mulberrylane_template: bool = False
 
 
 class ProjectUpdateRequest(BaseModel):
     name: str | None = Field(None, min_length=2, max_length=200)
     description: str | None = None
     default_portal_url: str | None = None
+    web_app_preset: Literal["generic_web_app", "demego_qltn_pilot", "no_web_app"] | None = None
+    web_app_profile: dict[str, Any] | None = None
     router_type: Literal["react", "codegen"] | None = None
     num_steps: int | None = Field(None, ge=1, le=200)
     tick_seconds: int | None = Field(None, ge=60, le=86400)
@@ -390,6 +481,10 @@ class ProjectUpdateRequest(BaseModel):
     enable_sociological_debrief: bool | None = None
     enable_competency_prepost_quiz: bool | None = None
     competency_rubric_json: str | None = None
+    map_width_m: float | None = Field(None, ge=20.0, le=10000.0)
+    adaptive_tick_enabled: bool | None = None
+    sim_days: int | None = Field(None, ge=1, le=30)
+    enable_emergency_skills: bool | None = None
 
 
 class PersonaCreateRequest(BaseModel):
@@ -409,6 +504,8 @@ class PersonaCreateRequest(BaseModel):
     default_activated_skill_ids: list[str] | None = None
     disabled_skill_ids: list[str] | None = None
     profile_traits: dict[str, Any] | None = None
+    persona_psych: dict[str, Any] | None = None
+    social_household: dict[str, Any] | None = None
     portal_url: str | None = None
     login_username: str | None = None
     login_password: str | None = None
@@ -430,10 +527,18 @@ class PersonaUpdateRequest(BaseModel):
     default_activated_skill_ids: list[str] | None = None
     disabled_skill_ids: list[str] | None = None
     profile_traits: dict[str, Any] | None = None
+    persona_psych: dict[str, Any] | None = None
+    social_household: dict[str, Any] | None = None
     portal_url: str | None = None
     login_username: str | None = None
     login_password: str | None = None
     clear_password: bool = False
+
+
+class SamplePsychRequest(BaseModel):
+    seed: int = Field(42, ge=0, le=2_147_483_647)
+    overwrite_manual: bool = False
+    persona_ids: list[str] | None = None
 
 
 class ZoneAssignPersonasRequest(BaseModel):
@@ -687,13 +792,35 @@ async def list_projects():
 
 @router.post("/projects")
 async def create_project(payload: ProjectCreateRequest):
-    """Tạo mới một dự án mô phỏng khu đô thị từ giao diện."""
+    """Tạo mới một dự án mô phỏng đa miền (hỗ trợ generic_web_app, no_web_app & demego_qltn_pilot)."""
     ws = _ws_root()
     init_urban_sim_db(ws)
+    raw_url = (payload.default_portal_url or "").strip()
     try:
-        clean_portal = validate_external_url(payload.default_portal_url)
+        clean_portal = validate_external_url(raw_url) if raw_url else ""
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    presets = get_web_app_presets()
+    preset_key = payload.web_app_preset
+    if preset_key is None:
+        if payload.seed_mulberrylane_template:
+            preset_key = "demego_qltn_pilot"
+        else:
+            preset_key = "generic_web_app"
+    base_profile_dict = dict(presets[preset_key])
+    if clean_portal and preset_key != "no_web_app":
+        base_profile_dict["default_url"] = clean_portal
+    elif preset_key == "generic_web_app" and not clean_portal:
+        base_profile_dict["default_url"] = ""
+    if payload.web_app_profile:
+        base_profile_dict.update(payload.web_app_profile)
+    try:
+        init_web_profile = WebAppProfile.model_validate(base_profile_dict)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    effective_portal_url = init_web_profile.default_url if init_web_profile.enabled else ""
 
     try:
         clean_rubric = validate_competency_rubric_json(payload.competency_rubric_json)
@@ -714,7 +841,8 @@ async def create_project(payload: ProjectCreateRequest):
             slug=payload.slug.strip(),
             name=payload.name.strip(),
             description=payload.description.strip(),
-            default_portal_url=clean_portal,
+            default_portal_url=effective_portal_url,
+            web_app_profile_json=init_web_profile.model_dump_json(),
             router_type=payload.router_type,
             num_steps=payload.num_steps,
             tick_seconds=payload.tick_seconds,
@@ -728,6 +856,10 @@ async def create_project(payload: ProjectCreateRequest):
             enable_sociological_debrief=bool(payload.enable_sociological_debrief),
             enable_competency_prepost_quiz=bool(payload.enable_competency_prepost_quiz),
             competency_rubric_json=clean_rubric,
+            map_width_m=float(payload.map_width_m),
+            adaptive_tick_enabled=bool(payload.adaptive_tick_enabled),
+            sim_days=int(payload.sim_days),
+            enable_emergency_skills=bool(payload.enable_emergency_skills),
         )
         session.add(project)
         session.flush()
@@ -784,15 +916,64 @@ async def create_project(payload: ProjectCreateRequest):
                         home_zone=str(item["home_zone"]),
                         domain_knowledge_prompt=str(item["domain_knowledge_prompt"]),
                         initial_tasks_json=json.dumps(item["initial_tasks"], ensure_ascii=False),
-                        portal_url=clean_portal if item["software_access_enabled"] else None,
+                        portal_url=effective_portal_url if item["software_access_enabled"] else None,
                     )
                 )
-        session.add(
-            UrbanSimAtlasConfig(project_id=project.id)
+        atlas_row = UrbanSimAtlasConfig(
+            project_id=project.id,
+            enabled=(preset_key == "demego_qltn_pilot"),
+            guardrail_mode=init_web_profile.guardrail_mode,
+            record_prefix=init_web_profile.record_prefix,
+            blocked_keywords_json=json.dumps(init_web_profile.blocked_keywords, ensure_ascii=False),
         )
+        session.add(atlas_row)
         session.commit()
         session.refresh(project)
         return {"success": True, "project": _serialize_project_summary(session, project)}
+
+
+@router.get("/projects/web-app-presets")
+async def list_web_app_presets_endpoint():
+    """Trả về danh mục Preset cấu hình Ứng dụng Web dùng cho UI Tạo dự án & /connectors."""
+    return {"success": True, "presets": get_web_app_presets()}
+
+
+@router.get("/projects/{project_id}/web-app-profile")
+async def get_web_app_profile_endpoint(project_id: str):
+    """Đọc Hồ sơ Ứng dụng Web SSOT của dự án."""
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        proj = _require_project(session, project_id)
+        atlas = session.get(UrbanSimAtlasConfig, project_id)
+        prof = resolve_project_web_app_profile(proj, atlas)
+        return {"success": True, "web_app_profile": prof.model_dump(mode="json")}
+
+
+@router.put("/projects/{project_id}/web-app-profile")
+async def update_web_app_profile_endpoint(project_id: str, payload: dict[str, Any]):
+    """Cập nhật SSOT ``web_app_profile_json`` & đồng bộ 2 chiều với default_portal_url + AtlasConfig trong 1 transaction."""
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    try:
+        prof = WebAppProfile.model_validate(payload)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        proj = _require_project(session, project_id)
+        atlas = session.get(UrbanSimAtlasConfig, project_id)
+        synced = sync_web_app_profile_tx(session, proj, prof, atlas)
+        proj.updated_at = _utcnow_iso()
+        session.commit()
+        session.refresh(proj)
+        return {
+            "success": True,
+            "web_app_profile": synced.model_dump(mode="json"),
+            "project": _serialize_project_summary(session, proj),
+        }
 
 
 @router.get("/projects/{project_id}")
@@ -808,17 +989,39 @@ async def get_project(project_id: str):
 
 @router.patch("/projects/{project_id}")
 async def update_project(project_id: str, payload: ProjectUpdateRequest):
-    """Cập nhật động cấu hình dự án trên DB (áp dụng khi Start hoặc Restart Run mới)."""
+    """Cập nhật động cấu hình dự án trên DB (đồng bộ 2 chiều ``web_app_profile_json`` nguyên tử)."""
     ws = _ws_root()
     init_urban_sim_db(ws)
     engine = get_engine(ws)
     with Session(engine) as session:
         proj = _require_project(session, project_id)
+        atlas = session.get(UrbanSimAtlasConfig, project_id)
+        cur_prof = resolve_project_web_app_profile(proj, atlas)
+        prof_updates: dict[str, Any] = {}
+        if payload.web_app_profile is not None:
+            prof_updates.update(payload.web_app_profile)
+        if payload.web_app_preset is not None:
+            presets = get_web_app_presets()
+            base_p = dict(presets[payload.web_app_preset])
+            base_p.update(prof_updates)
+            prof_updates = base_p
+            cur_prof = WebAppProfile.model_validate(base_p)
         if payload.default_portal_url is not None:
+            raw_u = payload.default_portal_url.strip()
             try:
-                proj.default_portal_url = validate_external_url(payload.default_portal_url)
+                clean_u = validate_external_url(raw_u) if raw_u else ""
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
+            proj.default_portal_url = clean_u
+            prof_updates["default_url"] = clean_u
+        if prof_updates:
+            try:
+                merged_prof = WebAppProfile.model_validate(
+                    {**cur_prof.model_dump(mode="json"), **prof_updates}
+                )
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            sync_web_app_profile_tx(session, proj, merged_prof, atlas)
         if payload.name is not None:
             proj.name = payload.name.strip()
         if payload.description is not None:
@@ -850,6 +1053,14 @@ async def update_project(project_id: str, payload: ProjectUpdateRequest):
                 )
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if payload.map_width_m is not None:
+            proj.map_width_m = float(payload.map_width_m)
+        if payload.adaptive_tick_enabled is not None:
+            proj.adaptive_tick_enabled = bool(payload.adaptive_tick_enabled)
+        if payload.sim_days is not None:
+            proj.sim_days = int(payload.sim_days)
+        if payload.enable_emergency_skills is not None:
+            proj.enable_emergency_skills = bool(payload.enable_emergency_skills)
         proj.updated_at = _utcnow_iso()
         session.add(proj)
         session.commit()
@@ -871,6 +1082,7 @@ async def get_project_preflight(project_id: str):
             select(UrbanSimPersona).where(UrbanSimPersona.project_id == project_id)
         ).all()
         atlas = session.get(UrbanSimAtlasConfig, project_id)
+        web_profile = resolve_project_web_app_profile(proj, atlas)
 
         active = [p for p in personas if p.is_active]
         selected = (
@@ -879,11 +1091,16 @@ async def get_project_preflight(project_id: str):
             else active
         )
         bql_selected = [p for p in selected if p.software_access_enabled]
-        bql_missing_creds = [
-            {"agent_id": p.agent_id, "full_name": p.full_name, "role_title": p.role_title}
-            for p in bql_selected
-            if not ((p.login_username or "").strip() and (p.login_password_enc or "").strip())
-        ]
+        needs_form_creds = bool(web_profile.enabled and web_profile.auth_strategy == "FORM_LOGIN")
+        bql_missing_creds = (
+            [
+                {"agent_id": p.agent_id, "full_name": p.full_name, "role_title": p.role_title}
+                for p in bql_selected
+                if not ((p.login_username or "").strip() and (p.login_password_enc or "").strip())
+            ]
+            if needs_form_creds
+            else []
+        )
         from agentsociety2.backend.services.platform_resources import (
             resolve_llm_env_override,
         )
@@ -913,21 +1130,22 @@ async def get_project_preflight(project_id: str):
             or DEFAULT_LLM_THINKING
         )
         llm_key_ok = bool(effective_llm_key)
+        atlas_enabled = bool(atlas and atlas.enabled)
         atlas_key_ok = bool(atlas and (atlas.atlas_api_key_enc or "").strip())
         atlas_verified_ok = bool(atlas and atlas.last_verified_at)
 
         warnings: list[str] = []
         if not llm_key_ok:
             warnings.append("Chưa có API Key LLM (cả cấu hình LLM liên kết và AGENTSOCIETY_LLM_API_KEY đều trống).")
-        if not atlas_key_ok:
+        if atlas_enabled and not atlas_key_ok:
             warnings.append(
-                "Chưa cấu hình EvidenceAtlas API Key — phù hợp chạy thử L1 (mock), nhưng BQL sẽ không hỏi được CSKH thật ở L2."
+                "Đã bật EvidenceAtlas nhưng chưa nhập API Key — phù hợp chạy thử L1 (mock), nhưng không gọi được kênh hỗ trợ thật."
             )
-        elif not atlas_verified_ok:
+        elif atlas_enabled and not atlas_verified_ok:
             warnings.append("Đã nhập Atlas API Key nhưng chưa bấm Kiểm tra kết nối (/api/v1/me).")
         if bql_missing_creds:
             warnings.append(
-                f"Còn {len(bql_missing_creds)}/{len(bql_selected)} nhân sự BQL chưa nhập tài khoản QLTN Sandbox."
+                f"Còn {len(bql_missing_creds)}/{len(bql_selected)} nhân sự chưa nhập tài khoản đăng nhập '{web_profile.app_name}'."
             )
 
         return {
@@ -941,15 +1159,18 @@ async def get_project_preflight(project_id: str):
                 "bql_selected_count": len(bql_selected),
                 "bql_credentials_ready": len(bql_selected) - len(bql_missing_creds),
                 "bql_missing_credentials": bql_missing_creds,
-                "atlas_enabled": bool(atlas and atlas.enabled),
+                "web_app_enabled": bool(web_profile.enabled),
+                "web_app_name": web_profile.app_name,
+                "auth_strategy": web_profile.auth_strategy,
+                "atlas_enabled": atlas_enabled,
                 "atlas_api_key_present": atlas_key_ok,
                 "atlas_verified": atlas_verified_ok,
                 "ready_for_l1": llm_key_ok and len(selected) > 0,
                 "ready_for_l2_sandbox": bool(
                     llm_key_ok
-                    and len(bql_selected) > 0
+                    and len(selected) > 0
                     and len(bql_missing_creds) == 0
-                    and atlas_key_ok
+                    and (not atlas_enabled or atlas_key_ok)
                 ),
                 "warnings": warnings,
             },
@@ -966,7 +1187,7 @@ async def list_personas(project_id: str):
     init_urban_sim_db(ws)
     engine = get_engine(ws)
     with Session(engine) as session:
-        _require_project(session, project_id)
+        proj = _require_project(session, project_id)
         rows = session.exec(
             select(UrbanSimPersona)
             .where(UrbanSimPersona.project_id == project_id)
@@ -1013,7 +1234,7 @@ async def create_persona(project_id: str, payload: PersonaCreateRequest):
             act_skills = [
                 str(s).strip()
                 for s in act_skills
-                if str(s).strip() and str(s).strip() != "env:DemegoWebPortalEnv@bql-qltn-ops-vn"
+                if str(s).strip() and not is_web_app_skill(str(s).strip())
             ]
         persona = UrbanSimPersona(
             project_id=project_id,
@@ -1057,6 +1278,19 @@ async def create_persona(project_id: str, payload: PersonaCreateRequest):
                 if payload.profile_traits
                 else None
             ),
+            persona_psych_json=(
+                json.dumps(
+                    normalize_persona_psych(payload.persona_psych, default_provenance="MANUAL"),
+                    ensure_ascii=False,
+                )
+                if payload.persona_psych
+                else None
+            ),
+            social_household_json=(
+                json.dumps(payload.social_household, ensure_ascii=False)
+                if payload.social_household
+                else None
+            ),
             portal_url=clean_portal,
             login_username=payload.login_username.strip() if payload.login_username else None,
             login_password_enc=pw_enc,
@@ -1084,17 +1318,26 @@ async def list_available_urban_sim_skills():
 
     # Fallback scan for UrbanSim env skills in case env registry hasn't loaded modules yet
     contrib_skills_root = Path(__file__).resolve().parents[2] / "contrib" / "env" / "urban_sim_skills"
+    if (contrib_skills_root / "web_app").is_dir():
+        reg.scan_env(contrib_skills_root / "web_app", "WebAppBrowserEnv")
     if (contrib_skills_root / "bql").is_dir():
         reg.scan_env(contrib_skills_root / "bql", "DemegoWebPortalEnv")
     if (contrib_skills_root / "resident").is_dir():
         reg.scan_env(contrib_skills_root / "resident", "UrbanCommAndIncidentEnv")
+    if (contrib_skills_root / "common").is_dir():
+        reg.scan_env(contrib_skills_root / "common", "UrbanCommAndIncidentEnv")
+
+    applies_by_sid = {
+        str(entry.get("skill_id") or ""): entry.get("applies_to")
+        for entry in load_skill_applies_catalog()
+    }
 
     items = []
     for desc in sorted(reg.list_all(), key=lambda d: (d.source != "env", d.source != "custom", d.name.lower())):
-        req_sw = desc.skill_id == "env:DemegoWebPortalEnv@bql-qltn-ops-vn"
+        req_sw = is_web_app_skill(desc.skill_id)
         rec_group = (
             "BQL"
-            if desc.skill_id == "env:DemegoWebPortalEnv@bql-qltn-ops-vn"
+            if req_sw
             else ("RESIDENT" if desc.skill_id == "env:UrbanCommAndIncidentEnv@urban-resident-vn" else "ALL")
         )
         items.append(
@@ -1106,9 +1349,68 @@ async def list_available_urban_sim_skills():
                 "source_label": desc.source_label,
                 "requires_software_access": req_sw,
                 "recommended_group": rec_group,
+                "applies_to": applies_by_sid.get(desc.skill_id),
             }
         )
     return {"success": True, "items": items}
+
+
+@router.post("/projects/{project_id}/personas/sample-psych")
+async def sample_personas_psych_endpoint(project_id: str, payload: SamplePsychRequest):
+    """Sinh có seed bộ chỉ số tâm lý (Big Five & Năng lực kênh) cho các Persona, giữ nguyên trường MANUAL."""
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        proj = _require_project(session, project_id)
+        rows = list(
+            session.exec(
+                select(UrbanSimPersona)
+                .where(UrbanSimPersona.project_id == project_id)
+                .order_by(UrbanSimPersona.agent_id)
+            ).all()
+        )
+        target_ids = {str(x) for x in payload.persona_ids} if payload.persona_ids else None
+        selected = [r for r in rows if target_ids is None or r.id in target_ids]
+        metas: list[dict[str, Any]] = []
+        by_aid: dict[int, UrbanSimPersona] = {}
+        for r in selected:
+            traits = _parse_json_dict(getattr(r, "profile_traits_json", None))
+            existing = parse_persona_psych(getattr(r, "persona_psych_json", None))
+            aid_i = int(r.agent_id)
+            by_aid[aid_i] = r
+            metas.append(
+                {
+                    "agent_id": aid_i,
+                    "group_type": r.group_type,
+                    "role_code": r.role_code,
+                    "age": traits.get("age"),
+                    "existing_psych": existing,
+                }
+            )
+        sampled_list, pop_hash = sample_project_personas_psych(
+            metas,
+            seed=int(payload.seed),
+            overwrite_manual=bool(payload.overwrite_manual),
+        )
+        for item in sampled_list:
+            per_row = by_aid.get(int(item["agent_id"]))
+            if per_row is None:
+                continue
+            per_row.persona_psych_json = json.dumps(item["persona_psych"], ensure_ascii=False)
+            per_row.updated_at = _utcnow_iso()
+            session.add(per_row)
+        session.commit()
+        for per_row in selected:
+            session.refresh(per_row)
+        return {
+            "success": True,
+            "seed": int(payload.seed),
+            "overwrite_manual": bool(payload.overwrite_manual),
+            "sampled_count": len(sampled_list),
+            "population_hash": pop_hash,
+            "personas": [_serialize_persona(r) for r in selected],
+        }
 
 
 @router.get("/scenario-brief-template")
@@ -1182,7 +1484,7 @@ async def update_persona(project_id: str, persona_id: str, payload: PersonaUpdat
     init_urban_sim_db(ws)
     engine = get_engine(ws)
     with Session(engine) as session:
-        _require_project(session, project_id)
+        proj = _require_project(session, project_id)
         persona = session.get(UrbanSimPersona, persona_id)
         if persona is None or persona.project_id != project_id:
             raise HTTPException(status_code=404, detail="Không tìm thấy Persona.")
@@ -1243,11 +1545,27 @@ async def update_persona(project_id: str, persona_id: str, payload: PersonaUpdat
                     payload.profile_traits,
                     ensure_ascii=False,
                 )
+        if "persona_psych" in payload.model_fields_set:
+            if not payload.persona_psych:
+                persona.persona_psych_json = None
+            else:
+                persona.persona_psych_json = json.dumps(
+                    normalize_persona_psych(payload.persona_psych, default_provenance="MANUAL"),
+                    ensure_ascii=False,
+                )
+        if "social_household" in payload.model_fields_set:
+            if not payload.social_household:
+                persona.social_household_json = None
+            else:
+                persona.social_household_json = json.dumps(
+                    payload.social_household,
+                    ensure_ascii=False,
+                )
         if payload.group_type == "RESIDENT" or not persona.software_access_enabled:
             if getattr(persona, "default_activated_skill_ids_json", None):
                 cur_act = _parse_json_list(persona.default_activated_skill_ids_json)
                 cleaned_act = [
-                    str(s) for s in cur_act if str(s) != "env:DemegoWebPortalEnv@bql-qltn-ops-vn"
+                    str(s) for s in cur_act if not is_web_app_skill(str(s))
                 ]
                 persona.default_activated_skill_ids_json = json.dumps(
                     cleaned_act, ensure_ascii=False
@@ -1281,7 +1599,7 @@ async def delete_persona(project_id: str, persona_id: str):
     init_urban_sim_db(ws)
     engine = get_engine(ws)
     with Session(engine) as session:
-        _require_project(session, project_id)
+        proj = _require_project(session, project_id)
         persona = session.get(UrbanSimPersona, persona_id)
         if persona is None or persona.project_id != project_id:
             raise HTTPException(status_code=404, detail="Không tìm thấy Persona.")
@@ -1295,19 +1613,19 @@ async def delete_persona(project_id: str, persona_id: str):
 
 @router.get("/projects/{project_id}/atlas")
 async def get_atlas_config(project_id: str):
-    """Đọc cấu hình EvidenceAtlas & Guardrail (API Key luôn trả ở dạng masked)."""
+    """Đọc cấu hình EvidenceAtlas & Guardrail phản chiếu từ SSOT ``web_app_profile_json``."""
     ws = _ws_root()
     init_urban_sim_db(ws)
     engine = get_engine(ws)
     with Session(engine) as session:
-        _require_project(session, project_id)
+        proj = _require_project(session, project_id)
         cfg = session.get(UrbanSimAtlasConfig, project_id)
-        return {"success": True, "atlas": _serialize_atlas(cfg, project_id)}
+        return {"success": True, "atlas": _serialize_atlas(cfg, project_id, proj)}
 
 
 @router.put("/projects/{project_id}/atlas")
 async def update_atlas_config(project_id: str, payload: AtlasConfigUpdateRequest):
-    """Cập nhật cấu hình EvidenceAtlas & Sandbox Guardrail vào DB."""
+    """Cập nhật cấu hình EvidenceAtlas & Sandbox Guardrail đồng bộ 2 chiều về ``web_app_profile_json``."""
     ws = _ws_root()
     init_urban_sim_db(ws)
     try:
@@ -1317,7 +1635,7 @@ async def update_atlas_config(project_id: str, payload: AtlasConfigUpdateRequest
 
     engine = get_engine(ws)
     with Session(engine) as session:
-        _require_project(session, project_id)
+        proj = _require_project(session, project_id)
         cfg = session.get(UrbanSimAtlasConfig, project_id)
         if cfg is None:
             cfg = UrbanSimAtlasConfig(project_id=project_id)
@@ -1336,7 +1654,7 @@ async def update_atlas_config(project_id: str, payload: AtlasConfigUpdateRequest
         cfg.quota_per_min = int(payload.quota_per_min)
         cfg.max_asks_per_tick = int(payload.max_asks_per_tick)
         cfg.guardrail_mode = payload.guardrail_mode
-        cfg.record_prefix = payload.record_prefix.strip() or "[SIM-BQL]"
+        cfg.record_prefix = payload.record_prefix.strip() or "[SIM]"
         if payload.blocked_keywords is not None:
             cfg.blocked_keywords_json = json.dumps(
                 [str(k).strip() for k in payload.blocked_keywords if str(k).strip()],
@@ -1344,9 +1662,28 @@ async def update_atlas_config(project_id: str, payload: AtlasConfigUpdateRequest
             )
         cfg.updated_at = _utcnow_iso()
         session.add(cfg)
+
+        # 2-way atomic SSOT sync back into project.web_app_profile_json (`FND-P2-02`)
+        cur_prof = resolve_project_web_app_profile(proj, cfg)
+        next_bk = (
+            [str(k).strip() for k in payload.blocked_keywords if str(k).strip()]
+            if payload.blocked_keywords is not None
+            else list(cur_prof.blocked_keywords)
+        )
+        updated_prof = WebAppProfile.model_validate(
+            {
+                **cur_prof.model_dump(mode="json"),
+                "guardrail_mode": payload.guardrail_mode,
+                "record_prefix": cfg.record_prefix,
+                "blocked_keywords": next_bk,
+            }
+        )
+        sync_web_app_profile_tx(session, proj, updated_prof, cfg)
+
         session.commit()
         session.refresh(cfg)
-        return {"success": True, "atlas": _serialize_atlas(cfg, project_id)}
+        session.refresh(proj)
+        return {"success": True, "atlas": _serialize_atlas(cfg, project_id, proj)}
 
 
 @router.post("/projects/{project_id}/atlas/test-connection")
@@ -1360,7 +1697,7 @@ async def test_atlas_connection(
     body = payload or AtlasTestConnectionRequest()
 
     with Session(engine) as session:
-        _require_project(session, project_id)
+        proj = _require_project(session, project_id)
         cfg = session.get(UrbanSimAtlasConfig, project_id)
         raw_url = (body.atlas_api_url or (cfg.atlas_api_url if cfg else "https://atlas.demego.vn")).strip()
         try:
@@ -1528,7 +1865,7 @@ async def create_zone(project_id: str, payload: ZoneCreateRequest):
 
     engine = get_engine(ws)
     with Session(engine) as session:
-        _require_project(session, project_id)
+        proj = _require_project(session, project_id)
         key_norm = _normalize_zone_key(payload.zone_key)
         dup = session.exec(
             select(UrbanSimZone).where(
@@ -1723,7 +2060,7 @@ async def update_zone(project_id: str, zone_id: str, payload: ZoneUpdateRequest)
     init_urban_sim_db(ws)
     engine = get_engine(ws)
     with Session(engine) as session:
-        _require_project(session, project_id)
+        proj = _require_project(session, project_id)
         zone = session.get(UrbanSimZone, zone_id)
         if zone is None or zone.project_id != project_id:
             raise HTTPException(status_code=404, detail="Không tìm thấy Zone.")
@@ -1832,7 +2169,7 @@ async def assign_zone_personas(
     init_urban_sim_db(ws)
     engine = get_engine(ws)
     with Session(engine) as session:
-        _require_project(session, project_id)
+        proj = _require_project(session, project_id)
         zone = session.get(UrbanSimZone, zone_id)
         if zone is None or zone.project_id != project_id:
             raise HTTPException(status_code=404, detail="Không tìm thấy Khu vực.")
@@ -2326,7 +2663,7 @@ async def save_checkpoints_layout(project_id: str, payload: CheckpointsLayoutReq
     init_urban_sim_db(ws)
     engine = get_engine(ws)
     with Session(engine) as session:
-        _require_project(session, project_id)
+        proj = _require_project(session, project_id)
         zones = session.exec(
             select(UrbanSimZone).where(UrbanSimZone.project_id == project_id)
         ).all()
@@ -2455,7 +2792,7 @@ async def update_checkpoint(
     init_urban_sim_db(ws)
     engine = get_engine(ws)
     with Session(engine) as session:
-        _require_project(session, project_id)
+        proj = _require_project(session, project_id)
         cp = session.get(UrbanSimCheckpoint, checkpoint_id)
         if cp is None or cp.project_id != project_id:
             raise HTTPException(status_code=404, detail="Không tìm thấy Chốt/Pin.")
@@ -2514,7 +2851,7 @@ async def delete_checkpoint(project_id: str, checkpoint_id: str):
     init_urban_sim_db(ws)
     engine = get_engine(ws)
     with Session(engine) as session:
-        _require_project(session, project_id)
+        proj = _require_project(session, project_id)
         cp = session.get(UrbanSimCheckpoint, checkpoint_id)
         if cp is None or cp.project_id != project_id:
             raise HTTPException(status_code=404, detail="Không tìm thấy Chốt/Pin.")
@@ -2534,7 +2871,7 @@ async def list_runs(project_id: str):
     engine = get_engine(ws)
     mgr = get_lifecycle_manager()
     with Session(engine) as session:
-        _require_project(session, project_id)
+        proj = _require_project(session, project_id)
         runs = session.exec(
             select(UrbanSimRun)
             .where(UrbanSimRun.project_id == project_id)
@@ -2674,6 +3011,10 @@ def _extract_run_sim_clock(
     step_meta_path = run_dir / SOCIETY_STEP_JSON
     step_meta = _read_json_file(step_meta_path)
     current_raw = str(step_meta.get("current_time") or "").strip() or None
+    step_tick_override = int(step_meta.get("current_tick_seconds") or 0)
+    if step_tick_override > 0:
+        tick_seconds = step_tick_override
+    tick_mode = str(step_meta.get("tick_mode") or "fixed")
 
     tick_started_dt: datetime | None = None
     if step_meta_path.is_file():
@@ -2713,11 +3054,18 @@ def _extract_run_sim_clock(
     elapsed_seconds = max(0, int(run.step_count or 0) * tick_seconds)
     if start_dt is not None and current_dt is not None:
         elapsed_seconds = max(0, int(round((current_dt - start_dt).total_seconds())))
-    day_index = (elapsed_seconds // 86400) + 1
-    total_sim_days = (
-        max(1, ((int(run.total_steps) * tick_seconds - 1) // 86400) + 1)
-        if int(run.total_steps or 0) > 0
-        else 1
+        day_index = max(1, (current_dt.date() - start_dt.date()).days + 1)
+    else:
+        day_index = (elapsed_seconds // 86400) + 1
+    proj_sim_days = int(getattr(project, "sim_days", 1) or 1)
+    total_sim_days = max(
+        day_index,
+        proj_sim_days,
+        (
+            max(1, ((int(run.total_steps) * tick_seconds - 1) // 86400) + 1)
+            if int(run.total_steps or 0) > 0
+            else 1
+        ),
     )
 
     period_info = (
@@ -2737,6 +3085,7 @@ def _extract_run_sim_clock(
         "start_sim_time": start_dt.isoformat() if start_dt is not None else start_raw,
         "end_sim_time": end_raw,
         "tick_seconds": tick_seconds,
+        "tick_mode": tick_mode,
         "elapsed_seconds": elapsed_seconds,
         "tick_started_at": tick_started_dt.isoformat(),
         "estimated_tick_wall_seconds": est_wall_sec,
@@ -2821,7 +3170,10 @@ async def get_run_map_image(project_id: str, run_id: str):
             if snap_path.is_file():
                 return FileResponse(
                     snap_path,
-                    headers={"X-Content-Type-Options": "nosniff"},
+                    headers={
+                        "X-Content-Type-Options": "nosniff",
+                        "Cache-Control": "private, max-age=3600",
+                    },
                 )
         if proj.zone_map_image_rel:
             img_path = resolve_urban_sim_map_image(ws, proj.zone_map_image_rel)
@@ -2834,8 +3186,13 @@ async def get_run_map_image(project_id: str, run_id: str):
 
 
 @router.get("/projects/{project_id}/runs/{run_id}/state")
-async def get_run_state(project_id: str, run_id: str):
-    """Trạng thái tổng hợp thời gian thực của Run (Snapshot Bản đồ Số + Live Movement Overlay + KPIs)."""
+async def get_run_state(
+    project_id: str,
+    run_id: str,
+    since_seq: int | None = Query(None, ge=0),
+):
+    """Trạng thái tổng hợp thời gian thực của Run (Snapshot Bản đồ Số + Live Movement Overlay + KPIs + Delta Incremental)."""
+    delta_incremental = since_seq is not None and since_seq > 0
     ws = _ws_root()
     init_urban_sim_db(ws)
     engine = get_engine(ws)
@@ -2843,14 +3200,21 @@ async def get_run_state(project_id: str, run_id: str):
     with Session(engine) as session:
         proj, run, run_dir = _require_run_and_dir(session, ws, project_id, run_id)
         mgr._sync_run_metrics(session, run)
-        session.commit()
-        session.refresh(run)
+        if session.is_modified(run):
+            session.commit()
+            session.refresh(run)
 
-        personas = session.exec(
-            select(UrbanSimPersona)
-            .where(UrbanSimPersona.project_id == project_id)
-            .order_by(UrbanSimPersona.agent_id)
-        ).all()
+        personas = (
+            []
+            if delta_incremental
+            else list(
+                session.exec(
+                    select(UrbanSimPersona)
+                    .where(UrbanSimPersona.project_id == project_id)
+                    .order_by(UrbanSimPersona.agent_id)
+                ).all()
+            )
+        )
         sim_clock = _extract_run_sim_clock(run_dir, proj, run)
         run_payload = _serialize_run(run)
         run_payload["execution_phase"] = derive_execution_phase(
@@ -2864,9 +3228,11 @@ async def get_run_state(project_id: str, run_id: str):
             zones_source: list[dict[str, Any]] = [
                 dict(z) for z in snap.get("zones", []) if isinstance(z, dict)
             ]
-            checkpoints_source: list[dict[str, Any]] = [
-                dict(cp) for cp in (snap.get("checkpoints") or []) if isinstance(cp, dict)
-            ]
+            checkpoints_source: list[dict[str, Any]] = (
+                []
+                if delta_incremental
+                else [dict(cp) for cp in (snap.get("checkpoints") or []) if isinstance(cp, dict)]
+            )
             snap_fname = str(snap.get("snapshot_image_filename") or "").strip()
             has_map_img = bool(
                 snap_fname and (run_dir / "init" / Path(snap_fname).name).is_file()
@@ -2878,6 +3244,15 @@ async def get_run_state(project_id: str, run_id: str):
                 "map_width": snap.get("map_width"),
                 "map_height": snap.get("map_height"),
                 "map_aspect_ratio": float(snap.get("map_aspect_ratio") or 1.6),
+                "map_width_m": float(
+                    snap.get("map_width_m")
+                    or getattr(proj, "map_width_m", None)
+                    or 300.0
+                ),
+                "map_width_m_is_default": (
+                    snap.get("map_width_m") in (None, 300.0)
+                    and getattr(proj, "map_width_m", None) in (None, 300.0)
+                ),
                 "map_image_version": map_version,
                 "has_map_image": has_map_img,
                 "image_url": (
@@ -2892,11 +3267,15 @@ async def get_run_state(project_id: str, run_id: str):
                 .where(UrbanSimZone.project_id == project_id)
                 .order_by(UrbanSimZone.sort_order)
             ).all()
-            db_cps = session.exec(
-                select(UrbanSimCheckpoint)
-                .where(UrbanSimCheckpoint.project_id == project_id)
-                .order_by(UrbanSimCheckpoint.sort_order, UrbanSimCheckpoint.name)  # type: ignore[arg-type]
-            ).all()
+            db_cps = (
+                []
+                if delta_incremental
+                else session.exec(
+                    select(UrbanSimCheckpoint)
+                    .where(UrbanSimCheckpoint.project_id == project_id)
+                    .order_by(UrbanSimCheckpoint.sort_order, UrbanSimCheckpoint.name)  # type: ignore[arg-type]
+                ).all()
+            )
             zones_source = [
                 {
                     "id": z.id,
@@ -2933,6 +3312,8 @@ async def get_run_state(project_id: str, run_id: str):
                 "map_width": getattr(proj, "map_width", None),
                 "map_height": getattr(proj, "map_height", None),
                 "map_aspect_ratio": float(getattr(proj, "map_aspect_ratio", None) or 1.6),
+                "map_width_m": float(getattr(proj, "map_width_m", None) or 300.0),
+                "map_width_m_is_default": getattr(proj, "map_width_m", None) in (None, 300.0),
                 "map_image_version": map_version,
                 "has_map_image": has_map_img,
                 "image_url": (
@@ -2942,28 +3323,77 @@ async def get_run_state(project_id: str, run_id: str):
                 ),
             }
 
+        atlas_cfg = session.get(UrbanSimAtlasConfig, project_id)
+        web_profile = resolve_project_web_app_profile(proj, atlas_cfg)
         proj_meta = {
             "id": proj.id,
             "name": proj.name,
+            "web_app_name": web_profile.app_name,
+            "web_app_enabled": bool(web_profile.enabled),
             "has_zone_map_image": digital_map_meta["has_map_image"],
             "has_digital_map": digital_map_meta["has_digital_map"],
             "max_cost_usd_per_run": float(proj.max_cost_usd_per_run),
         }
 
-    comm_state = _read_json_file(
+    env_states = load_registered_env_states(run_dir)
+    comm_state = env_states.get("UrbanCommAndIncidentEnv") or _read_json_file(
         run_dir / "env" / "UrbanCommAndIncidentEnv" / "state" / "ENV_STATE.json"
     )
-    web_state = _read_json_file(
-        run_dir / "env" / "DemegoWebPortalEnv" / "state" / "ENV_STATE.json"
+    web_state = (
+        env_states.get("WebAppBrowserEnv")
+        or _read_json_file(run_dir / "env" / "WebAppBrowserEnv" / "state" / "ENV_STATE.json")
+        or env_states.get("DemegoWebPortalEnv")
+        or _read_json_file(run_dir / "env" / "DemegoWebPortalEnv" / "state" / "ENV_STATE.json")
     )
-    atlas_state = _read_json_file(
+    atlas_state = env_states.get("EvidenceAtlasSupportEnv") or _read_json_file(
         run_dir / "env" / "EvidenceAtlasSupportEnv" / "state" / "ENV_STATE.json"
     )
+    human_state_env = env_states.get("HumanStateEnv") or _read_json_file(
+        run_dir / "env" / "HumanStateEnv" / "state" / "ENV_STATE.json"
+    )
+    human_states_map = (
+        human_state_env.get("states")
+        if isinstance(human_state_env.get("states"), dict)
+        else {}
+    )
+    social_env_state = env_states.get("SocialFabricEnv") or _read_json_file(
+        run_dir / "env" / "SocialFabricEnv" / "state" / "ENV_STATE.json"
+    )
+    household_env_state = env_states.get("HouseholdEconomyEnv") or _read_json_file(
+        run_dir / "env" / "HouseholdEconomyEnv" / "state" / "ENV_STATE.json"
+    )
+    hh_by_id = (
+        household_env_state.get("households")
+        if isinstance(household_env_state.get("households"), dict)
+        else {}
+    )
+    wallets_by_hh = (
+        household_env_state.get("wallets")
+        if isinstance(household_env_state.get("wallets"), dict)
+        else {}
+    )
+    agent_to_hh = (
+        household_env_state.get("agent_to_hh")
+        if isinstance(household_env_state.get("agent_to_hh"), dict)
+        else {}
+    )
+    social_summary = {
+        "total_information_items": len(social_env_state.get("info_items") or {}) if isinstance(social_env_state.get("info_items"), dict) else 0,
+        "total_group_posts": sum(len(v) for v in (social_env_state.get("group_posts") or {}).values() if isinstance(v, list)) if isinstance(social_env_state.get("group_posts"), dict) else 0,
+        "total_direct_social_messages": sum(len(v) for v in (social_env_state.get("direct_messages") or {}).values() if isinstance(v, list)) if isinstance(social_env_state.get("direct_messages"), dict) else 0,
+        "total_households": len(hh_by_id),
+        "evacuating_households": sum(1 for h in hh_by_id.values() if isinstance(h, dict) and h.get("evacuation_status") == "EVACUATING"),
+    }
     llm_raw = _read_json_file(run_dir / LLM_STATS_JSON)
     cost_info = compute_run_cost(llm_raw)
 
     agent_zones = comm_state.get("agent_zones") or {}
     agent_positions = comm_state.get("agent_positions") or {}
+    spatial_active_segments = (
+        (comm_state.get("spatial_engine") or {}).get("active_segments")
+        if isinstance(comm_state.get("spatial_engine"), dict)
+        else {}
+    ) or {}
     last_move_seq = int(comm_state.get("last_move_event_seq") or 0)
     mailboxes = comm_state.get("mailboxes") if isinstance(comm_state.get("mailboxes"), dict) else {}
     incidents_map = comm_state.get("incidents") or {}
@@ -3004,111 +3434,22 @@ async def get_run_state(project_id: str, run_id: str):
         if zkey:
             z_centers[zkey] = (zx_r, zy_r)
 
-    stream_counts = {"COMM": 0, "WEB": 0, "ATLAS": 0, "INCIDENT": 0}
     events_path = run_dir / "urban_events.jsonl"
-    latest_seq = 0
-    per_agent_events: dict[int, dict[str, Any]] = {}
-    agent_trails: dict[int, deque[dict[str, Any]]] = {}
-    recent_movements: deque[dict[str, Any]] = deque(maxlen=30)
-    live_move_overlay: dict[int, tuple[int, dict[str, Any]]] = {}
-
-    if events_path.is_file():
-        with open(events_path, "r", encoding="utf-8") as fh:
-            for line in fh:
-                line_s = line.strip()
-                if not line_s:
-                    continue
-                try:
-                    ev = json.loads(line_s)
-                except ValueError:
-                    continue
-                if not isinstance(ev, dict):
-                    continue
-                st = str(ev.get("stream") or "").upper()
-                if st in stream_counts:
-                    stream_counts[st] += 1
-                seq_val = int(ev.get("seq") or 0)
-                if seq_val > latest_seq:
-                    latest_seq = seq_val
-
-                raw_aid = ev.get("agent_id")
-                act_name = str(ev.get("action") or "")
-                if isinstance(raw_aid, int) and not isinstance(raw_aid, bool):
-                    bucket = per_agent_events.setdefault(
-                        raw_aid,
-                        {
-                            "web_events": 0,
-                            "web_fail": 0,
-                            "atlas_events": 0,
-                            "atlas_fail": 0,
-                            "comm_events": 0,
-                            "incident_events": 0,
-                            "last_seq": -1,
-                            "last_event": None,
-                        },
-                    )
-                    ev_ok = bool(ev.get("ok", True))
-                    if st == "WEB":
-                        bucket["web_events"] += 1
-                        if not ev_ok:
-                            bucket["web_fail"] += 1
-                    elif st == "ATLAS":
-                        bucket["atlas_events"] += 1
-                        if not ev_ok:
-                            bucket["atlas_fail"] += 1
-                    elif st == "COMM":
-                        bucket["comm_events"] += 1
-                    elif st == "INCIDENT":
-                        bucket["incident_events"] += 1
-
-                    if seq_val >= bucket["last_seq"]:
-                        bucket["last_seq"] = seq_val
-                        bucket["last_event"] = {
-                            "action": act_name,
-                            "stream": st,
-                            "summary": str(ev.get("summary") or "").strip(),
-                            "sim_time": ev.get("sim_time"),
-                            "ok": ev_ok,
-                        }
-
-                    if act_name in {"move_to_zone", "move_to_checkpoint"}:
-                        det = ev.get("details") if isinstance(ev.get("details"), dict) else {}
-                        to_zone = str(det.get("to_zone") or "")
-                        fallback_xy = z_centers.get(to_zone, (50.0, 50.0))
-                        to_x = det.get("to_x_pct")
-                        to_y = det.get("to_y_pct")
-                        px = round(float(to_x), 2) if to_x is not None else fallback_xy[0]
-                        py = round(float(to_y), 2) if to_y is not None else fallback_xy[1]
-                        mv_pt = {
-                            "seq": seq_val,
-                            "action": act_name,
-                            "x_pct": px,
-                            "y_pct": py,
-                            "zone_key": to_zone,
-                            "checkpoint_key": det.get("checkpoint_key"),
-                            "checkpoint_name": det.get("checkpoint_name"),
-                            "icon_emoji": det.get("icon_emoji"),
-                            "activity": str(det.get("activity") or ""),
-                            "movement_status": str(det.get("movement_status") or "moving"),
-                            "sim_time": ev.get("sim_time"),
-                        }
-                        agent_trails.setdefault(raw_aid, deque(maxlen=12)).append(mv_pt)
-                        recent_movements.append(
-                            {
-                                **mv_pt,
-                                "agent_id": raw_aid,
-                                "agent_name": str(ev.get("agent_name") or ""),
-                                "role_title": str(ev.get("role_title") or ""),
-                                "from_x_pct": det.get("from_x_pct"),
-                                "from_y_pct": det.get("from_y_pct"),
-                                "from_zone": det.get("from_zone"),
-                                "summary": str(ev.get("summary") or ""),
-                            }
-                        )
-                        if seq_val > last_move_seq:
-                            prev_ov = live_move_overlay.get(raw_aid)
-                            if prev_ov is None or seq_val >= prev_ov[0]:
-                                live_move_overlay[raw_aid] = (seq_val, mv_pt)
+    idx_snap = GLOBAL_EVENTS_INDEX.snapshot(
+        events_path,
+        z_centers=z_centers,
+        last_move_seq=last_move_seq,
+    )
+    stream_counts = {s: int(idx_snap["stream_counts"].get(s, 0)) for s in STANDARD_STREAMS}
+    for k_st, v_st in idx_snap["stream_counts"].items():
+        if k_st not in stream_counts:
+            stream_counts[k_st] = int(v_st)
+    latest_seq = int(idx_snap["latest_seq"])
+    per_agent_events = idx_snap["per_agent_events"]
+    agent_trails = idx_snap["agent_trails"]
+    recent_movements = idx_snap["recent_movements"]
+    live_move_overlay = idx_snap["live_move_overlay"]
+    agent_last_seq = idx_snap["agent_last_seq"]
 
     incidents_related_by_agent: dict[int, int] = {}
     incidents_open_by_agent: dict[int, int] = {}
@@ -3125,8 +3466,30 @@ async def get_run_state(project_id: str, run_id: str):
                 incidents_open_by_agent[aid_val] = incidents_open_by_agent.get(aid_val, 0) + 1
 
     screenshots_dir = run_dir / "artifacts" / "screenshots"
+    changed_aids = (
+        {aid for aid, s_val in agent_last_seq.items() if s_val > since_seq}
+        if since_seq is not None
+        else set()
+    )
+    if delta_incremental:
+        if changed_aids:
+            with Session(engine) as s_delta:
+                personas_for_snapshot = list(
+                    s_delta.exec(
+                        select(UrbanSimPersona)
+                        .where(
+                            UrbanSimPersona.project_id == project_id,
+                            col(UrbanSimPersona.agent_id).in_(sorted(changed_aids)),
+                        )
+                        .order_by(UrbanSimPersona.agent_id)
+                    ).all()
+                )
+        else:
+            personas_for_snapshot = []
+    else:
+        personas_for_snapshot = personas
     agent_statuses: list[dict[str, Any]] = []
-    for p in personas:
+    for p in personas_for_snapshot:
         aid_int = int(p.agent_id)
         aid_str = str(aid_int)
         latest_shot = screenshots_dir / f"agent_{aid_str}_latest.jpg"
@@ -3167,6 +3530,12 @@ async def get_run_state(project_id: str, run_id: str):
         cur_activity = str(pos_state.get("activity") or "")
         mv_status = str(pos_state.get("movement_status") or "idle")
 
+        active_seg = (
+            dict(spatial_active_segments[aid_str])
+            if isinstance(spatial_active_segments.get(aid_str), dict)
+            else None
+        )
+
         # Live mid-tick overlay from urban_events.jsonl (events strictly newer than last_move_event_seq)
         if aid_int in live_move_overlay:
             _, ov = live_move_overlay[aid_int]
@@ -3178,8 +3547,31 @@ async def get_run_state(project_id: str, run_id: str):
             cur_cp_name = ov.get("checkpoint_name")
             cur_activity = str(ov.get("activity") or "")
             mv_status = str(ov.get("movement_status") or "moving")
+            if isinstance(ov.get("polyline"), list) and len(ov["polyline"]) >= 2:
+                active_seg = {
+                    "polyline": ov["polyline"],
+                    "depart_sim": ov.get("depart_sim"),
+                    "arrive_sim": ov.get("arrive_sim"),
+                    "eta_seconds": ov.get("eta_seconds"),
+                    "distance_m": ov.get("distance_m"),
+                    "speed_mps": ov.get("speed_mps"),
+                    "purpose": ov.get("purpose"),
+                    "destination_zone": ov.get("zone_key"),
+                    "destination_checkpoint_key": ov.get("checkpoint_key"),
+                    "destination_checkpoint_name": ov.get("checkpoint_name"),
+                    "in_transit": bool(ov.get("in_transit", False)),
+                }
 
         trail_list = list(agent_trails.get(aid_int) or [])
+        raw_hs = human_states_map.get(aid_str)
+        hs_snapshot = dict(raw_hs) if isinstance(raw_hs, dict) else None
+        life_state_val = str((hs_snapshot or {}).get("life_state") or "ACTIVE")
+        if life_state_val == "DECEASED":
+            life_state_val = "HOSPITALIZED"
+
+        hh_id_val = agent_to_hh.get(aid_str)
+        hh_obj = hh_by_id.get(hh_id_val) if hh_id_val else None
+        hh_wallet = wallets_by_hh.get(hh_id_val) if hh_id_val else None
 
         agent_statuses.append(
             {
@@ -3199,6 +3591,13 @@ async def get_run_state(project_id: str, run_id: str):
                 "current_checkpoint_name": cur_cp_name,
                 "current_activity": cur_activity,
                 "movement_status": mv_status,
+                "life_state": life_state_val,
+                "human_state": hs_snapshot,
+                "household_id": hh_id_val,
+                "dependents_count": len(hh_obj.get("dependents") or []) if isinstance(hh_obj, dict) else 0,
+                "wallet_balance_vnd": hh_wallet.get("balance_vnd") if isinstance(hh_wallet, dict) else None,
+                "evacuation_status": hh_obj.get("evacuation_status") if isinstance(hh_obj, dict) else None,
+                "active_segment": active_seg,
                 "recent_trail": trail_list,
                 "current_url": str(last_urls.get(aid_str) or ""),
                 "web_actions_count": web_cnt,
@@ -3229,84 +3628,129 @@ async def get_run_state(project_id: str, run_id: str):
             }
         )
 
-    active_total = int(run.active_agent_count or len(agent_statuses))
-    sim_clock["agents_completed_in_tick"] = min(
-        active_total,
-        sum(
-            1
-            for ag in agent_statuses
-            if int(ag.get("episodes_count") or 0) > int(run.step_count or 0)
-        ),
+    active_total = int(run.active_agent_count or len(personas))
+    sim_clock["agents_completed_in_tick"] = (
+        0
+        if delta_incremental
+        else min(
+            active_total,
+            sum(
+                1
+                for ag in agent_statuses
+                if int(ag.get("episodes_count") or 0) > int(run.step_count or 0)
+            ),
+        )
     )
     sim_clock["active_agent_count"] = active_total
 
     zone_cards: list[dict[str, Any]] = []
-    for z in zones_source:
-        zkey = str(z.get("zone_key") or "")
-        agents_here = [
-            {
-                "agent_id": a["agent_id"],
-                "full_name": a["full_name"],
-                "role_title": a["role_title"],
-                "group_type": a["group_type"],
-            }
-            for a in agent_statuses
-            if a["current_zone"] == zkey
-        ]
-        open_inc_here = [
-            inc
-            for inc in incidents
-            if inc.get("zone_key") == zkey and inc.get("status") != "RESOLVED"
-        ]
-        zone_cards.append(
-            {
-                "id": z.get("id"),
-                "zone_key": zkey,
-                "name": z.get("name", zkey),
-                "zone_type": z.get("zone_type", "OTHER"),
-                "description": z.get("description", ""),
-                "center_x_pct": z.get("center_x_pct"),
-                "center_y_pct": z.get("center_y_pct"),
-                "polygon_points": z.get("polygon_points"),
-                "fill_color": z.get("fill_color"),
-                "open_incident_count": len(open_inc_here),
-                "agents_here": agents_here,
-                "open_incidents": open_inc_here,
-            }
-        )
-
     checkpoint_cards: list[dict[str, Any]] = []
-    for cp in checkpoints_source:
-        cpkey = str(cp.get("checkpoint_key") or "")
-        cp_agents = [
-            {
-                "agent_id": a["agent_id"],
-                "full_name": a["full_name"],
-                "role_title": a["role_title"],
-                "group_type": a["group_type"],
-                "current_activity": a["current_activity"],
-                "movement_status": a["movement_status"],
-            }
-            for a in agent_statuses
-            if a.get("current_checkpoint_key") == cpkey
-        ]
-        checkpoint_cards.append(
-            {
-                "id": cp.get("id"),
-                "checkpoint_key": cpkey,
-                "name": cp.get("name", cpkey),
-                "x_pct": cp.get("x_pct"),
-                "y_pct": cp.get("y_pct"),
-                "icon_emoji": cp.get("icon_emoji") or "📍",
-                "description_md": cp.get("description_md") or "",
-                "zone_key": cp.get("zone_key"),
-                "category": cp.get("category") or "general",
-                "agents_here": cp_agents,
-            }
+    if not delta_incremental:
+        for z in zones_source:
+            zkey = str(z.get("zone_key") or "")
+            agents_here = [
+                {
+                    "agent_id": a["agent_id"],
+                    "full_name": a["full_name"],
+                    "role_title": a["role_title"],
+                    "group_type": a["group_type"],
+                }
+                for a in agent_statuses
+                if a["current_zone"] == zkey
+            ]
+            open_inc_here = [
+                inc
+                for inc in incidents
+                if inc.get("zone_key") == zkey and inc.get("status") != "RESOLVED"
+            ]
+            zone_cards.append(
+                {
+                    "id": z.get("id"),
+                    "zone_key": zkey,
+                    "name": z.get("name", zkey),
+                    "zone_type": z.get("zone_type", "OTHER"),
+                    "description": z.get("description", ""),
+                    "center_x_pct": z.get("center_x_pct"),
+                    "center_y_pct": z.get("center_y_pct"),
+                    "polygon_points": z.get("polygon_points"),
+                    "fill_color": z.get("fill_color"),
+                    "open_incident_count": len(open_inc_here),
+                    "agents_here": agents_here,
+                    "open_incidents": open_inc_here,
+                }
+            )
+
+        for cp in checkpoints_source:
+            cpkey = str(cp.get("checkpoint_key") or "")
+            cp_agents = [
+                {
+                    "agent_id": a["agent_id"],
+                    "full_name": a["full_name"],
+                    "role_title": a["role_title"],
+                    "group_type": a["group_type"],
+                    "current_activity": a["current_activity"],
+                    "movement_status": a["movement_status"],
+                }
+                for a in agent_statuses
+                if a.get("current_checkpoint_key") == cpkey
+            ]
+            checkpoint_cards.append(
+                {
+                    "id": cp.get("id"),
+                    "checkpoint_key": cpkey,
+                    "name": cp.get("name", cpkey),
+                    "x_pct": cp.get("x_pct"),
+                    "y_pct": cp.get("y_pct"),
+                    "icon_emoji": cp.get("icon_emoji") or "📍",
+                    "description_md": cp.get("description_md") or "",
+                    "zone_key": cp.get("zone_key"),
+                    "category": cp.get("category") or "general",
+                    "agents_here": cp_agents,
+                }
+            )
+
+    hazards_snap = _read_json_file(run_dir / "state" / "world_hazards.json")
+    commands_list = list_event_commands(run_dir)
+    world_events_payload = {
+        "active_events": hazards_snap.get("active_events") or [],
+        "zone_hazards": hazards_snap.get("zone_hazards") or {},
+        "blocked_zones": hazards_snap.get("blocked_zones") or [],
+        "closed_checkpoints": hazards_snap.get("closed_checkpoints") or [],
+        "official_warnings": hazards_snap.get("official_warnings") or [],
+        "overlap_capped_zones": hazards_snap.get("overlap_capped_zones") or [],
+        "pending_commands": [c for c in commands_list if str(c.get("status") or "").upper() == "PENDING"],
+        "applied_commands": [c for c in commands_list if str(c.get("status") or "").upper() == "APPLIED"],
+    }
+
+    if since_seq is not None:
+        delta_agents = (
+            agent_statuses
+            if delta_incremental
+            else [a for a in agent_statuses if int(a["agent_id"]) in changed_aids]
         )
+        delta_moves = [m for m in recent_movements if int(m.get("seq") or 0) > since_seq]
+        return {
+            "success": True,
+            "delta_mode": True,
+            "delta_since_seq": since_seq,
+            "run": run_payload,
+            "sim_clock": sim_clock,
+            "cost": cost_info,
+            "stream_counts": stream_counts,
+            "latest_seq": latest_seq,
+            "env_states": env_states,
+            "social_summary": social_summary,
+            "world_events": world_events_payload,
+            "zones": [] if delta_incremental else zone_cards,
+            "checkpoints": [] if delta_incremental else checkpoint_cards,
+            "agent_statuses": delta_agents,
+            "recent_movements": delta_moves,
+            "incidents": incidents,
+        }
 
     return {
         "success": True,
+        "delta_mode": False,
         "project": proj_meta,
         "digital_map": digital_map_meta,
         "run": run_payload,
@@ -3314,10 +3758,13 @@ async def get_run_state(project_id: str, run_id: str):
         "cost": cost_info,
         "stream_counts": stream_counts,
         "latest_seq": latest_seq,
+        "env_states": env_states,
+        "social_summary": social_summary,
+        "world_events": world_events_payload,
         "zones": zone_cards,
         "checkpoints": checkpoint_cards,
         "agent_statuses": agent_statuses,
-        "recent_movements": list(reversed(list(recent_movements))),
+        "recent_movements": recent_movements,
         "incidents": incidents,
     }
 
@@ -3674,10 +4121,129 @@ async def get_run_screenshot(project_id: str, run_id: str, filename: str):
     target = resolve_urban_sim_screenshot(run_dir, filename)
     if not target.is_file():
         raise HTTPException(status_code=404, detail="Không tìm thấy ảnh chụp màn hình.")
+    headers = {"X-Content-Type-Options": "nosniff"}
+    if not target.name.endswith("_latest.jpg"):
+        headers["Cache-Control"] = "private, max-age=3600"
     return FileResponse(
         target,
-        headers={"X-Content-Type-Options": "nosniff"},
+        headers=headers,
     )
+
+
+@router.get("/projects/{project_id}/runs/{run_id}/playback")
+async def get_run_playback(
+    project_id: str,
+    run_id: str,
+    max_events: int = Query(5000, ge=100, le=20000),
+):
+    """Biên dịch dòng thời gian Cinema Replay đầy đủ (ticks theo t_ms UTC, Smart Pacing, PiP screenshots)."""
+    import asyncio
+    from agentsociety2.backend.services.urban_sim.playback import build_run_playback
+
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    mgr = get_lifecycle_manager()
+    with Session(engine) as session:
+        proj, run, run_dir = _require_run_and_dir(session, ws, project_id, run_id)
+        mgr._sync_run_metrics(session, run)
+        if session.is_modified(run):
+            session.commit()
+            session.refresh(run)
+
+        atlas_cfg = session.get(UrbanSimAtlasConfig, project_id)
+        web_profile = resolve_project_web_app_profile(proj, atlas_cfg)
+        db_zones = list(
+            session.exec(
+                select(UrbanSimZone)
+                .where(UrbanSimZone.project_id == project_id)
+                .order_by(UrbanSimZone.sort_order)
+            ).all()
+        )
+        db_cps = list(
+            session.exec(
+                select(UrbanSimCheckpoint)
+                .where(UrbanSimCheckpoint.project_id == project_id)
+                .order_by(UrbanSimCheckpoint.sort_order, UrbanSimCheckpoint.name)  # type: ignore[arg-type]
+            ).all()
+        )
+        db_personas = list(
+            session.exec(
+                select(UrbanSimPersona)
+                .where(UrbanSimPersona.project_id == project_id)
+                .order_by(UrbanSimPersona.agent_id)
+            ).all()
+        )
+        proj_zones_list = [
+            {
+                "id": z.id,
+                "zone_key": z.zone_key,
+                "name": z.name,
+                "zone_type": z.zone_type,
+                "center_x_pct": getattr(z, "center_x_pct", None),
+                "center_y_pct": getattr(z, "center_y_pct", None),
+                "polygon_points": parse_polygon_json(getattr(z, "polygon_points_json", None)),
+                "fill_color": getattr(z, "fill_color", None),
+            }
+            for z in db_zones
+        ]
+        proj_cps_list = [
+            {
+                "id": cp.id,
+                "checkpoint_key": cp.checkpoint_key,
+                "name": cp.name,
+                "x_pct": round(float(cp.x_pct), 2),
+                "y_pct": round(float(cp.y_pct), 2),
+                "icon_emoji": cp.icon_emoji or "📍",
+                "zone_key": cp.zone_key,
+                "category": cp.category or "general",
+            }
+            for cp in db_cps
+        ]
+        proj_pers_list = [
+            {
+                "agent_id": int(p.agent_id),
+                "full_name": p.full_name,
+                "role_code": p.role_code,
+                "role_title": p.role_title,
+                "group_type": p.group_type,
+                "avatar_icon": getattr(p, "avatar_icon", None) or "",
+                "home_zone": p.home_zone,
+            }
+            for p in db_personas
+        ]
+        has_map_img = bool(proj.zone_map_image_rel)
+        proj_map_meta = {
+            "has_digital_map": has_map_img or any(bool(z.get("polygon_points")) for z in proj_zones_list),
+            "has_map_image": has_map_img,
+            "map_image_version": int(getattr(proj, "map_image_version", 0) or 0),
+            "map_aspect_ratio": float(getattr(proj, "map_aspect_ratio", None) or 1.6),
+            "map_width_m": float(getattr(proj, "map_width_m", None) or 300.0),
+        }
+        kwargs = {
+            "project_id": project_id,
+            "run_id": run_id,
+            "run_dir": run_dir,
+            "run_step_count": int(run.step_count),
+            "run_total_steps": int(run.total_steps),
+            "run_status": str(run.status or ""),
+            "project_name": str(proj.name or ""),
+            "project_tick_seconds": int(proj.tick_seconds or 300),
+            "project_start_time_iso": str(proj.start_time_iso or "2026-06-15T08:00:00+07:00"),
+            "project_map_meta": proj_map_meta,
+            "project_zones": proj_zones_list,
+            "project_checkpoints": proj_cps_list,
+            "project_personas": proj_pers_list,
+            "project_web_app_name": str(web_profile.app_name or "Ứng dụng Web"),
+            "project_web_app_enabled": bool(web_profile.enabled),
+            "max_events": max_events,
+        }
+
+    try:
+        data = await asyncio.to_thread(build_run_playback, **kwargs)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Thư mục dữ liệu Run không còn tồn tại.")
+    return {"success": True, **data}
 
 
 @router.post("/projects/{project_id}/runs/{run_id}/support-feedback")
@@ -3923,4 +4489,1066 @@ async def export_run_competency(
         media_type="text/markdown; charset=utf-8",
         headers=headers,
     )
+
+
+# ==================== EXTERNAL CONNECTORS REGISTRY (WAVE 4) ====================
+
+
+class ConnectorUpsertRequest(BaseModel):
+    connector_key: str | None = None
+    name: str | None = None
+    description: str | None = None
+    connector_type: Literal["REST", "MCP", "FEED", "ATLAS_PRESET"] | None = None
+    preset_id: str | None = None
+    base_url: str | None = None
+    allowed_hosts: list[str] | None = None
+    auth_type: Literal["NONE", "API_KEY_HEADER", "BEARER", "BASIC"] | None = None
+    auth_header_name: str | None = None
+    auth_secret: str | None = None
+    clear_secret: bool = False
+    trust_level: Literal["TRUSTED_GUIDANCE", "UNTRUSTED"] | None = None
+    cache_mode: Literal["live", "record", "replay", "frozen"] | None = None
+    operations: list[dict[str, Any]] | None = None
+    access_selector: dict[str, Any] | None = None
+    mcp_manifest_hash: str | None = None
+    feed_config: dict[str, Any] | None = None
+    timeout_seconds: float | None = Field(default=None, ge=1.0, le=180.0)
+    max_concurrency: int | None = Field(default=None, ge=1, le=16)
+    quota_per_min: int | None = Field(default=None, ge=1, le=120)
+    max_calls_per_sim_hour: int | None = Field(default=None, ge=1, le=120)
+    max_response_bytes: int | None = Field(default=None, ge=1024, le=10_485_760)
+    enabled: bool | None = None
+
+
+class ConnectorTestCallRequest(BaseModel):
+    operation_name: str = ""
+    args: dict[str, Any] = Field(default_factory=dict)
+    persona_profile: dict[str, Any] = Field(default_factory=dict)
+    mock_raw_response: Any = None
+    sim_time_iso: str = ""
+
+
+def _serialize_connector(row: UrbanSimConnector, ws: Path | None = None) -> dict[str, Any]:
+    enc = str(row.auth_secret_enc or "").strip()
+    masked = ""
+    if enc and ws is not None:
+        try:
+            masked = mask_secret(decrypt_secret(enc, ws))
+        except ValueError:
+            masked = "••••••••"
+    elif enc:
+        masked = "••••••••"
+    return {
+        "id": row.id,
+        "project_id": row.project_id,
+        "connector_key": row.connector_key,
+        "name": row.name,
+        "description": row.description,
+        "connector_type": row.connector_type,
+        "preset_id": row.preset_id,
+        "base_url": row.base_url,
+        "allowed_hosts": _parse_conn_list(row.allowed_hosts_json),
+        "auth_type": row.auth_type,
+        "auth_header_name": row.auth_header_name,
+        "has_secret": bool(enc),
+        "secret_masked": masked,
+        "trust_level": row.trust_level,
+        "cache_mode": row.cache_mode,
+        "operations": _parse_conn_list(row.operations_json),
+        "access_selector": _parse_conn_dict(row.access_selector_json),
+        "mcp_manifest_hash": row.mcp_manifest_hash,
+        "feed_config": _parse_conn_dict(row.feed_config_json) if row.feed_config_json else None,
+        "timeout_seconds": float(row.timeout_seconds),
+        "max_concurrency": int(row.max_concurrency),
+        "quota_per_min": int(row.quota_per_min),
+        "max_calls_per_sim_hour": int(row.max_calls_per_sim_hour),
+        "max_response_bytes": int(row.max_response_bytes),
+        "enabled": bool(row.enabled),
+        "created_at": row.created_at,
+        "updated_at": row.updated_at,
+    }
+
+
+def _validate_and_normalize_connector_payload(
+    *,
+    base_url: str,
+    allowed_hosts: list[str] | None,
+    auth_header_name: str,
+    operations: list[dict[str, Any]],
+    access_selector: dict[str, Any] | None,
+    feed_config: dict[str, Any] | None,
+) -> tuple[str, list[str], list[dict[str, Any]], dict[str, Any], dict[str, Any] | None]:
+    norm_hosts = [str(h).strip().lower() for h in (allowed_hosts or []) if str(h).strip()]
+    allow_local_global = os.getenv("URBAN_SIM_ALLOW_LOCAL_URLS", "").strip() == "1"
+    from urllib.parse import urlparse as _urlparse
+
+    parsed_url = _urlparse(str(base_url or "").strip())
+    host_lower = (parsed_url.hostname or "").strip().lower()
+    effective_allow_local = bool(allow_local_global and norm_hosts and host_lower in norm_hosts)
+    try:
+        clean_url = validate_external_url(
+            base_url,
+            allow_local=effective_allow_local,
+            allowed_hosts=norm_hosts or None,
+            fail_closed_dns=False,
+        ).rstrip("/")
+        validate_no_crlf("auth_header_name", auth_header_name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    validated_ops: list[dict[str, Any]] = []
+    seen_op_names: set[str] = set()
+    for raw_op in operations:
+        try:
+            op_spec = ConnectorOperationSpec.model_validate(raw_op)
+            validate_operation_templates(op_spec)
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=f"Cấu hình operation không hợp lệ: {exc}") from exc
+        if op_spec.op_name in seen_op_names:
+            raise HTTPException(status_code=400, detail=f"Trùng tên operation '{op_spec.op_name}'.")
+        seen_op_names.add(op_spec.op_name)
+        validated_ops.append(op_spec.model_dump())
+
+    try:
+        sel_obj = ConnectorAccessSelector.model_validate(access_selector or {})
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"access_selector không hợp lệ: {exc}") from exc
+
+    feed_obj = None
+    if feed_config is not None:
+        try:
+            feed_obj = ConnectorFeedConfig.model_validate(feed_config).model_dump()
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=f"feed_config không hợp lệ: {exc}") from exc
+
+    return clean_url, norm_hosts, validated_ops, sel_obj.model_dump(), feed_obj
+
+
+@router.get("/projects/{project_id}/connectors/presets")
+async def get_connector_presets(project_id: str):
+    """Danh mục mẫu Connector dựng sẵn (EvidenceAtlas, RagFlow, REST, MCP, Giá vàng, Mua sắm)."""
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        proj = _require_project(session, project_id)
+    return {"success": True, "presets": list_connector_presets()}
+
+
+@router.get("/projects/{project_id}/connectors")
+async def list_project_connectors(project_id: str):
+    """Liệt kê toàn bộ Connector bên ngoài của dự án (không trả plaintext secret)."""
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        proj = _require_project(session, project_id)
+        rows = session.exec(
+            select(UrbanSimConnector)
+            .where(UrbanSimConnector.project_id == project_id)
+            .order_by(UrbanSimConnector.connector_key)
+        ).all()
+        return {"success": True, "items": [_serialize_connector(r, ws) for r in rows]}
+
+
+@router.post("/projects/{project_id}/connectors")
+async def create_project_connector(project_id: str, payload: ConnectorUpsertRequest):
+    """Tạo mới Connector bên ngoài (kiểm tra SSTI/CRLF/JMESPath và mã hóa secret Fernet)."""
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    preset = get_connector_preset(payload.preset_id) if payload.preset_id else None
+
+    raw_key = payload.connector_key or (preset.get("connector_key") if preset else "")
+    try:
+        ckey = normalize_connector_key(raw_key)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    name = str(payload.name or (preset.get("name") if preset else ckey)).strip()
+    base_url = str(payload.base_url or (preset.get("base_url") if preset else "")).strip()
+    if not base_url:
+        raise HTTPException(status_code=400, detail="base_url không được để trống.")
+
+    allowed_hosts = payload.allowed_hosts if payload.allowed_hosts is not None else (preset.get("allowed_hosts") if preset else [])
+    auth_type = payload.auth_type or (preset.get("auth_type") if preset else "NONE")
+    auth_header = str(payload.auth_header_name or (preset.get("auth_header_name") if preset else "X-API-KEY")).strip()
+    ops = payload.operations if payload.operations is not None else (preset.get("operations") if preset else [])
+    sel = payload.access_selector if payload.access_selector is not None else (preset.get("access_selector") if preset else {})
+    feed = payload.feed_config if payload.feed_config is not None else (preset.get("feed_config") if preset else None)
+
+    clean_url, norm_hosts, validated_ops, sel_dict, feed_dict = _validate_and_normalize_connector_payload(
+        base_url=base_url,
+        allowed_hosts=allowed_hosts,
+        auth_header_name=auth_header,
+        operations=ops,
+        access_selector=sel,
+        feed_config=feed,
+    )
+
+    secret_enc = None
+    if payload.auth_secret and not _is_mask_placeholder(payload.auth_secret):
+        secret_enc = encrypt_secret(payload.auth_secret.strip(), ws)
+
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        proj = _require_project(session, project_id)
+        dup = session.exec(
+            select(UrbanSimConnector).where(
+                UrbanSimConnector.project_id == project_id,
+                UrbanSimConnector.connector_key == ckey,
+            )
+        ).first()
+        if dup is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Connector với khóa '{ckey}' đã tồn tại trong dự án.",
+            )
+        now = _utcnow_iso()
+        row = UrbanSimConnector(
+            project_id=project_id,
+            connector_key=ckey,
+            name=name,
+            description=str(payload.description if payload.description is not None else (preset.get("description") if preset else "")),
+            connector_type=str(payload.connector_type or (preset.get("connector_type") if preset else "REST")),
+            preset_id=payload.preset_id,
+            base_url=clean_url,
+            allowed_hosts_json=json.dumps(norm_hosts, ensure_ascii=False),
+            auth_type=auth_type,
+            auth_header_name=auth_header,
+            auth_secret_enc=secret_enc,
+            trust_level=str(payload.trust_level or (preset.get("trust_level") if preset else "UNTRUSTED")),
+            cache_mode=str(payload.cache_mode or (preset.get("cache_mode") if preset else "live")),
+            operations_json=json.dumps(validated_ops, ensure_ascii=False),
+            access_selector_json=json.dumps(sel_dict, ensure_ascii=False),
+            mcp_manifest_hash=payload.mcp_manifest_hash,
+            feed_config_json=json.dumps(feed_dict, ensure_ascii=False) if feed_dict is not None else None,
+            timeout_seconds=float(payload.timeout_seconds if payload.timeout_seconds is not None else (preset.get("timeout_seconds") if preset else 30.0)),
+            max_concurrency=int(payload.max_concurrency if payload.max_concurrency is not None else (preset.get("max_concurrency") if preset else 3)),
+            quota_per_min=int(payload.quota_per_min if payload.quota_per_min is not None else (preset.get("quota_per_min") if preset else 25)),
+            max_calls_per_sim_hour=int(payload.max_calls_per_sim_hour if payload.max_calls_per_sim_hour is not None else (preset.get("max_calls_per_sim_hour") if preset else 12)),
+            max_response_bytes=int(payload.max_response_bytes if payload.max_response_bytes is not None else (preset.get("max_response_bytes") if preset else 2_097_152)),
+            enabled=bool(payload.enabled if payload.enabled is not None else True),
+            created_at=now,
+            updated_at=now,
+        )
+        session.add(row)
+        session.commit()
+        session.refresh(row)
+        return {"success": True, "connector": _serialize_connector(row, ws)}
+
+
+@router.patch("/projects/{project_id}/connectors/{connector_id}")
+async def update_project_connector(
+    project_id: str, connector_id: str, payload: ConnectorUpsertRequest
+):
+    """Cập nhật cấu hình Connector bên ngoài."""
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        proj = _require_project(session, project_id)
+        row = session.get(UrbanSimConnector, connector_id)
+        if row is None or row.project_id != project_id:
+            raise HTTPException(status_code=404, detail="Không tìm thấy Connector.")
+
+        if payload.connector_key is not None:
+            try:
+                new_key = normalize_connector_key(payload.connector_key)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            if new_key != row.connector_key:
+                dup = session.exec(
+                    select(UrbanSimConnector).where(
+                        UrbanSimConnector.project_id == project_id,
+                        UrbanSimConnector.connector_key == new_key,
+                        UrbanSimConnector.id != row.id,
+                    )
+                ).first()
+                if dup is not None:
+                    raise HTTPException(status_code=409, detail=f"Khóa '{new_key}' đã tồn tại.")
+                row.connector_key = new_key
+
+        next_base_url = str(payload.base_url if payload.base_url is not None else row.base_url).strip()
+        next_hosts = (
+            payload.allowed_hosts
+            if payload.allowed_hosts is not None
+            else _parse_conn_list(row.allowed_hosts_json)
+        )
+        next_auth_hdr = str(
+            payload.auth_header_name if payload.auth_header_name is not None else row.auth_header_name
+        ).strip()
+        next_ops = (
+            payload.operations if payload.operations is not None else _parse_conn_list(row.operations_json)
+        )
+        next_sel = (
+            payload.access_selector
+            if payload.access_selector is not None
+            else _parse_conn_dict(row.access_selector_json)
+        )
+        next_feed = (
+            payload.feed_config
+            if "feed_config" in payload.model_fields_set
+            else (_parse_conn_dict(row.feed_config_json) if row.feed_config_json else None)
+        )
+
+        clean_url, norm_hosts, validated_ops, sel_dict, feed_dict = _validate_and_normalize_connector_payload(
+            base_url=next_base_url,
+            allowed_hosts=next_hosts,
+            auth_header_name=next_auth_hdr,
+            operations=next_ops,
+            access_selector=next_sel,
+            feed_config=next_feed,
+        )
+
+        if payload.name is not None:
+            row.name = payload.name.strip() or row.name
+        if payload.description is not None:
+            row.description = payload.description.strip()
+        if payload.connector_type is not None:
+            row.connector_type = payload.connector_type
+        if payload.auth_type is not None:
+            row.auth_type = payload.auth_type
+        row.base_url = clean_url
+        row.allowed_hosts_json = json.dumps(norm_hosts, ensure_ascii=False)
+        row.auth_header_name = next_auth_hdr
+        if payload.clear_secret:
+            row.auth_secret_enc = None
+        elif payload.auth_secret and not _is_mask_placeholder(payload.auth_secret):
+            row.auth_secret_enc = encrypt_secret(payload.auth_secret.strip(), ws)
+        if payload.trust_level is not None:
+            row.trust_level = payload.trust_level
+        if payload.cache_mode is not None:
+            row.cache_mode = payload.cache_mode
+        row.operations_json = json.dumps(validated_ops, ensure_ascii=False)
+        row.access_selector_json = json.dumps(sel_dict, ensure_ascii=False)
+        if "mcp_manifest_hash" in payload.model_fields_set:
+            row.mcp_manifest_hash = payload.mcp_manifest_hash
+        row.feed_config_json = json.dumps(feed_dict, ensure_ascii=False) if feed_dict is not None else None
+        if payload.timeout_seconds is not None:
+            row.timeout_seconds = float(payload.timeout_seconds)
+        if payload.max_concurrency is not None:
+            row.max_concurrency = int(payload.max_concurrency)
+        if payload.quota_per_min is not None:
+            row.quota_per_min = int(payload.quota_per_min)
+        if payload.max_calls_per_sim_hour is not None:
+            row.max_calls_per_sim_hour = int(payload.max_calls_per_sim_hour)
+        if payload.max_response_bytes is not None:
+            row.max_response_bytes = int(payload.max_response_bytes)
+        if payload.enabled is not None:
+            row.enabled = bool(payload.enabled)
+        row.updated_at = _utcnow_iso()
+        session.add(row)
+        session.commit()
+        session.refresh(row)
+        return {"success": True, "connector": _serialize_connector(row, ws)}
+
+
+@router.delete("/projects/{project_id}/connectors/{connector_id}")
+async def delete_project_connector(project_id: str, connector_id: str):
+    """Xóa Connector bên ngoài khỏi dự án."""
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        proj = _require_project(session, project_id)
+        row = session.get(UrbanSimConnector, connector_id)
+        if row is None or row.project_id != project_id:
+            raise HTTPException(status_code=404, detail="Không tìm thấy Connector.")
+        session.delete(row)
+        session.commit()
+        return {"success": True, "deleted_id": connector_id}
+
+
+@router.post("/projects/{project_id}/connectors/migrate-atlas")
+async def migrate_atlas_to_connector(project_id: str):
+    """Chuyển cấu hình EvidenceAtlas v2 hiện có của dự án sang preset Connector ``evidence_atlas``."""
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        proj = _require_project(session, project_id)
+        atlas = session.get(UrbanSimAtlasConfig, project_id)
+        if atlas is None:
+            raise HTTPException(status_code=404, detail="Dự án chưa có cấu hình EvidenceAtlas.")
+        preset_dict = build_atlas_connector_dict_from_legacy(atlas)
+        existing = session.exec(
+            select(UrbanSimConnector).where(
+                UrbanSimConnector.project_id == project_id,
+                UrbanSimConnector.connector_key == "evidence_atlas",
+            )
+        ).first()
+        now = _utcnow_iso()
+        if existing is not None:
+            existing.base_url = preset_dict["base_url"]
+            existing.enabled = bool(preset_dict["enabled"])
+            existing.quota_per_min = int(preset_dict["quota_per_min"])
+            existing.max_calls_per_sim_hour = int(preset_dict["max_calls_per_sim_hour"])
+            existing.operations_json = json.dumps(preset_dict["operations"], ensure_ascii=False)
+            if atlas.atlas_api_key_enc:
+                existing.auth_secret_enc = atlas.atlas_api_key_enc
+            existing.updated_at = now
+            session.add(existing)
+            row = existing
+        else:
+            row = UrbanSimConnector(
+                project_id=project_id,
+                connector_key="evidence_atlas",
+                name=preset_dict["name"],
+                description=preset_dict["description"],
+                connector_type="ATLAS_PRESET",
+                preset_id="evidence_atlas",
+                base_url=preset_dict["base_url"],
+                allowed_hosts_json="[]",
+                auth_type=preset_dict["auth_type"],
+                auth_header_name=preset_dict["auth_header_name"],
+                auth_secret_enc=atlas.atlas_api_key_enc,
+                trust_level="TRUSTED_GUIDANCE",
+                cache_mode="live",
+                operations_json=json.dumps(preset_dict["operations"], ensure_ascii=False),
+                access_selector_json=json.dumps(preset_dict["access_selector"], ensure_ascii=False),
+                timeout_seconds=float(preset_dict["timeout_seconds"]),
+                max_concurrency=int(preset_dict["max_concurrency"]),
+                quota_per_min=int(preset_dict["quota_per_min"]),
+                max_calls_per_sim_hour=int(preset_dict["max_calls_per_sim_hour"]),
+                max_response_bytes=int(preset_dict["max_response_bytes"]),
+                enabled=bool(preset_dict["enabled"]),
+                created_at=now,
+                updated_at=now,
+            )
+            session.add(row)
+        session.commit()
+        session.refresh(row)
+        return {"success": True, "connector": _serialize_connector(row, ws)}
+
+
+@router.post("/projects/{project_id}/connectors/{connector_id}/test-call")
+async def test_call_connector(
+    project_id: str,
+    connector_id: str,
+    payload: ConnectorTestCallRequest,
+):
+    """Thử gọi 3 lớp (Raw đã ẩn secret → Mapped tất định → Persona-Voice); MAPPING_ERROR không gọi Translator."""
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        proj = _require_project(session, project_id)
+        row = session.get(UrbanSimConnector, connector_id)
+        if row is None or row.project_id != project_id:
+            raise HTTPException(status_code=404, detail="Không tìm thấy Connector.")
+        ops = [
+            ConnectorOperationSpec.model_validate(item)
+            for item in _parse_conn_list(row.operations_json)
+            if isinstance(item, dict)
+        ]
+        op: ConnectorOperationSpec | None = None
+        if not payload.operation_name and len(ops) == 1:
+            op = ops[0]
+        else:
+            op = next((o for o in ops if o.op_name == payload.operation_name), None)
+        if op is None:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Không tìm thấy operation '{payload.operation_name or '(trống)'}' trong Connector.",
+            )
+        secret_plain = decrypt_secret(row.auth_secret_enc, ws) if row.auth_secret_enc else ""
+        allowed_hosts = [str(h).strip() for h in _parse_conn_list(row.allowed_hosts_json) if str(h).strip()]
+        feed_cfg = _parse_conn_dict(row.feed_config_json) if row.feed_config_json else None
+        conn_type = row.connector_type
+        base_url = row.base_url
+        auth_type = row.auth_type
+        auth_header = row.auth_header_name
+        timeout_sec = float(row.timeout_seconds or 30.0)
+        max_bytes = int(row.max_response_bytes or 2_097_152)
+        ckey = row.connector_key
+
+    secrets_list = [secret_plain] if secret_plain else []
+    sim_iso = payload.sim_time_iso.strip() or _utcnow_iso()
+    status_code = 200
+    as_of = sim_iso
+
+    if payload.mock_raw_response is not None:
+        raw_payload = payload.mock_raw_response
+    elif conn_type == "FEED" and feed_cfg is not None:
+        raw_payload = await resolve_feed_payload(
+            connector_key=ckey,
+            feed_config=feed_cfg,
+            sim_time_iso=sim_iso,
+            snapshot_store={},
+        )
+        as_of = str(raw_payload.get("as_of") or sim_iso)
+    else:
+        try:
+            req_spec = render_request_spec(
+                op,
+                base_url=base_url,
+                args=payload.args,
+                persona=payload.persona_profile,
+                sim_time=sim_iso,
+            )
+            http_res = await execute_connector_http(
+                method=req_spec["method"],
+                url=req_spec["url"],
+                headers=req_spec["headers"],
+                params=req_spec["params"],
+                json_body=req_spec["json_body"],
+                text_body=req_spec["text_body"],
+                auth_type=auth_type,
+                auth_header_name=auth_header,
+                auth_secret=secret_plain,
+                allowed_hosts=allowed_hosts,
+                timeout_seconds=timeout_sec,
+                max_response_bytes=max_bytes,
+            )
+            status_code = int(http_res["status_code"])
+            raw_payload = (
+                http_res["body_json"]
+                if http_res["body_json"] is not None
+                else {"text": http_res["body_text"]}
+            )
+        except Exception as exc:
+            return {
+                "success": True,
+                "ok": False,
+                "status_code": 502,
+                "error": redact_secrets(str(exc), secrets_list),
+                "raw": None,
+                "mapped": None,
+                "mapping_error": False,
+                "missing_fields": [],
+                "persona_voice": None,
+                "translator_invoked": False,
+                "translator_mode_used": "NONE",
+                "numeric_preserved": True,
+                "fallback_used": False,
+                "fallback_reason": None,
+                "as_of": as_of,
+                "redacted": True,
+            }
+
+    raw_redacted = redact_secrets(raw_payload, secrets_list)
+    mapped_res = map_response_deterministic(
+        raw_payload,
+        op.response_mapping,
+        op.required_fields,
+    )
+    if not mapped_res["ok"]:
+        return {
+            "success": True,
+            "ok": False,
+            "code": "MAPPING_ERROR",
+            "status_code": status_code,
+            "error": mapped_res["error"],
+            "raw": raw_redacted,
+            "mapped": redact_secrets(mapped_res["mapped"], secrets_list),
+            "mapping_error": True,
+            "missing_fields": mapped_res["missing_fields"],
+            "persona_voice": None,
+            "translator_invoked": False,
+            "translator_mode_used": "NONE",
+            "numeric_preserved": False,
+            "fallback_used": False,
+            "fallback_reason": None,
+            "as_of": as_of,
+            "redacted": True,
+        }
+
+    mapped_clean = redact_secrets(mapped_res["mapped"], secrets_list)
+    translator_invoked = op.translator_mode != "NONE"
+    trans_res = await async_translate_mapped_response(
+        mapped_clean,
+        payload.persona_profile,
+        mode=op.translator_mode,
+        template_str=op.translator_template,
+    )
+    return {
+        "success": True,
+        "ok": True,
+        "status_code": status_code,
+        "raw": raw_redacted,
+        "mapped": mapped_clean,
+        "mapping_error": False,
+        "missing_fields": [],
+        "persona_voice": redact_secrets(trans_res.get("text"), secrets_list),
+        "translator_invoked": translator_invoked,
+        "translator_mode_used": trans_res.get("mode_used"),
+        "numeric_preserved": bool(trans_res.get("numeric_preserved")),
+        "fallback_used": bool(trans_res.get("fallback_used")),
+        "fallback_reason": trans_res.get("fallback_reason"),
+        "as_of": as_of,
+        "redacted": True,
+    }
+
+
+# ==================== WAVE 5: WORLD EVENT STUDIO & RESEARCH LAB ====================
+
+
+class ExperimentVariantSpec(BaseModel):
+    variant_key: str = Field(..., min_length=1, max_length=64)
+    label: str = Field(..., min_length=1, max_length=120)
+    enable_emergency_skills: bool = False
+    disable_portal_env: bool | None = None
+    connector_cache_mode_override: Literal["live", "record", "replay", "frozen"] | None = None
+
+
+class ExperimentBatchCreateRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=160)
+    description: str = ""
+    max_parallel_k: int = Field(2, ge=1, le=4)
+    seeds: list[int] = Field(default_factory=lambda: [42, 43, 44, 45, 46], min_length=1, max_length=20)
+    variants: list[ExperimentVariantSpec] = Field(default_factory=list, min_length=1, max_length=8)
+    reproducibility_mode: Literal["STATISTICAL", "REPLAY_STRICT"] = "STATISTICAL"
+    disable_portal_env: bool = False
+    portal_account_pools: list[dict[str, Any]] = Field(default_factory=list)
+
+
+def _serialize_event_template(row: UrbanSimEventTemplate) -> dict[str, Any]:
+    return {
+        "id": row.id,
+        "project_id": row.project_id,
+        "template_key": row.template_key,
+        "name": row.name,
+        "category": row.category,
+        "description": row.description,
+        "severity_default": float(row.severity_default),
+        "phases": _parse_json_list(row.phases_json),
+        "is_builtin": bool(row.is_builtin),
+        "created_at": row.created_at,
+        "updated_at": row.updated_at,
+    }
+
+
+def _serialize_event_schedule(row: UrbanSimEventSchedule) -> dict[str, Any]:
+    return {
+        "id": row.id,
+        "project_id": row.project_id,
+        "template_key": row.template_key,
+        "name": row.name,
+        "trigger_mode": row.trigger_mode,
+        "start_offset_minutes": int(row.start_offset_minutes),
+        "poisson_rate_per_day": float(row.poisson_rate_per_day),
+        "target_zones": [str(x) for x in _parse_json_list(row.target_zones_json)],
+        "target_checkpoints": [str(x) for x in _parse_json_list(row.target_checkpoints_json)],
+        "severity_override": row.severity_override,
+        "enabled": bool(row.enabled),
+        "created_at": row.created_at,
+        "updated_at": row.updated_at,
+    }
+
+
+def _serialize_batch(session: Session, batch: UrbanSimExperimentBatch) -> dict[str, Any]:
+    runs = session.exec(
+        select(UrbanSimRun)
+        .where(UrbanSimRun.experiment_batch_id == batch.id)
+        .order_by(UrbanSimRun.run_number)
+    ).all()
+    return {
+        "id": batch.id,
+        "project_id": batch.project_id,
+        "name": batch.name,
+        "description": batch.description,
+        "status": batch.status,
+        "max_parallel_k": int(batch.max_parallel_k),
+        "effective_parallel_k": int(batch.effective_parallel_k),
+        "admission_reason": batch.admission_reason,
+        "variants": _parse_json_list(batch.variants_json),
+        "seeds": [int(s) for s in _parse_json_list(batch.seeds_json)],
+        "reproducibility_mode": batch.reproducibility_mode,
+        "calibration_label": batch.calibration_label,
+        "disable_portal_env": bool(batch.disable_portal_env),
+        "runs": [_serialize_run(r) for r in runs],
+        "created_at": batch.created_at,
+        "updated_at": batch.updated_at,
+        "started_at": batch.started_at,
+        "ended_at": batch.ended_at,
+    }
+
+
+@router.get("/projects/{project_id}/event-templates")
+async def list_event_templates(project_id: str):
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        proj = _require_project(session, project_id)
+        ensure_default_event_templates(session, project_id)
+        rows = session.exec(
+            select(UrbanSimEventTemplate)
+            .where(UrbanSimEventTemplate.project_id == project_id)
+            .order_by(UrbanSimEventTemplate.template_key)
+        ).all()
+        return {"success": True, "templates": [_serialize_event_template(r) for r in rows]}
+
+
+@router.post("/projects/{project_id}/event-templates")
+async def create_event_template(project_id: str, payload: EventTemplatePayload):
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        proj = _require_project(session, project_id)
+        tkey = normalize_connector_key(payload.template_key)
+        exists = session.exec(
+            select(UrbanSimEventTemplate).where(
+                UrbanSimEventTemplate.project_id == project_id,
+                UrbanSimEventTemplate.template_key == tkey,
+            )
+        ).first()
+        if exists is not None:
+            raise HTTPException(status_code=409, detail=f"Mẫu sự kiện '{tkey}' đã tồn tại.")
+        row = UrbanSimEventTemplate(
+            project_id=project_id,
+            template_key=tkey,
+            name=payload.name.strip(),
+            category=payload.category.strip() or "hazard",
+            description=payload.description.strip(),
+            severity_default=float(payload.severity_default),
+            phases_json=json.dumps([p.model_dump() for p in payload.phases], ensure_ascii=False),
+            is_builtin=False,
+        )
+        session.add(row)
+        session.commit()
+        session.refresh(row)
+        return {"success": True, "template": _serialize_event_template(row)}
+
+
+@router.put("/projects/{project_id}/event-templates/{template_id}")
+async def update_event_template(project_id: str, template_id: str, payload: EventTemplatePayload):
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        row = session.get(UrbanSimEventTemplate, template_id)
+        if row is None or row.project_id != project_id:
+            raise HTTPException(status_code=404, detail="Không tìm thấy mẫu sự kiện.")
+        row.name = payload.name.strip()
+        row.category = payload.category.strip() or row.category
+        row.description = payload.description.strip()
+        row.severity_default = float(payload.severity_default)
+        row.phases_json = json.dumps([p.model_dump() for p in payload.phases], ensure_ascii=False)
+        row.updated_at = _utcnow_iso()
+        session.add(row)
+        session.commit()
+        session.refresh(row)
+        return {"success": True, "template": _serialize_event_template(row)}
+
+
+@router.delete("/projects/{project_id}/event-templates/{template_id}")
+async def delete_event_template(project_id: str, template_id: str):
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        row = session.get(UrbanSimEventTemplate, template_id)
+        if row is None or row.project_id != project_id:
+            raise HTTPException(status_code=404, detail="Không tìm thấy mẫu sự kiện.")
+        session.delete(row)
+        session.commit()
+        return {"success": True}
+
+
+@router.get("/projects/{project_id}/event-schedules")
+async def list_event_schedules(project_id: str):
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        proj = _require_project(session, project_id)
+        rows = session.exec(
+            select(UrbanSimEventSchedule)
+            .where(UrbanSimEventSchedule.project_id == project_id)
+            .order_by(UrbanSimEventSchedule.start_offset_minutes)
+        ).all()
+        return {"success": True, "schedules": [_serialize_event_schedule(r) for r in rows]}
+
+
+@router.post("/projects/{project_id}/event-schedules")
+async def create_event_schedule(project_id: str, payload: EventSchedulePayload):
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        proj = _require_project(session, project_id)
+        ensure_default_event_templates(session, project_id)
+        row = UrbanSimEventSchedule(
+            project_id=project_id,
+            template_key=payload.template_key.strip(),
+            name=payload.name.strip(),
+            trigger_mode=str(payload.trigger_mode or "SCHEDULED").upper(),
+            start_offset_minutes=int(payload.start_offset_minutes),
+            poisson_rate_per_day=float(payload.poisson_rate_per_day),
+            target_zones_json=json.dumps(payload.target_zones, ensure_ascii=False),
+            target_checkpoints_json=json.dumps(payload.target_checkpoints, ensure_ascii=False),
+            severity_override=payload.severity_override,
+            enabled=bool(payload.enabled),
+        )
+        session.add(row)
+        session.commit()
+        session.refresh(row)
+        return {"success": True, "schedule": _serialize_event_schedule(row)}
+
+
+@router.put("/projects/{project_id}/event-schedules/{schedule_id}")
+async def update_event_schedule(project_id: str, schedule_id: str, payload: EventSchedulePayload):
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        row = session.get(UrbanSimEventSchedule, schedule_id)
+        if row is None or row.project_id != project_id:
+            raise HTTPException(status_code=404, detail="Không tìm thấy lịch sự kiện.")
+        row.template_key = payload.template_key.strip()
+        row.name = payload.name.strip()
+        row.trigger_mode = str(payload.trigger_mode or "SCHEDULED").upper()
+        row.start_offset_minutes = int(payload.start_offset_minutes)
+        row.poisson_rate_per_day = float(payload.poisson_rate_per_day)
+        row.target_zones_json = json.dumps(payload.target_zones, ensure_ascii=False)
+        row.target_checkpoints_json = json.dumps(payload.target_checkpoints, ensure_ascii=False)
+        row.severity_override = payload.severity_override
+        row.enabled = bool(payload.enabled)
+        row.updated_at = _utcnow_iso()
+        session.add(row)
+        session.commit()
+        session.refresh(row)
+        return {"success": True, "schedule": _serialize_event_schedule(row)}
+
+
+@router.delete("/projects/{project_id}/event-schedules/{schedule_id}")
+async def delete_event_schedule(project_id: str, schedule_id: str):
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        row = session.get(UrbanSimEventSchedule, schedule_id)
+        if row is None or row.project_id != project_id:
+            raise HTTPException(status_code=404, detail="Không tìm thấy lịch sự kiện.")
+        session.delete(row)
+        session.commit()
+        return {"success": True}
+
+
+@router.post("/projects/{project_id}/events/dry-run")
+async def dry_run_event_schedule(project_id: str, payload: DryRunRequest):
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        proj = _require_project(session, project_id)
+        ensure_default_event_templates(session, project_id)
+        tpls = session.exec(
+            select(UrbanSimEventTemplate).where(UrbanSimEventTemplate.project_id == project_id)
+        ).all()
+        schs = session.exec(
+            select(UrbanSimEventSchedule).where(UrbanSimEventSchedule.project_id == project_id)
+        ).all()
+        zones = session.exec(
+            select(UrbanSimZone).where(UrbanSimZone.project_id == project_id).order_by(UrbanSimZone.sort_order)
+        ).all()
+        tpl_map = {
+            r.template_key: _serialize_event_template(r)
+            for r in tpls
+        }
+        sch_list = [_serialize_event_schedule(r) for r in schs]
+        default_z = zones[0].zone_key if zones else "LOBBY_MAIN"
+        result = simulate_event_schedule_dry_run(
+            templates_by_key=tpl_map,
+            schedules=sch_list,
+            default_zone_key=default_z,
+            run_seed=int(payload.run_seed),
+            sim_days=int(payload.sim_days),
+        )
+        return {"success": True, **result}
+
+
+@router.post("/projects/{project_id}/runs/{run_id}/events/inject")
+async def inject_run_world_event(project_id: str, run_id: str, payload: EventInjectCommandPayload):
+    """Idempotent runtime event injection during RUNNING, PAUSING or PAUSED (DEC-V3-11)."""
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        _proj, run, run_dir = _require_run_and_dir(session, ws, project_id, run_id)
+        allowed = {"CREATED", "STARTING", "RUNNING", "PAUSING", "PAUSED"}
+        if str(run.status or "").upper() not in allowed:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Không thể bơm sự kiện khi Run đang ở trạng thái '{run.status}'.",
+            )
+    cmd_rec, is_dup = enqueue_event_command(run_dir, payload.model_dump())
+    return {
+        "success": True,
+        "duplicate": is_dup,
+        "command": cmd_rec,
+    }
+
+
+@router.get("/projects/{project_id}/runs/{run_id}/events/commands")
+async def get_run_event_commands(project_id: str, run_id: str):
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        _, _, run_dir = _require_run_and_dir(session, ws, project_id, run_id)
+    cmds = list_event_commands(run_dir)
+    return {"success": True, "commands": cmds}
+
+
+@router.get("/projects/{project_id}/runs/{run_id}/reproducibility")
+async def get_run_reproducibility(project_id: str, run_id: str):
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        run = session.get(UrbanSimRun, run_id)
+        if run is None or run.project_id != project_id:
+            raise HTTPException(status_code=404, detail="Không tìm thấy Run.")
+        run_dir = resolve_urban_sim_run_dir(ws, run.run_dir)
+        info = evaluate_run_reproducibility(run_dir)
+        run.reproducibility_label = info.get("label")
+        run.canonical_events_hash = info.get("canonical_events_hash")
+        session.add(run)
+        session.commit()
+        return {"success": True, "run_id": run.id, **info}
+
+
+@router.get("/projects/{project_id}/experiment-batches")
+async def list_experiment_batches(project_id: str):
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        proj = _require_project(session, project_id)
+        batches = session.exec(
+            select(UrbanSimExperimentBatch)
+            .where(UrbanSimExperimentBatch.project_id == project_id)
+            .order_by(UrbanSimExperimentBatch.created_at.desc())  # type: ignore[union-attr]
+        ).all()
+        return {"success": True, "batches": [_serialize_batch(session, b) for b in batches]}
+
+
+@router.post("/projects/{project_id}/experiment-batches")
+async def create_experiment_batch(project_id: str, payload: ExperimentBatchCreateRequest):
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        proj = _require_project(session, project_id)
+        personas = session.exec(
+            select(UrbanSimPersona).where(
+                UrbanSimPersona.project_id == project_id,
+                UrbanSimPersona.is_active == True,  # noqa: E712
+            )
+        ).all()
+        software_ids = [p.agent_id for p in personas if p.software_access_enabled]
+        connectors = list(
+            session.exec(
+                select(UrbanSimConnector).where(UrbanSimConnector.project_id == project_id)
+            ).all()
+        )
+        atlas = session.get(UrbanSimAtlasConfig, project_id)
+        web_profile = resolve_project_web_app_profile(proj, atlas)
+        ov_modes = {v.connector_cache_mode_override for v in payload.variants if v.connector_cache_mode_override}
+        ov_mode = next(iter(ov_modes)) if len(ov_modes) == 1 else None
+        all_disable_portal = payload.disable_portal_env or all(
+            bool(v.disable_portal_env) for v in payload.variants
+        )
+        admission = evaluate_batch_admission(
+            connectors=connectors,
+            atlas=atlas,
+            software_ids=software_ids,
+            requested_parallel_k=int(payload.max_parallel_k),
+            disable_portal_env=all_disable_portal,
+            web_app_enabled=bool(web_profile.enabled),
+            connector_cache_mode_override=ov_mode,
+            portal_account_pools=payload.portal_account_pools,
+        )
+        batch = UrbanSimExperimentBatch(
+            project_id=project_id,
+            name=payload.name.strip(),
+            description=payload.description.strip(),
+            status="CREATED",
+            max_parallel_k=int(payload.max_parallel_k),
+            effective_parallel_k=int(admission["effective_parallel_k"]),
+            admission_reason=str(admission["reason"]),
+            variants_json=json.dumps([v.model_dump() for v in payload.variants], ensure_ascii=False),
+            seeds_json=json.dumps([int(s) for s in payload.seeds], ensure_ascii=False),
+            reproducibility_mode=payload.reproducibility_mode,
+            disable_portal_env=bool(all_disable_portal),
+            portal_account_pools_json=json.dumps(payload.portal_account_pools, ensure_ascii=False),
+        )
+        session.add(batch)
+        session.commit()
+        session.refresh(batch)
+        return {
+            "success": True,
+            "admission": admission,
+            "batch": _serialize_batch(session, batch),
+        }
+
+
+@router.get("/projects/{project_id}/experiment-batches/{batch_id}")
+async def get_experiment_batch_endpoint(project_id: str, batch_id: str):
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        batch = session.get(UrbanSimExperimentBatch, batch_id)
+        if batch is None or batch.project_id != project_id:
+            raise HTTPException(status_code=404, detail="Không tìm thấy Batch thí nghiệm.")
+        return {"success": True, "batch": _serialize_batch(session, batch)}
+
+
+@router.delete("/projects/{project_id}/experiment-batches/{batch_id}")
+async def delete_experiment_batch_endpoint(project_id: str, batch_id: str):
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        batch = session.get(UrbanSimExperimentBatch, batch_id)
+        if batch is None or batch.project_id != project_id:
+            raise HTTPException(status_code=404, detail="Không tìm thấy Batch thí nghiệm.")
+        if str(batch.status or "").upper() == "RUNNING":
+            raise HTTPException(status_code=409, detail="Không thể xóa Batch đang chạy. Hãy Dừng Batch trước.")
+        session.delete(batch)
+        session.commit()
+        return {"success": True}
+
+
+@router.post("/projects/{project_id}/experiment-batches/{batch_id}/start")
+async def start_experiment_batch_endpoint(project_id: str, batch_id: str):
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    mgr = get_lifecycle_manager()
+    batch = await mgr.start_experiment_batch(project_id, batch_id)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        fresh = session.get(UrbanSimExperimentBatch, batch.id)
+        return {"success": True, "batch": _serialize_batch(session, fresh or batch)}
+
+
+@router.post("/projects/{project_id}/experiment-batches/{batch_id}/cancel")
+async def cancel_experiment_batch_endpoint(project_id: str, batch_id: str):
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    mgr = get_lifecycle_manager()
+    batch = await mgr.cancel_experiment_batch(project_id, batch_id)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        fresh = session.get(UrbanSimExperimentBatch, batch.id)
+        return {"success": True, "batch": _serialize_batch(session, fresh or batch)}
+
+
+@router.get("/projects/{project_id}/experiment-batches/{batch_id}/report")
+async def get_experiment_batch_report(project_id: str, batch_id: str):
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        batch = session.get(UrbanSimExperimentBatch, batch_id)
+        if batch is None or batch.project_id != project_id:
+            raise HTTPException(status_code=404, detail="Không tìm thấy Batch thí nghiệm.")
+        report = build_batch_statistical_report(session, batch)
+        return {"success": True, "report": report}
+
+
 

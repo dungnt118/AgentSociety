@@ -52,9 +52,15 @@ from agentsociety2.backend.services.urban_sim.crypto import (
     decrypt_secret,
     encrypt_secret,
 )
+from agentsociety2.backend.services.urban_sim.connectors import (
+    build_atlas_connector_dict_from_legacy,
+)
 from agentsociety2.backend.services.urban_sim.db import (
     UrbanSimAtlasConfig,
     UrbanSimCheckpoint,
+    UrbanSimConnector,
+    UrbanSimEventSchedule,
+    UrbanSimEventTemplate,
     UrbanSimPersona,
     UrbanSimProject,
     UrbanSimRun,
@@ -88,6 +94,8 @@ _URBAN_SIM_SCOPES = {
     "urban_sim_zones",
     "urban_sim_personas",
     "urban_sim_atlas_configs",
+    "urban_sim_connectors",
+    "urban_sim_world_events",
 }
 
 BACKUP_SCOPE_CATALOG: list[dict[str, Any]] = [
@@ -144,6 +152,28 @@ BACKUP_SCOPE_CATALOG: list[dict[str, Any]] = [
         "label_zh": "EvidenceAtlas 与安全护栏配置",
         "description_vi": "URL cổng EvidenceAtlas, API key, guardrail_mode, tiền tố bản ghi và danh sách từ khóa bị chặn.",
         "includes_secrets_possible": True,
+        "depends_on": ["urban_sim_projects"],
+    },
+    {
+        "key": "urban_sim_connectors",
+        "group": "urban_sim",
+        "group_label_vi": "Mô phỏng Khu đô thị (UrbanSim)",
+        "label_vi": "Kênh Kết nối Bên ngoài (REST / MCP / FEED / Presets)",
+        "label_en": "External Connectors Registry & Secrets",
+        "label_zh": "外部连接器配置与密钥",
+        "description_vi": "Cấu hình Connector REST, MCP, Feed dữ liệu, Atlas preset, JMESPath mapping và bí mật xác thực.",
+        "includes_secrets_possible": True,
+        "depends_on": ["urban_sim_projects"],
+    },
+    {
+        "key": "urban_sim_world_events",
+        "group": "urban_sim",
+        "group_label_vi": "Mô phỏng Khu đô thị (UrbanSim)",
+        "label_vi": "Mẫu & Lịch Sự kiện Thế giới (Event Studio)",
+        "label_en": "World Event Templates & Schedules",
+        "label_zh": "世界事件模板与调度",
+        "description_vi": "Danh mục mẫu sự kiện đa pha (thiên tai/sự cố) và lịch kích hoạt theo thời gian/Poisson.",
+        "includes_secrets_possible": False,
         "depends_on": ["urban_sim_projects"],
     },
     {
@@ -395,6 +425,9 @@ def get_backup_inventory(workspace_root: Path) -> dict[str, Any]:
         checkpoint_rows = session.exec(select(UrbanSimCheckpoint)).all()
         persona_rows = session.exec(select(UrbanSimPersona)).all()
         atlas_rows = session.exec(select(UrbanSimAtlasConfig)).all()
+        conn_rows = session.exec(select(UrbanSimConnector)).all()
+        evt_tpl_rows = session.exec(select(UrbanSimEventTemplate)).all()
+        evt_sch_rows = session.exec(select(UrbanSimEventSchedule)).all()
         map_rows = session.exec(select(PlatformMapConfig)).all()
         tpl_rows = session.exec(select(PlatformAgentTemplate)).all()
         profile_rows = session.exec(select(PlatformAgentProfile)).all()
@@ -416,6 +449,9 @@ def get_backup_inventory(workspace_root: Path) -> dict[str, Any]:
         )
         atlas_secrets = sum(
             1 for a in atlas_rows if str(a.atlas_api_key_enc or "").strip()
+        )
+        conn_secrets = sum(
+            1 for c in conn_rows if str(c.auth_secret_enc or "").strip()
         )
 
         zones_by_proj: dict[str, int] = {}
@@ -451,6 +487,8 @@ def get_backup_inventory(workspace_root: Path) -> dict[str, Any]:
         "urban_sim_zones": len(zone_rows),
         "urban_sim_personas": len(persona_rows),
         "urban_sim_atlas_configs": len(atlas_rows),
+        "urban_sim_connectors": len(conn_rows),
+        "urban_sim_world_events": len(evt_tpl_rows) + len(evt_sch_rows),
         "platform_maps": len(map_rows),
         "platform_agent_templates": len(tpl_rows),
         "platform_agent_profiles": len(profile_rows),
@@ -478,6 +516,10 @@ def get_backup_inventory(workspace_root: Path) -> dict[str, Any]:
             item["extra"] = {"secrets_count": persona_secrets}
         elif key == "urban_sim_atlas_configs":
             item["extra"] = {"secrets_count": atlas_secrets}
+        elif key == "urban_sim_connectors":
+            item["extra"] = {"secrets_count": conn_secrets}
+        elif key == "urban_sim_world_events":
+            item["extra"] = {"templates": len(evt_tpl_rows), "schedules": len(evt_sch_rows)}
         elif key == "platform_workflows_surveys":
             item["extra"] = {"workflows": len(wf_rows), "surveys": len(survey_rows)}
         elif key == "workspace_skills_and_params":
@@ -496,7 +538,8 @@ def get_backup_inventory(workspace_root: Path) -> dict[str, Any]:
             "llm_api_keys": llm_secrets,
             "persona_passwords": persona_secrets,
             "atlas_api_keys": atlas_secrets,
-            "total": llm_secrets + persona_secrets + atlas_secrets,
+            "connector_secrets": conn_secrets,
+            "total": llm_secrets + persona_secrets + atlas_secrets + conn_secrets,
         },
         "active_urban_sim_runs": active_runs,
     }
@@ -512,6 +555,10 @@ def _secret_key_persona(project_slug: str, agent_id: int) -> str:
 
 def _secret_key_atlas(project_slug: str) -> str:
     return f"atlas:{project_slug}"
+
+
+def _secret_key_connector(project_slug: str, connector_key: str) -> str:
+    return f"connector:{project_slug}:{connector_key}"
 
 
 def export_backup_zip(
@@ -612,6 +659,7 @@ def export_backup_zip(
                     "name": p.name,
                     "description": p.description,
                     "default_portal_url": p.default_portal_url,
+                    "web_app_profile_json": getattr(p, "web_app_profile_json", None),
                     "router_type": p.router_type,
                     "num_steps": int(p.num_steps),
                     "tick_seconds": int(p.tick_seconds),
@@ -619,6 +667,10 @@ def export_backup_zip(
                     "max_react_turns": int(p.max_react_turns),
                     "max_cost_usd_per_run": float(p.max_cost_usd_per_run),
                     "pilot_mode": bool(p.pilot_mode),
+                    "map_width_m": float(getattr(p, "map_width_m", 300.0) or 300.0),
+                    "adaptive_tick_enabled": bool(getattr(p, "adaptive_tick_enabled", False)),
+                    "sim_days": int(getattr(p, "sim_days", 1) or 1),
+                    "enable_emergency_skills": bool(getattr(p, "enable_emergency_skills", False)),
                     "zone_map_image_rel": p.zone_map_image_rel,
                     "map_prompt": getattr(p, "map_prompt", None),
                     "map_width": getattr(p, "map_width", None),
@@ -753,6 +805,8 @@ def export_backup_zip(
                         ),
                         "disabled_skill_ids_json": getattr(per, "disabled_skill_ids_json", None),
                         "profile_traits_json": getattr(per, "profile_traits_json", None),
+                        "persona_psych_json": getattr(per, "persona_psych_json", None),
+                        "social_household_json": getattr(per, "social_household_json", None),
                         "has_secret": bool(enc),
                         "secret_ref_key": skey if enc else "",
                         "created_at": per.created_at,
@@ -808,6 +862,100 @@ def export_backup_zip(
                 )
             _put_json("data/urban_sim_atlas_configs.json", atlas_records)
             counts["urban_sim_atlas_configs"] = len(atlas_records)
+
+        # 5b. urban_sim_connectors
+        if "urban_sim_connectors" in selected_scopes:
+            conn_rows = session.exec(select(UrbanSimConnector)).all()
+            filtered_conns = [c for c in conn_rows if c.project_id in target_proj_ids]
+            conn_records: list[dict[str, Any]] = []
+            for c in filtered_conns:
+                pslug = proj_slug_by_id.get(c.project_id, "")
+                enc = str(c.auth_secret_enc or "").strip()
+                skey = _secret_key_connector(pslug, c.connector_key)
+                if enc:
+                    if raw_local_snapshot:
+                        raw_secrets[skey] = enc
+                    elif include_secrets:
+                        try:
+                            plain = decrypt_secret(enc, workspace_root)
+                            if plain:
+                                secrets_plain[skey] = plain
+                        except ValueError:
+                            warnings.append(
+                                f"Không giải mã được secret của Connector '{c.connector_key}' ({pslug}); bỏ qua secret này."
+                            )
+                conn_records.append(
+                    {
+                        "id": c.id,
+                        "project_id": c.project_id,
+                        "project_slug": pslug,
+                        "connector_key": c.connector_key,
+                        "name": c.name,
+                        "description": c.description,
+                        "connector_type": c.connector_type,
+                        "preset_id": c.preset_id,
+                        "base_url": c.base_url,
+                        "allowed_hosts_json": c.allowed_hosts_json,
+                        "auth_type": c.auth_type,
+                        "auth_header_name": c.auth_header_name,
+                        "trust_level": c.trust_level,
+                        "cache_mode": c.cache_mode,
+                        "operations_json": c.operations_json,
+                        "access_selector_json": c.access_selector_json,
+                        "mcp_manifest_hash": c.mcp_manifest_hash,
+                        "feed_config_json": c.feed_config_json,
+                        "timeout_seconds": float(c.timeout_seconds),
+                        "max_concurrency": int(c.max_concurrency),
+                        "quota_per_min": int(c.quota_per_min),
+                        "max_calls_per_sim_hour": int(c.max_calls_per_sim_hour),
+                        "max_response_bytes": int(c.max_response_bytes),
+                        "enabled": bool(c.enabled),
+                        "has_secret": bool(enc),
+                        "secret_ref_key": skey if enc else "",
+                        "created_at": c.created_at,
+                        "updated_at": c.updated_at,
+                    }
+                )
+            _put_json("data/urban_sim_connectors.json", conn_records)
+            counts["urban_sim_connectors"] = len(conn_records)
+
+        # 5c. urban_sim_world_events
+        if "urban_sim_world_events" in selected_scopes:
+            ev_tpls = [r for r in session.exec(select(UrbanSimEventTemplate)).all() if r.project_id in target_proj_ids]
+            ev_schs = [r for r in session.exec(select(UrbanSimEventSchedule)).all() if r.project_id in target_proj_ids]
+            tpl_recs = [
+                {
+                    "project_id": r.project_id,
+                    "project_slug": proj_slug_by_id.get(r.project_id, ""),
+                    "template_key": r.template_key,
+                    "name": r.name,
+                    "category": r.category,
+                    "description": r.description,
+                    "severity_default": float(r.severity_default),
+                    "phases_json": r.phases_json,
+                    "is_builtin": bool(r.is_builtin),
+                }
+                for r in ev_tpls
+            ]
+            sch_recs = [
+                {
+                    "id": r.id,
+                    "project_id": r.project_id,
+                    "project_slug": proj_slug_by_id.get(r.project_id, ""),
+                    "template_key": r.template_key,
+                    "name": r.name,
+                    "trigger_mode": r.trigger_mode,
+                    "start_offset_minutes": int(r.start_offset_minutes),
+                    "poisson_rate_per_day": float(r.poisson_rate_per_day),
+                    "target_zones_json": r.target_zones_json,
+                    "target_checkpoints_json": r.target_checkpoints_json,
+                    "severity_override": r.severity_override,
+                    "enabled": bool(r.enabled),
+                }
+                for r in ev_schs
+            ]
+            _put_json("data/urban_sim_world_events.json", {"templates": tpl_recs, "schedules": sch_recs})
+            counts["urban_sim_world_events"] = len(tpl_recs) + len(sch_recs)
 
         # 6. platform_maps
         if "platform_maps" in selected_scopes:
@@ -1218,6 +1366,9 @@ def preview_restore(
         existing_zones = session.exec(select(UrbanSimZone)).all()
         existing_personas = session.exec(select(UrbanSimPersona)).all()
         existing_atlas = session.exec(select(UrbanSimAtlasConfig)).all()
+        existing_conns = session.exec(select(UrbanSimConnector)).all()
+        existing_ev_tpls = session.exec(select(UrbanSimEventTemplate)).all()
+        existing_ev_schs = session.exec(select(UrbanSimEventSchedule)).all()
         existing_maps = session.exec(select(PlatformMapConfig)).all()
         existing_tpls = session.exec(select(PlatformAgentTemplate)).all()
         existing_profiles = session.exec(select(PlatformAgentProfile)).all()
@@ -1386,6 +1537,48 @@ def preview_restore(
             if mode == "REPLACE_SCOPE":
                 deletes = [f"Atlas ({a.project_id})" for a in existing_atlas]
             scope_diffs.append(_make_diff("urban_sim_atlas_configs", creates, updates, deletes))
+
+        if "urban_sim_connectors" in effective_scopes:
+            inc_conns = _read_pkg_json(pkg, "data/urban_sim_connectors.json", [])
+            if slug_filter is not None:
+                inc_conns = [c for c in inc_conns if c.get("project_slug") in slug_filter]
+            existing_conn_keys = {(c.project_id, c.connector_key): c for c in existing_conns}
+            creates, updates, deletes = [], [], []
+            for c in inc_conns:
+                pslug = str(c.get("project_slug") or "")
+                tpid = target_proj_id_by_slug.get(pslug) or str(c.get("project_id") or "")
+                if tpid not in target_proj_id_by_slug.values() and tpid not in proj_by_id:
+                    warnings.append(
+                        f"Connector '{c.get('connector_key')}' của dự án '{pslug}' không tìm thấy dự án đích."
+                    )
+                    continue
+                ckey = str(c.get("connector_key") or "")
+                if mode == "MERGE_UPSERT" and (tpid, ckey) in existing_conn_keys:
+                    updates.append(f"{pslug}:{ckey}")
+                else:
+                    creates.append(f"{pslug}:{ckey}")
+            if mode == "REPLACE_SCOPE":
+                deletes = [f"{c.project_id}:{c.connector_key}" for c in existing_conns]
+            scope_diffs.append(_make_diff("urban_sim_connectors", creates, updates, deletes))
+
+        if "urban_sim_world_events" in effective_scopes:
+            inc_we = _read_pkg_json(pkg, "data/urban_sim_world_events.json", {})
+            inc_tpls = inc_we.get("templates") if isinstance(inc_we, dict) else []
+            existing_tpl_keys = {(t.project_id, t.template_key) for t in existing_ev_tpls}
+            creates, updates, deletes = [], [], []
+            for it in (inc_tpls or []):
+                pslug = str(it.get("project_slug") or "")
+                tpid = target_proj_id_by_slug.get(pslug) or str(it.get("project_id") or "")
+                tkey = str(it.get("template_key") or "")
+                if mode == "MERGE_UPSERT" and (tpid, tkey) in existing_tpl_keys:
+                    updates.append(f"{pslug}:{tkey}")
+                else:
+                    creates.append(f"{pslug}:{tkey}")
+            if mode == "REPLACE_SCOPE":
+                deletes = [f"{t.project_id}:{t.template_key}" for t in existing_ev_tpls] + [
+                    f"[Lịch] {s.project_id}:{s.name}" for s in existing_ev_schs
+                ]
+            scope_diffs.append(_make_diff("urban_sim_world_events", creates, updates, deletes))
 
         if "platform_maps" in effective_scopes:
             inc_maps = _read_pkg_json(pkg, "data/platform_maps.json", [])
@@ -1688,6 +1881,17 @@ def execute_restore(
         try:
             # --- REPLACE_SCOPE deletions in reverse FK order ---
             if mode == "REPLACE_SCOPE":
+                if "urban_sim_world_events" in effective_scopes:
+                    for row in session.exec(select(UrbanSimEventSchedule)).all():
+                        session.delete(row)
+                        applied_counts["urban_sim_world_events"]["deleted"] += 1
+                    for row in session.exec(select(UrbanSimEventTemplate)).all():
+                        session.delete(row)
+                        applied_counts["urban_sim_world_events"]["deleted"] += 1
+                if "urban_sim_connectors" in effective_scopes:
+                    for row in session.exec(select(UrbanSimConnector)).all():
+                        session.delete(row)
+                        applied_counts["urban_sim_connectors"]["deleted"] += 1
                 if "urban_sim_atlas_configs" in effective_scopes:
                     for row in session.exec(select(UrbanSimAtlasConfig)).all():
                         session.delete(row)
@@ -1720,6 +1924,10 @@ def execute_restore(
                                 select(UrbanSimAtlasConfig).where(UrbanSimAtlasConfig.project_id == row.id)
                             ).all():
                                 session.delete(c_atlas)
+                            for c_conn in session.exec(
+                                select(UrbanSimConnector).where(UrbanSimConnector.project_id == row.id)
+                            ).all():
+                                session.delete(c_conn)
                             for c_per in session.exec(
                                 select(UrbanSimPersona).where(UrbanSimPersona.project_id == row.id)
                             ).all():
@@ -1905,6 +2113,16 @@ def execute_restore(
                             ip.get("enable_competency_prepost_quiz", False)
                         )
                         existing.competency_rubric_json = ip.get("competency_rubric_json")
+                        if "web_app_profile_json" in ip:
+                            existing.web_app_profile_json = ip.get("web_app_profile_json")
+                        if "map_width_m" in ip and ip["map_width_m"] is not None:
+                            existing.map_width_m = float(ip["map_width_m"])
+                        if "adaptive_tick_enabled" in ip:
+                            existing.adaptive_tick_enabled = bool(ip["adaptive_tick_enabled"])
+                        if "sim_days" in ip and ip["sim_days"] is not None:
+                            existing.sim_days = int(ip["sim_days"])
+                        if "enable_emergency_skills" in ip:
+                            existing.enable_emergency_skills = bool(ip["enable_emergency_skills"])
                         existing.updated_at = _utcnow_iso()
                         session.add(existing)
                         proj_slug_to_id[slug] = existing.id
@@ -1912,14 +2130,22 @@ def execute_restore(
                             proj_id_map[src_id] = existing.id
                         applied_counts["urban_sim_projects"]["updated"] += 1
                     else:
+                        fallback_restore_url = (
+                            "https://mulberrylane.sandbox.demego.vn"
+                            if slug == "mulberrylane"
+                            else ""
+                        )
                         new_proj = UrbanSimProject(
                             id=src_id or f"proj_{uuid.uuid4().hex[:12]}",
                             slug=slug,
                             name=str(ip.get("name") or slug),
                             description=str(ip.get("description") or ""),
                             default_portal_url=str(
-                                ip.get("default_portal_url") or "https://mulberrylane.sandbox.demego.vn"
+                                ip.get("default_portal_url")
+                                if ip.get("default_portal_url") is not None
+                                else fallback_restore_url
                             ),
+                            web_app_profile_json=ip.get("web_app_profile_json"),
                             router_type=str(ip.get("router_type") or "react"),
                             num_steps=int(ip.get("num_steps") or 8),
                             tick_seconds=int(ip.get("tick_seconds") or 900),
@@ -1929,6 +2155,10 @@ def execute_restore(
                             max_react_turns=int(ip.get("max_react_turns") or 6),
                             max_cost_usd_per_run=float(ip.get("max_cost_usd_per_run") or 5.0),
                             pilot_mode=bool(ip.get("pilot_mode", True)),
+                            map_width_m=float(ip.get("map_width_m") or 300.0),
+                            adaptive_tick_enabled=bool(ip.get("adaptive_tick_enabled", False)),
+                            sim_days=int(ip.get("sim_days") or 1),
+                            enable_emergency_skills=bool(ip.get("enable_emergency_skills", False)),
                             zone_map_image_rel=(
                                 Path(str(ip["zone_map_image_rel"])).name
                                 if ip.get("zone_map_image_rel")
@@ -2176,6 +2406,8 @@ def execute_restore(
                             "disabled_skill_ids_json"
                         )
                         existing_per.profile_traits_json = ip.get("profile_traits_json")
+                        existing_per.persona_psych_json = ip.get("persona_psych_json")
+                        existing_per.social_household_json = ip.get("social_household_json")
                         existing_per.login_password_enc = resolved_pw_enc
                         existing_per.updated_at = _utcnow_iso()
                         session.add(existing_per)
@@ -2211,6 +2443,8 @@ def execute_restore(
                                     "disabled_skill_ids_json"
                                 ),
                                 profile_traits_json=ip.get("profile_traits_json"),
+                                persona_psych_json=ip.get("persona_psych_json"),
+                                social_household_json=ip.get("social_household_json"),
                                 login_password_enc=resolved_pw_enc,
                                 created_at=str(ip.get("created_at") or _utcnow_iso()),
                                 updated_at=_utcnow_iso(),
@@ -2300,6 +2534,219 @@ def execute_restore(
                             )
                         )
                         applied_counts["urban_sim_atlas_configs"]["created"] += 1
+
+                    # Tương thích ngược gói backup v2 (chỉ có atlas config, chưa có data/urban_sim_connectors.json):
+                    if "data/urban_sim_connectors.json" not in pkg.files:
+                        restored_atlas = session.get(UrbanSimAtlasConfig, tpid)
+                        if restored_atlas is not None:
+                            existing_atlas_conn = session.exec(
+                                select(UrbanSimConnector).where(
+                                    UrbanSimConnector.project_id == tpid,
+                                    UrbanSimConnector.connector_key == "evidence_atlas",
+                                )
+                            ).first()
+                            preset_dict = build_atlas_connector_dict_from_legacy(restored_atlas)
+                            if existing_atlas_conn is not None:
+                                existing_atlas_conn.base_url = preset_dict["base_url"]
+                                existing_atlas_conn.enabled = bool(preset_dict["enabled"])
+                                existing_atlas_conn.quota_per_min = int(preset_dict["quota_per_min"])
+                                existing_atlas_conn.max_calls_per_sim_hour = int(preset_dict["max_calls_per_sim_hour"])
+                                existing_atlas_conn.operations_json = json.dumps(preset_dict["operations"], ensure_ascii=False)
+                                if resolved_key_enc:
+                                    existing_atlas_conn.auth_secret_enc = resolved_key_enc
+                                existing_atlas_conn.updated_at = _utcnow_iso()
+                                session.add(existing_atlas_conn)
+                            else:
+                                session.add(
+                                    UrbanSimConnector(
+                                        project_id=tpid,
+                                        connector_key="evidence_atlas",
+                                        name=preset_dict["name"],
+                                        description=preset_dict["description"],
+                                        connector_type="ATLAS_PRESET",
+                                        preset_id="evidence_atlas",
+                                        base_url=preset_dict["base_url"],
+                                        allowed_hosts_json="[]",
+                                        auth_type=preset_dict["auth_type"],
+                                        auth_header_name=preset_dict["auth_header_name"],
+                                        auth_secret_enc=resolved_key_enc,
+                                        trust_level="TRUSTED_GUIDANCE",
+                                        cache_mode="live",
+                                        operations_json=json.dumps(preset_dict["operations"], ensure_ascii=False),
+                                        access_selector_json=json.dumps(preset_dict["access_selector"], ensure_ascii=False),
+                                        timeout_seconds=float(preset_dict["timeout_seconds"]),
+                                        max_concurrency=int(preset_dict["max_concurrency"]),
+                                        quota_per_min=int(preset_dict["quota_per_min"]),
+                                        max_calls_per_sim_hour=int(preset_dict["max_calls_per_sim_hour"]),
+                                        max_response_bytes=int(preset_dict["max_response_bytes"]),
+                                        enabled=bool(preset_dict["enabled"]),
+                                        updated_at=_utcnow_iso(),
+                                    )
+                                )
+
+            # 5b. urban_sim_connectors
+            if "urban_sim_connectors" in effective_scopes:
+                inc_conns: list[dict[str, Any]] = _read_pkg_json(
+                    pkg, "data/urban_sim_connectors.json", []
+                )
+                if slug_filter is not None:
+                    inc_conns = [c for c in inc_conns if c.get("project_slug") in slug_filter]
+
+                for ic in inc_conns:
+                    pslug = str(ic.get("project_slug") or "")
+                    tpid = _resolve_target_project_id(pslug, str(ic.get("project_id") or ""))
+                    if not tpid:
+                        warnings.append(
+                            f"Bỏ qua Connector '{ic.get('connector_key')}' do không tìm thấy dự án '{pslug}' trên đích."
+                        )
+                        continue
+                    ckey = str(ic.get("connector_key") or "").strip()
+                    if not ckey:
+                        continue
+                    existing_c = session.exec(
+                        select(UrbanSimConnector).where(
+                            UrbanSimConnector.project_id == tpid,
+                            UrbanSimConnector.connector_key == ckey,
+                        )
+                    ).first()
+                    skey = str(ic.get("secret_ref_key") or _secret_key_connector(pslug, ckey))
+                    resolved_sec_enc = _resolve_secret_enc(
+                        skey,
+                        existing_c.auth_secret_enc if existing_c else None,
+                    )
+                    if existing_c is not None:
+                        existing_c.name = str(ic.get("name") or ckey)
+                        existing_c.description = str(ic.get("description") or "")
+                        existing_c.connector_type = str(ic.get("connector_type") or "REST")
+                        existing_c.preset_id = ic.get("preset_id")
+                        existing_c.base_url = str(ic.get("base_url") or "")
+                        existing_c.allowed_hosts_json = str(ic.get("allowed_hosts_json") or "[]")
+                        existing_c.auth_type = str(ic.get("auth_type") or "NONE")
+                        existing_c.auth_header_name = str(ic.get("auth_header_name") or "X-API-KEY")
+                        existing_c.auth_secret_enc = resolved_sec_enc
+                        existing_c.trust_level = str(ic.get("trust_level") or "UNTRUSTED")
+                        existing_c.cache_mode = str(ic.get("cache_mode") or "live")
+                        existing_c.operations_json = str(ic.get("operations_json") or "[]")
+                        existing_c.access_selector_json = str(ic.get("access_selector_json") or "{}")
+                        existing_c.mcp_manifest_hash = ic.get("mcp_manifest_hash")
+                        existing_c.feed_config_json = ic.get("feed_config_json")
+                        existing_c.timeout_seconds = float(ic.get("timeout_seconds") or 30.0)
+                        existing_c.max_concurrency = int(ic.get("max_concurrency") or 3)
+                        existing_c.quota_per_min = int(ic.get("quota_per_min") or 25)
+                        existing_c.max_calls_per_sim_hour = int(ic.get("max_calls_per_sim_hour") or 12)
+                        existing_c.max_response_bytes = int(ic.get("max_response_bytes") or 2_097_152)
+                        existing_c.enabled = bool(ic.get("enabled", True))
+                        existing_c.updated_at = _utcnow_iso()
+                        session.add(existing_c)
+                        applied_counts["urban_sim_connectors"]["updated"] += 1
+                    else:
+                        session.add(
+                            UrbanSimConnector(
+                                id=f"conn_{uuid.uuid4().hex[:12]}",
+                                project_id=tpid,
+                                connector_key=ckey,
+                                name=str(ic.get("name") or ckey),
+                                description=str(ic.get("description") or ""),
+                                connector_type=str(ic.get("connector_type") or "REST"),
+                                preset_id=ic.get("preset_id"),
+                                base_url=str(ic.get("base_url") or ""),
+                                allowed_hosts_json=str(ic.get("allowed_hosts_json") or "[]"),
+                                auth_type=str(ic.get("auth_type") or "NONE"),
+                                auth_header_name=str(ic.get("auth_header_name") or "X-API-KEY"),
+                                auth_secret_enc=resolved_sec_enc,
+                                trust_level=str(ic.get("trust_level") or "UNTRUSTED"),
+                                cache_mode=str(ic.get("cache_mode") or "live"),
+                                operations_json=str(ic.get("operations_json") or "[]"),
+                                access_selector_json=str(ic.get("access_selector_json") or "{}"),
+                                mcp_manifest_hash=ic.get("mcp_manifest_hash"),
+                                feed_config_json=ic.get("feed_config_json"),
+                                timeout_seconds=float(ic.get("timeout_seconds") or 30.0),
+                                max_concurrency=int(ic.get("max_concurrency") or 3),
+                                quota_per_min=int(ic.get("quota_per_min") or 25),
+                                max_calls_per_sim_hour=int(ic.get("max_calls_per_sim_hour") or 12),
+                                max_response_bytes=int(ic.get("max_response_bytes") or 2_097_152),
+                                enabled=bool(ic.get("enabled", True)),
+                                created_at=str(ic.get("created_at") or _utcnow_iso()),
+                                updated_at=_utcnow_iso(),
+                            )
+                        )
+                        applied_counts["urban_sim_connectors"]["created"] += 1
+
+            # 5c. urban_sim_world_events
+            if "urban_sim_world_events" in effective_scopes:
+                inc_we = _read_pkg_json(pkg, "data/urban_sim_world_events.json", {})
+                if isinstance(inc_we, dict):
+                    for it in (inc_we.get("templates") or []):
+                        if not isinstance(it, dict):
+                            continue
+                        pslug = str(it.get("project_slug") or "")
+                        if slug_filter is not None and pslug not in slug_filter:
+                            continue
+                        tpid = _resolve_target_project_id(pslug, str(it.get("project_id") or ""))
+                        tkey = str(it.get("template_key") or "").strip()
+                        if not tpid or not tkey:
+                            continue
+                        ex_t = session.exec(
+                            select(UrbanSimEventTemplate).where(
+                                UrbanSimEventTemplate.project_id == tpid,
+                                UrbanSimEventTemplate.template_key == tkey,
+                            )
+                        ).first()
+                        if ex_t is not None:
+                            ex_t.name = str(it.get("name") or tkey)
+                            ex_t.category = str(it.get("category") or "hazard")
+                            ex_t.description = str(it.get("description") or "")
+                            ex_t.severity_default = float(it.get("severity_default") or 0.7)
+                            ex_t.phases_json = str(it.get("phases_json") or "[]")
+                            ex_t.updated_at = _utcnow_iso()
+                            session.add(ex_t)
+                            applied_counts["urban_sim_world_events"]["updated"] += 1
+                        else:
+                            session.add(
+                                UrbanSimEventTemplate(
+                                    project_id=tpid,
+                                    template_key=tkey,
+                                    name=str(it.get("name") or tkey),
+                                    category=str(it.get("category") or "hazard"),
+                                    description=str(it.get("description") or ""),
+                                    severity_default=float(it.get("severity_default") or 0.7),
+                                    phases_json=str(it.get("phases_json") or "[]"),
+                                    is_builtin=bool(it.get("is_builtin", False)),
+                                )
+                            )
+                            applied_counts["urban_sim_world_events"]["created"] += 1
+                    for isch in (inc_we.get("schedules") or []):
+                        if not isinstance(isch, dict):
+                            continue
+                        pslug = str(isch.get("project_slug") or "")
+                        if slug_filter is not None and pslug not in slug_filter:
+                            continue
+                        tpid = _resolve_target_project_id(pslug, str(isch.get("project_id") or ""))
+                        if not tpid:
+                            continue
+                        sch_name = str(isch.get("name") or isch.get("template_key") or "").strip()
+                        ex_s = session.exec(
+                            select(UrbanSimEventSchedule).where(
+                                UrbanSimEventSchedule.project_id == tpid,
+                                UrbanSimEventSchedule.name == sch_name,
+                            )
+                        ).first()
+                        if ex_s is None:
+                            session.add(
+                                UrbanSimEventSchedule(
+                                    project_id=tpid,
+                                    template_key=str(isch.get("template_key") or ""),
+                                    name=sch_name,
+                                    trigger_mode=str(isch.get("trigger_mode") or "SCHEDULED"),
+                                    start_offset_minutes=int(isch.get("start_offset_minutes") or 30),
+                                    poisson_rate_per_day=float(isch.get("poisson_rate_per_day") or 0.0),
+                                    target_zones_json=str(isch.get("target_zones_json") or "[]"),
+                                    target_checkpoints_json=str(isch.get("target_checkpoints_json") or "[]"),
+                                    severity_override=isch.get("severity_override"),
+                                    enabled=bool(isch.get("enabled", True)),
+                                )
+                            )
+                            applied_counts["urban_sim_world_events"]["created"] += 1
 
             # 6. platform_maps
             if "platform_maps" in effective_scopes:

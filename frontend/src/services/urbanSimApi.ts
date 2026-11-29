@@ -20,6 +20,11 @@ export interface UrbanSimRun {
     total_tokens: number;
     total_cost_usd: number;
     error_message: string | null;
+    experiment_batch_id?: string | null;
+    variant_key?: string | null;
+    run_seed?: number | null;
+    reproducibility_label?: string | null;
+    canonical_events_hash?: string | null;
     started_at: string | null;
     paused_at: string | null;
     ended_at: string | null;
@@ -40,12 +45,35 @@ export interface UrbanSimProjectStats {
     atlas_verified_at: string | null;
 }
 
+export type WebAppPresetKey = "generic_web_app" | "demego_qltn_pilot" | "no_web_app";
+
+export interface WebAppProfile {
+    preset_key: WebAppPresetKey;
+    enabled: boolean;
+    app_name: string;
+    default_url: string;
+    allowed_hosts: string[];
+    auth_strategy: "FORM_LOGIN" | "NONE" | "STORAGE_STATE";
+    discovery_mode: "AUTO_FORM" | "CUSTOM_SELECTORS";
+    login_path_markers: string[];
+    username_selectors: string[];
+    password_selectors: string[];
+    submit_selectors: string[];
+    overlay_dismiss_selectors: string[];
+    guardrail_mode: "READ_ONLY" | "SAFE_WRITE" | "FULL_RBAC";
+    record_prefix: string;
+    blocked_keywords: string[];
+    locale: string;
+    hover_reset_xy?: [number, number] | null;
+}
+
 export interface UrbanSimProjectSummary {
     id: string;
     slug: string;
     name: string;
     description: string;
     default_portal_url: string;
+    web_app_profile?: WebAppProfile;
     router_type: "react" | "codegen";
     num_steps: number;
     tick_seconds: number;
@@ -66,6 +94,11 @@ export interface UrbanSimProjectSummary {
     enable_sociological_debrief?: boolean;
     enable_competency_prepost_quiz?: boolean;
     competency_rubric_json?: string | null;
+    map_width_m?: number;
+    map_width_m_is_default?: boolean;
+    adaptive_tick_enabled?: boolean;
+    sim_days?: number;
+    enable_emergency_skills?: boolean;
     stats: UrbanSimProjectStats;
     latest_run: UrbanSimRun | null;
     created_at: string;
@@ -82,6 +115,69 @@ export interface PersonaProfileTraits {
     background_story?: string;
 }
 
+export interface PersonaPsychConfig {
+    schema_version?: number;
+    big_five: {
+        openness: number;
+        conscientiousness: number;
+        extraversion: number;
+        agreeableness: number;
+        neuroticism: number;
+    };
+    capabilities: {
+        digital_literacy: number;
+        reading_literacy: number;
+        language_proficiency: number;
+        trust_in_bql: number;
+        risk_perception: number;
+    };
+    info_channels: string[];
+    provenance?: Record<string, "MANUAL" | "SAMPLED">;
+    sample_seed?: number | null;
+    calibration_label?: string;
+}
+
+export interface PersonaSocialRelationship {
+    target_agent_id: number;
+    relation: string;
+    strength?: number;
+}
+
+export interface PersonaDependentItem {
+    name: string;
+    relation: string;
+    age?: number | null;
+}
+
+export interface PersonaWalletConfig {
+    balance_vnd?: number;
+    credit_limit_vnd?: number;
+    monthly_income_vnd?: number;
+    daily_expense_vnd?: number;
+}
+
+export interface PersonaSocialHouseholdConfig {
+    household_id?: string;
+    household_role?: "HEAD" | "MEMBER" | "DEPENDENT" | string;
+    dependents?: PersonaDependentItem[];
+    wallet?: PersonaWalletConfig;
+    relationships?: PersonaSocialRelationship[];
+}
+
+export type LifeState = "ACTIVE" | "SICK" | "INJURED" | "HOSPITALIZED" | "INCAPACITATED";
+
+export interface HumanStateSnapshot {
+    energy: number;
+    hunger: number;
+    health: number;
+    stress: number;
+    mood: number;
+    fatigue: number;
+    social_need: number;
+    life_state: LifeState;
+    life_state_reason?: string;
+}
+
 export interface UrbanSimSkillOption {
     skill_id: string;
     name: string;
@@ -90,6 +186,7 @@ export interface UrbanSimSkillOption {
     source_label: string;
     requires_software_access: boolean;
     recommended_group: "BQL" | "RESIDENT" | "ALL" | string;
+    applies_to?: Record<string, unknown> | null;
 }
 
 export interface UrbanSimPersona {
@@ -111,6 +208,8 @@ export interface UrbanSimPersona {
     default_activated_skill_ids?: string[] | null;
     disabled_skill_ids?: string[] | null;
     profile_traits?: PersonaProfileTraits;
+    persona_psych?: PersonaPsychConfig | null;
+    social_household?: PersonaSocialHouseholdConfig | null;
     portal_url: string | null;
     login_username: string | null;
     has_password: boolean;
@@ -139,6 +238,119 @@ export interface UrbanSimAtlasConfig {
     last_verified_project_name: string | null;
     last_verified_scopes: string[];
     updated_at: string | null;
+}
+
+export type ConnectorType = "REST" | "MCP" | "FEED" | "ATLAS_PRESET";
+export type AuthType = "NONE" | "API_KEY_HEADER" | "BEARER" | "BASIC";
+export type TrustLevel = "TRUSTED_GUIDANCE" | "UNTRUSTED";
+export type CacheMode = "live" | "record" | "replay" | "frozen";
+
+export interface ConnectorOperationSpec {
+    op_name: string;
+    method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
+    path_template: string;
+    mode: "READ" | "WRITE";
+    description?: string;
+    headers_template?: Record<string, string>;
+    query_template?: Record<string, string>;
+    body_template?: unknown;
+    response_mapping?: Record<string, string>;
+    required_fields?: string[];
+    translator_mode?: "NONE" | "TEMPLATE" | "LLM";
+    translator_template?: string;
+    async_dispatch_after_sec?: number;
+    attach_screenshot_support?: boolean;
+    wallet_amount_field?: string | null;
+}
+
+export interface ConnectorAccessSelector {
+    group_types?: string[];
+    role_codes?: string[];
+    software_access_only?: boolean;
+    agent_ids?: number[];
+    write_allowlist_agent_ids?: number[];
+    write_max_per_sim_hour?: number;
+}
+
+export interface ConnectorFeedConfig {
+    mode: "snapshot" | "historical_series" | "live";
+    snapshot_data?: Record<string, unknown> | unknown[] | null;
+    historical_series?: Array<Record<string, unknown>>;
+    poll_interval_sim_minutes?: number;
+    info_channels?: string[];
+    source_label?: string;
+}
+
+export interface UrbanSimConnector {
+    id: string;
+    project_id: string;
+    connector_key: string;
+    name: string;
+    description: string;
+    connector_type: ConnectorType;
+    preset_id?: string | null;
+    base_url: string;
+    allowed_hosts: string[];
+    auth_type: AuthType;
+    auth_header_name: string;
+    has_secret: boolean;
+    secret_masked: string;
+    trust_level: TrustLevel;
+    cache_mode: CacheMode;
+    operations: ConnectorOperationSpec[];
+    access_selector: ConnectorAccessSelector;
+    mcp_manifest_hash?: string | null;
+    feed_config?: ConnectorFeedConfig | null;
+    timeout_seconds: number;
+    max_concurrency: number;
+    quota_per_min: number;
+    max_calls_per_sim_hour: number;
+    max_response_bytes: number;
+    enabled: boolean;
+    created_at?: string;
+    updated_at?: string;
+}
+
+export interface ConnectorPresetItem {
+    preset_id: string;
+    connector_key: string;
+    name: string;
+    description: string;
+    connector_type: ConnectorType;
+    base_url: string;
+    allowed_hosts: string[];
+    auth_type: AuthType;
+    auth_header_name: string;
+    trust_level: TrustLevel;
+    cache_mode: CacheMode;
+    operations: ConnectorOperationSpec[];
+    access_selector: ConnectorAccessSelector;
+    feed_config?: ConnectorFeedConfig | null;
+    timeout_seconds: number;
+    max_concurrency: number;
+    quota_per_min: number;
+    max_calls_per_sim_hour: number;
+    max_response_bytes: number;
+}
+
+export interface ConnectorTestCallResponse {
+    success: boolean;
+    ok: boolean;
+    code?: string;
+    status_code?: number;
+    error?: string;
+    raw?: unknown;
+    mapped?: Record<string, unknown> | null;
+    mapping_error: boolean;
+    missing_fields: string[];
+    persona_voice?: string | null;
+    translator_invoked: boolean;
+    translator_mode_used?: string;
+    numeric_preserved: boolean;
+    fallback_used: boolean;
+    fallback_reason?: string | null;
+    as_of?: string;
+    redacted: boolean;
 }
 
 export type ZoneType =
@@ -202,9 +414,26 @@ export interface DigitalMapMeta {
     map_width?: number | null;
     map_height?: number | null;
     map_aspect_ratio: number;
+    map_width_m?: number;
+    map_width_m_is_default?: boolean;
     map_image_version: number;
     has_map_image: boolean;
     image_url?: string | null;
+}
+
+export interface MovementSegment {
+    polyline: Array<[number, number]>;
+    depart_sim?: string | null;
+    arrive_sim?: string | null;
+    eta_seconds?: number | null;
+    distance_m?: number | null;
+    speed_mps?: number | null;
+    purpose?: string | null;
+    destination_zone?: string | null;
+    destination_checkpoint_key?: string | null;
+    destination_checkpoint_name?: string | null;
+    in_transit?: boolean;
+    trapped?: boolean;
 }
 
 export interface AgentMovementTrailPoint {
@@ -361,6 +590,7 @@ export interface SimClockInfo {
     start_sim_time: string | null;
     end_sim_time: string | null;
     tick_seconds: number;
+    tick_mode?: string;
     elapsed_seconds?: number;
     tick_started_at?: string | null;
     estimated_tick_wall_seconds?: number | null;
@@ -391,6 +621,13 @@ export interface AgentStatusRow {
     current_checkpoint_name?: string | null;
     current_activity?: string;
     movement_status?: string;
+    life_state?: LifeState;
+    human_state?: HumanStateSnapshot | null;
+    household_id?: string | null;
+    dependents_count?: number;
+    wallet_balance_vnd?: number | null;
+    evacuation_status?: string | null;
+    active_segment?: MovementSegment | null;
     recent_trail?: AgentMovementTrailPoint[];
     current_url: string;
     web_actions_count: number;
@@ -442,10 +679,210 @@ export interface ZoneTopologyCard {
     open_incidents: UrbanIncident[];
 }
 
+export interface WorldZoneHazardInfo {
+    zone_key: string;
+    hazard_level: number;
+    health_loss_per_hour: number;
+    stress_gain_per_hour: number;
+    fatigue_gain_per_hour: number;
+    overlap_count: number;
+    overlap_capped: boolean;
+    block_zone: boolean;
+    close_checkpoints: boolean;
+    active_event_ids: string[];
+    active_event_names: string[];
+    sensory_cues?: string[];
+}
+
+export interface WorldEventsState {
+    active_events: Array<{
+        event_id: string;
+        template_key: string;
+        name: string;
+        current_phase?: string;
+        severity?: number;
+        target_zones?: string[];
+        target_checkpoints?: string[];
+    }>;
+    zone_hazards: Record<string, WorldZoneHazardInfo>;
+    blocked_zones: string[];
+    closed_checkpoints: string[];
+    official_warnings?: Array<{
+        warning_id: string;
+        issuer_agent_id: number;
+        target_zones: string[];
+        message: string;
+        issued_tick?: number;
+    }>;
+    overlap_capped_zones?: string[];
+    pending_commands?: EventInjectCommand[];
+    applied_commands?: EventInjectCommand[];
+}
+
+export interface EventPhaseSpec {
+    phase_name: string;
+    duration_minutes: number;
+    hazard_level: number;
+    health_loss_per_hour: number;
+    stress_gain_per_hour: number;
+    fatigue_gain_per_hour: number;
+    block_zone: boolean;
+    close_checkpoints: boolean;
+    sensory_cue?: string;
+}
+
+export interface UrbanSimEventTemplate {
+    id: string;
+    project_id: string;
+    template_key: string;
+    name: string;
+    category: string;
+    description: string;
+    severity_default: number;
+    phases: EventPhaseSpec[];
+    is_builtin: boolean;
+    created_at: string;
+    updated_at: string;
+}
+
+export interface UrbanSimEventSchedule {
+    id: string;
+    project_id: string;
+    template_key: string;
+    name: string;
+    trigger_mode: "SCHEDULED" | "POISSON" | "MANUAL_ONLY" | string;
+    start_offset_minutes: number;
+    poisson_rate_per_day: number;
+    target_zones: string[];
+    target_checkpoints: string[];
+    severity_override: number | null;
+    enabled: boolean;
+    created_at: string;
+    updated_at: string;
+}
+
+export interface EventDryRunResponse {
+    run_seed: number;
+    sim_days: number;
+    total_sim_minutes: number;
+    planned_events: Array<{
+        occurrence_id: string;
+        template_key: string;
+        name: string;
+        trigger_mode: string;
+        start_offset_minutes: number;
+        end_offset_minutes: number;
+        duration_minutes: number;
+        severity: number;
+        target_zones: string[];
+    }>;
+    overlap_warnings: Array<{
+        zone_key: string;
+        start_offset_minutes: number;
+        end_offset_minutes: number;
+        event_names: string[];
+        max_overlap_count: number;
+        raw_sum_health_loss_per_hour: number;
+        capped_health_loss_per_hour: number;
+        overlap_capped: boolean;
+    }>;
+}
+
+export interface EventInjectCommand {
+    command_id: string;
+    template_key: string;
+    target_zones: string[];
+    target_checkpoints: string[];
+    severity?: number | null;
+    note?: string;
+    status: "PENDING" | "APPLIED" | string;
+    applied_tick?: number | null;
+    applied_sim_time?: string | null;
+    created_at?: string;
+}
+
+export interface ExperimentVariantConfig {
+    variant_key: string;
+    label: string;
+    enable_emergency_skills: boolean;
+    disable_portal_env?: boolean | null;
+    connector_cache_mode_override?: "live" | "record" | "replay" | "frozen" | null;
+}
+
+export interface UrbanSimExperimentBatch {
+    id: string;
+    project_id: string;
+    name: string;
+    description: string;
+    status: "CREATED" | "RUNNING" | "COMPLETED" | "CANCELLED" | "FAILED" | string;
+    max_parallel_k: number;
+    effective_parallel_k: number;
+    admission_reason: string;
+    variants: ExperimentVariantConfig[];
+    seeds: number[];
+    reproducibility_mode: "STATISTICAL" | "REPLAY_STRICT" | string;
+    calibration_label: string;
+    disable_portal_env: boolean;
+    runs: UrbanSimRun[];
+    created_at: string;
+    updated_at: string;
+    started_at: string | null;
+    ended_at: string | null;
+}
+
+export interface MetricCi95Summary {
+    n: number;
+    mean: number | null;
+    median: number | null;
+    std: number | null;
+    se: number | null;
+    ci95_low: number | null;
+    ci95_high: number | null;
+}
+
+export interface BatchStatisticalReport {
+    batch_id: string;
+    project_id: string;
+    name: string;
+    status: string;
+    reproducibility_mode: string;
+    effective_parallel_k: number;
+    admission_reason: string;
+    calibration_disclaimer: string;
+    is_calibrated_against_real_data: boolean;
+    reproducibility_summary: Record<string, number>;
+    variants: Array<{
+        variant_key: string;
+        label: string;
+        enable_emergency_skills: boolean;
+        runs_count: number;
+        completed_count: number;
+        metrics: Record<string, MetricCi95Summary>;
+    }>;
+    comparisons: Array<{
+        baseline_variant: string;
+        treatment_variant: string;
+        metrics: Record<
+            string,
+            {
+                baseline_mean: number;
+                treatment_mean: number;
+                delta_mean: number;
+                ci95_diff_low: number;
+                ci95_diff_high: number;
+                cohens_d: number;
+            }
+        >;
+    }>;
+    runs: Array<Record<string, unknown>>;
+}
+
 export interface UrbanSimRunState {
     project: {
         id: string;
         name: string;
+        web_app_name?: string;
+        web_app_enabled?: boolean;
         has_zone_map_image: boolean;
         has_digital_map?: boolean;
         max_cost_usd_per_run: number;
@@ -454,13 +891,19 @@ export interface UrbanSimRunState {
     run: UrbanSimRun;
     sim_clock?: SimClockInfo;
     cost: LlmCostStats;
-    stream_counts: {
-        COMM: number;
-        WEB: number;
-        ATLAS: number;
-        INCIDENT: number;
-    };
+    stream_counts: Record<string, number>;
     latest_seq: number;
+    delta_mode?: boolean;
+    delta_since_seq?: number | null;
+    env_states?: Record<string, Record<string, unknown>>;
+    social_summary?: {
+        total_information_items: number;
+        total_group_posts: number;
+        total_direct_social_messages: number;
+        total_households: number;
+        evacuating_households: number;
+    };
+    world_events?: WorldEventsState;
     zones: ZoneTopologyCard[];
     checkpoints?: UrbanSimCheckpoint[];
     recent_movements?: RecentMovementEvent[];
@@ -470,7 +913,7 @@ export interface UrbanSimRunState {
 
 export interface UrbanEventItem {
     seq: number;
-    stream: "COMM" | "WEB" | "ATLAS" | "INCIDENT" | string;
+    stream: "COMM" | "WEB" | "ATLAS" | "INCIDENT" | "CHANNEL" | "WORLD" | "SOCIAL" | "HUMAN" | "SYSTEM" | string;
     agent_id: number | null;
     agent_name: string;
     role_title: string;
@@ -508,6 +951,77 @@ export interface PersonaTechnicalTool {
     ok: boolean;
     args: unknown;
     observation_preview: string;
+    outcome_status?: "ok" | "pending" | "warn" | "error";
+    outcome_summary_vi?: string;
+    ticket_ref?: PersonaTicketRef | null;
+}
+
+export interface PersonaTicketRef {
+    ticket_id?: string;
+    status?: string;
+    asked_step?: number | null;
+    reply_step?: number | null;
+    reply_seq?: number | null;
+    reply_ok?: boolean | null;
+}
+
+export interface PersonaTimelineEvent extends UrbanEventItem {
+    asked_step?: number | null;
+    asked_sim_time?: string | null;
+    arrived_after_step_finished?: boolean;
+    read_in_step?: number | null;
+}
+
+export interface PersonaCausalAction {
+    action: string;
+    label_vi: string;
+    ok: boolean;
+    outcome_status: "ok" | "pending" | "warn" | "error";
+    outcome_summary_vi: string;
+    ticket_ref?: PersonaTicketRef | null;
+    linked_events: PersonaTimelineEvent[];
+}
+
+export interface PersonaCausalTurn {
+    turn: number;
+    thought: string | null;
+    actions: PersonaCausalAction[];
+}
+
+export interface PersonaSupportVerificationEvent {
+    seq: number | null;
+    step_index: number;
+    ok: boolean;
+    action: string;
+    summary: string;
+}
+
+export interface PersonaSupportThread {
+    ticket_id: string;
+    bot_session_id: string;
+    asked_step: number | null;
+    asked_sim_time: string | null;
+    question: string;
+    pending_blocked_steps: number[];
+    reply_step: number | null;
+    reply_sim_time: string | null;
+    reply_seq: number | null;
+    reply_ok: boolean | null;
+    reply_arrived_after_step: boolean;
+    read_and_applied_step: number | null;
+    saved_to_notes: boolean;
+    qltn_verification_status:
+        | "VERIFIED_OK"
+        | "VERIFIED_FAILED"
+        | "NOT_ATTEMPTED"
+        | "BLOCKED_BY_CSKH_ERROR"
+        | "AWAITING_REPLY"
+        | string;
+    verification_step: number | null;
+    verification_events: PersonaSupportVerificationEvent[];
+    feedback_rated: boolean;
+    answer_preview: string;
+    error: string;
 }
 
 export interface PersonaTechnicalTurn {
@@ -530,14 +1044,17 @@ export interface PersonaTimelineStep {
     unread_messages: number | null;
     open_incidents_owned: number | null;
     step_summary: string;
+    step_summary_matches_first_episode?: boolean;
     end_reason: string;
     thoughts: string[];
     turn_thoughts?: PersonaTurnThought[];
     episodes: PersonaMemoryEpisode[];
     workspace_actions: PersonaWorkspaceAction[];
-    web_events: UrbanEventItem[];
-    atlas_events: UrbanEventItem[];
-    comm_events: UrbanEventItem[];
+    web_events: PersonaTimelineEvent[];
+    atlas_events: PersonaTimelineEvent[];
+    comm_events: PersonaTimelineEvent[];
+    causal_turns?: PersonaCausalTurn[];
+    post_step_events?: PersonaTimelineEvent[];
     related_incidents: UrbanIncident[];
     technical_turns: PersonaTechnicalTurn[];
     technical_turn_count: number;
@@ -560,6 +1077,7 @@ export interface PersonaTodoItem {
 }
 
 export interface PersonaTimelineResponse {
+    web_app_name?: string;
     agent: {
         agent_id: number;
         full_name: string;
@@ -578,11 +1096,13 @@ export interface PersonaTimelineResponse {
         loading_screenshots_count?: number;
         atlas_events_count: number;
         comm_events_count: number;
+        support_threads_count?: number;
         related_incidents_count: number;
         notes_count: number;
         todos_count: number;
     };
     steps: PersonaTimelineStep[];
+    support_threads?: PersonaSupportThread[];
     memory_md: string;
     todos: PersonaTodoItem[];
     notes: PersonaNoteFile[];
@@ -973,6 +1493,175 @@ export interface LlmConfigListItem {
     }>;
 }
 
+export interface PlaybackMapMeta {
+    has_digital_map: boolean;
+    has_map_image: boolean;
+    image_url: string | null;
+    map_aspect_ratio: number;
+    map_width_m: number;
+}
+
+export interface PlaybackZoneItem {
+    id?: string;
+    zone_key: string;
+    name: string;
+    zone_type: string;
+    center_x_pct?: number | null;
+    center_y_pct?: number | null;
+    polygon_points?: PolygonPoint[] | null;
+    fill_color?: string | null;
+}
+
+export interface PlaybackAgentMeta {
+    agent_id: number;
+    full_name: string;
+    role_code: string;
+    role_title: string;
+    group_type: "BQL" | "RESIDENT" | string;
+    avatar_icon: string;
+    home_zone: string;
+    home_x_pct: number;
+    home_y_pct: number;
+}
+
+export interface PlaybackTickAgentState {
+    zone: string;
+    x_pct: number;
+    y_pct: number;
+    checkpoint_key: string;
+    activity: string;
+    unread_messages: number;
+    open_incidents_owned: number;
+    energy: number | null;
+    stress: number | null;
+    health: number | null;
+    fatigue: number | null;
+    mood: number | null;
+    life_state: LifeState | string;
+}
+
+export interface PlaybackTickEnvMetrics {
+    total_messages: number;
+    total_incidents: number;
+    open_incidents: number;
+    resolved_incidents: number;
+}
+
+export interface PlaybackTickActiveEvent {
+    event_id: string;
+    template_key: string;
+    name: string;
+    current_phase?: string;
+    target_zones: string[];
+}
+
+export interface PlaybackTick {
+    step_index: number;
+    t_ms: number;
+    next_t_ms: number;
+    duration_ms: number;
+    env_metrics: PlaybackTickEnvMetrics;
+    zone_hazards: Record<string, WorldZoneHazardInfo>;
+    blocked_zones: string[];
+    closed_checkpoints: string[];
+    active_events: PlaybackTickActiveEvent[];
+    agents: Record<string, PlaybackTickAgentState>;
+}
+
+export interface PlaybackMovementSegment {
+    seq: number;
+    agent_id: number;
+    action: string;
+    from_zone: string;
+    to_zone: string;
+    checkpoint_key?: string | null;
+    checkpoint_name?: string | null;
+    icon_emoji?: string | null;
+    activity: string;
+    polyline: PolygonPoint[];
+    in_transit: boolean;
+    depart_ms: number;
+    arrive_ms: number;
+    paced_depart_ms: number;
+    paced_arrive_ms: number;
+}
+
+export interface PlaybackEventCue {
+    seq: number;
+    stream: string;
+    action: string;
+    agent_id: number | null;
+    agent_name: string;
+    recipient_id: number | null;
+    recipient_name: string | null;
+    zone_key: string | null;
+    ok: boolean;
+    summary: string;
+    url: string | null;
+    error_code: string | null;
+    ticket_id: string | null;
+    incident_id: string | null;
+    screenshot_url: string | null;
+    screenshot_status: "READY" | "LOADING_TIMEOUT" | "LOADING_SPLASH_SUSPECTED" | "MISSING" | "BLOCKED_UNSAFE" | string | null;
+    sim_epoch_ms: number;
+    paced_epoch_ms: number;
+}
+
+export interface PlaybackHotspot {
+    seq: number;
+    kind: string;
+    label: string;
+    sim_epoch_ms: number;
+    paced_epoch_ms: number;
+}
+
+export interface PlaybackInterval {
+    start_ms: number;
+    end_ms: number;
+}
+
+export interface RunPlaybackStats {
+    total_ticks: number;
+    total_movements: number;
+    total_events_count: number;
+    returned_events_count: number;
+    truncated_events: boolean;
+    total_screenshots: number;
+}
+
+export interface RunPlaybackMeta {
+    project_id: string;
+    project_name: string;
+    run_id: string;
+    run_status: string;
+    step_count: number;
+    total_steps: number;
+    tick_seconds: number;
+    tz_offset_minutes: number;
+    start_ms: number;
+    end_ms: number;
+    web_app_enabled: boolean;
+    web_app_name: string;
+    stats: RunPlaybackStats;
+}
+
+export interface RunPlaybackPayload {
+    success?: boolean;
+    meta: RunPlaybackMeta;
+    map: PlaybackMapMeta;
+    zones: PlaybackZoneItem[];
+    checkpoints: UrbanSimCheckpoint[];
+    agents: PlaybackAgentMeta[];
+    ticks: PlaybackTick[];
+    movement_segments: PlaybackMovementSegment[];
+    event_cues: PlaybackEventCue[];
+    hotspots: PlaybackHotspot[];
+    active_intervals: {
+        raw: PlaybackInterval[];
+        paced: PlaybackInterval[];
+    };
+}
+
 export const urbanSimApi = {
     listLlmConfigs: async (): Promise<LlmConfigListItem[]> => {
         const res = await requestJson<{ data?: LlmConfigListItem[] }>("/api/llm-configs");
@@ -982,7 +1671,38 @@ export const urbanSimApi = {
         const res = await requestJson<{ items: UrbanSimProjectSummary[] }>(`${API_BASE}/projects`);
         return res.items || [];
     },
-    createProject: async (payload: Partial<UrbanSimProjectSummary> & { slug: string; name: string; seed_mulberrylane_template?: boolean }): Promise<UrbanSimProjectSummary> => {
+    listWebAppPresets: async (): Promise<Record<WebAppPresetKey, WebAppProfile>> => {
+        const res = await requestJson<{ presets: Record<WebAppPresetKey, WebAppProfile> }>(
+            `${API_BASE}/projects/web-app-presets`
+        );
+        return res.presets;
+    },
+    getWebAppProfile: async (projectId: string): Promise<WebAppProfile> => {
+        const res = await requestJson<{ web_app_profile: WebAppProfile }>(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/web-app-profile`
+        );
+        return res.web_app_profile;
+    },
+    updateWebAppProfile: async (
+        projectId: string,
+        payload: Partial<WebAppProfile>
+    ): Promise<{ web_app_profile: WebAppProfile; project: UrbanSimProjectSummary }> => {
+        return requestJson<{ web_app_profile: WebAppProfile; project: UrbanSimProjectSummary }>(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/web-app-profile`,
+            {
+                method: "PUT",
+                body: JSON.stringify(payload),
+            }
+        );
+    },
+    createProject: async (
+        payload: Partial<UrbanSimProjectSummary> & {
+            slug: string;
+            name: string;
+            web_app_preset?: WebAppPresetKey;
+            seed_mulberrylane_template?: boolean;
+        }
+    ): Promise<UrbanSimProjectSummary> => {
         const res = await requestJson<{ project: UrbanSimProjectSummary }>(`${API_BASE}/projects`, {
             method: "POST",
             body: JSON.stringify(payload),
@@ -1025,6 +1745,21 @@ export const urbanSimApi = {
     deletePersona: async (projectId: string, personaId: string): Promise<void> => {
         await requestJson(`${API_BASE}/projects/${encodeURIComponent(projectId)}/personas/${encodeURIComponent(personaId)}`, {
             method: "DELETE",
+        });
+    },
+    samplePersonasPsych: async (
+        projectId: string,
+        payload: { seed: number; overwrite_manual?: boolean; persona_ids?: string[] }
+    ): Promise<{
+        seed: number;
+        overwrite_manual: boolean;
+        sampled_count: number;
+        population_hash: string;
+        personas: UrbanSimPersona[];
+    }> => {
+        return requestJson(`${API_BASE}/projects/${encodeURIComponent(projectId)}/personas/sample-psych`, {
+            method: "POST",
+            body: JSON.stringify(payload),
         });
     },
     getAtlasConfig: async (projectId: string): Promise<UrbanSimAtlasConfig> => {
@@ -1391,8 +2126,9 @@ export const urbanSimApi = {
             method: "DELETE",
         });
     },
-    getRunState: async (projectId: string, runId: string): Promise<UrbanSimRunState> => {
-        return requestJson<UrbanSimRunState>(`${API_BASE}/projects/${encodeURIComponent(projectId)}/runs/${encodeURIComponent(runId)}/state`);
+    getRunState: async (projectId: string, runId: string, sinceSeq?: number): Promise<UrbanSimRunState> => {
+        const qs = sinceSeq !== undefined ? `?since_seq=${encodeURIComponent(String(sinceSeq))}` : "";
+        return requestJson<UrbanSimRunState>(`${API_BASE}/projects/${encodeURIComponent(projectId)}/runs/${encodeURIComponent(runId)}/state${qs}`);
     },
     getRunEvents: async (
         projectId: string,
@@ -1537,6 +2273,253 @@ export const urbanSimApi = {
         return requestJson<{ created: boolean; persona: UrbanSimPersona }>(
             `${API_BASE}/projects/${encodeURIComponent(projectId)}/sync-accounting-persona`,
             { method: "POST" }
+        );
+    },
+    listConnectorPresets: async (projectId: string): Promise<ConnectorPresetItem[]> => {
+        const res = await requestJson<{ presets: ConnectorPresetItem[] }>(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/connectors/presets`
+        );
+        return res.presets || [];
+    },
+    listConnectors: async (projectId: string): Promise<UrbanSimConnector[]> => {
+        const res = await requestJson<{ items: UrbanSimConnector[] }>(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/connectors`
+        );
+        return res.items || [];
+    },
+    createConnector: async (
+        projectId: string,
+        payload: Record<string, unknown>
+    ): Promise<UrbanSimConnector> => {
+        const res = await requestJson<{ connector: UrbanSimConnector }>(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/connectors`,
+            { method: "POST", body: JSON.stringify(payload) }
+        );
+        return res.connector;
+    },
+    updateConnector: async (
+        projectId: string,
+        connectorId: string,
+        payload: Record<string, unknown>
+    ): Promise<UrbanSimConnector> => {
+        const res = await requestJson<{ connector: UrbanSimConnector }>(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/connectors/${encodeURIComponent(connectorId)}`,
+            { method: "PATCH", body: JSON.stringify(payload) }
+        );
+        return res.connector;
+    },
+    deleteConnector: async (projectId: string, connectorId: string): Promise<void> => {
+        await requestJson(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/connectors/${encodeURIComponent(connectorId)}`,
+            { method: "DELETE" }
+        );
+    },
+    migrateAtlasToConnector: async (projectId: string): Promise<UrbanSimConnector> => {
+        const res = await requestJson<{ connector: UrbanSimConnector }>(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/connectors/migrate-atlas`,
+            { method: "POST" }
+        );
+        return res.connector;
+    },
+    testCallConnector: async (
+        projectId: string,
+        connectorId: string,
+        payload: {
+            operation_name?: string;
+            args?: Record<string, unknown>;
+            persona_profile?: Record<string, unknown>;
+            mock_raw_response?: unknown;
+            sim_time_iso?: string;
+        }
+    ): Promise<ConnectorTestCallResponse> => {
+        return requestJson<ConnectorTestCallResponse>(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/connectors/${encodeURIComponent(connectorId)}/test-call`,
+            { method: "POST", body: JSON.stringify(payload) }
+        );
+    },
+    listEventTemplates: async (projectId: string): Promise<UrbanSimEventTemplate[]> => {
+        const res = await requestJson<{ templates: UrbanSimEventTemplate[] }>(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/event-templates`
+        );
+        return res.templates || [];
+    },
+    createEventTemplate: async (
+        projectId: string,
+        payload: Record<string, unknown>
+    ): Promise<UrbanSimEventTemplate> => {
+        const res = await requestJson<{ template: UrbanSimEventTemplate }>(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/event-templates`,
+            { method: "POST", body: JSON.stringify(payload) }
+        );
+        return res.template;
+    },
+    updateEventTemplate: async (
+        projectId: string,
+        templateId: string,
+        payload: Record<string, unknown>
+    ): Promise<UrbanSimEventTemplate> => {
+        const res = await requestJson<{ template: UrbanSimEventTemplate }>(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/event-templates/${encodeURIComponent(templateId)}`,
+            { method: "PUT", body: JSON.stringify(payload) }
+        );
+        return res.template;
+    },
+    deleteEventTemplate: async (projectId: string, templateId: string): Promise<void> => {
+        await requestJson(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/event-templates/${encodeURIComponent(templateId)}`,
+            { method: "DELETE" }
+        );
+    },
+    listEventSchedules: async (projectId: string): Promise<UrbanSimEventSchedule[]> => {
+        const res = await requestJson<{ schedules: UrbanSimEventSchedule[] }>(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/event-schedules`
+        );
+        return res.schedules || [];
+    },
+    createEventSchedule: async (
+        projectId: string,
+        payload: Record<string, unknown>
+    ): Promise<UrbanSimEventSchedule> => {
+        const res = await requestJson<{ schedule: UrbanSimEventSchedule }>(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/event-schedules`,
+            { method: "POST", body: JSON.stringify(payload) }
+        );
+        return res.schedule;
+    },
+    updateEventSchedule: async (
+        projectId: string,
+        scheduleId: string,
+        payload: Record<string, unknown>
+    ): Promise<UrbanSimEventSchedule> => {
+        const res = await requestJson<{ schedule: UrbanSimEventSchedule }>(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/event-schedules/${encodeURIComponent(scheduleId)}`,
+            { method: "PUT", body: JSON.stringify(payload) }
+        );
+        return res.schedule;
+    },
+    deleteEventSchedule: async (projectId: string, scheduleId: string): Promise<void> => {
+        await requestJson(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/event-schedules/${encodeURIComponent(scheduleId)}`,
+            { method: "DELETE" }
+        );
+    },
+    dryRunEventSchedules: async (
+        projectId: string,
+        payload: { run_seed?: number; sim_days?: number }
+    ): Promise<EventDryRunResponse> => {
+        return requestJson<EventDryRunResponse>(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/events/dry-run`,
+            { method: "POST", body: JSON.stringify(payload) }
+        );
+    },
+    injectWorldEvent: async (
+        projectId: string,
+        runId: string,
+        payload: {
+            command_id?: string;
+            template_key: string;
+            target_zones?: string[];
+            target_checkpoints?: string[];
+            severity?: number;
+            note?: string;
+        }
+    ): Promise<{ duplicate: boolean; command: EventInjectCommand }> => {
+        return requestJson<{ duplicate: boolean; command: EventInjectCommand }>(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/runs/${encodeURIComponent(runId)}/events/inject`,
+            { method: "POST", body: JSON.stringify(payload) }
+        );
+    },
+    listRunEventCommands: async (
+        projectId: string,
+        runId: string
+    ): Promise<EventInjectCommand[]> => {
+        const res = await requestJson<{ commands: EventInjectCommand[] }>(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/runs/${encodeURIComponent(runId)}/events/commands`
+        );
+        return res.commands || [];
+    },
+    getRunReproducibility: async (
+        projectId: string,
+        runId: string
+    ): Promise<{
+        run_id: string;
+        reproducible: boolean;
+        label: string;
+        reproducibility_mode: string;
+        reasons: string[];
+        canonical_events_hash: string;
+        event_count: number;
+    }> => {
+        return requestJson(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/runs/${encodeURIComponent(runId)}/reproducibility`
+        );
+    },
+    listExperimentBatches: async (projectId: string): Promise<UrbanSimExperimentBatch[]> => {
+        const res = await requestJson<{ batches: UrbanSimExperimentBatch[] }>(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/experiment-batches`
+        );
+        return res.batches || [];
+    },
+    createExperimentBatch: async (
+        projectId: string,
+        payload: {
+            name: string;
+            description?: string;
+            max_parallel_k?: number;
+            seeds?: number[];
+            variants: ExperimentVariantConfig[];
+            reproducibility_mode?: "STATISTICAL" | "REPLAY_STRICT";
+            disable_portal_env?: boolean;
+            portal_account_pools?: Array<Record<string, unknown>>;
+        }
+    ): Promise<{ admission: Record<string, unknown>; batch: UrbanSimExperimentBatch }> => {
+        return requestJson(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/experiment-batches`,
+            { method: "POST", body: JSON.stringify(payload) }
+        );
+    },
+    startExperimentBatch: async (
+        projectId: string,
+        batchId: string
+    ): Promise<UrbanSimExperimentBatch> => {
+        const res = await requestJson<{ batch: UrbanSimExperimentBatch }>(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/experiment-batches/${encodeURIComponent(batchId)}/start`,
+            { method: "POST" }
+        );
+        return res.batch;
+    },
+    cancelExperimentBatch: async (
+        projectId: string,
+        batchId: string
+    ): Promise<UrbanSimExperimentBatch> => {
+        const res = await requestJson<{ batch: UrbanSimExperimentBatch }>(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/experiment-batches/${encodeURIComponent(batchId)}/cancel`,
+            { method: "POST" }
+        );
+        return res.batch;
+    },
+    getExperimentBatchReport: async (
+        projectId: string,
+        batchId: string
+    ): Promise<BatchStatisticalReport> => {
+        const res = await requestJson<{ report: BatchStatisticalReport }>(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/experiment-batches/${encodeURIComponent(batchId)}/report`
+        );
+        return res.report;
+    },
+    getRunPlayback: async (
+        projectId: string,
+        runId: string,
+        options?: { max_events?: number; signal?: AbortSignal }
+    ): Promise<RunPlaybackPayload> => {
+        const params = new URLSearchParams();
+        if (options?.max_events !== undefined) {
+            params.set("max_events", String(options.max_events));
+        }
+        const qs = params.toString() ? `?${params.toString()}` : "";
+        return requestJson<RunPlaybackPayload>(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/runs/${encodeURIComponent(runId)}/playback${qs}`,
+            options?.signal ? { signal: options.signal } : {}
         );
     },
 };

@@ -565,20 +565,28 @@ class AgentMemoryStore:
         *,
         step_count: int,
         config: MemoryConsolidationConfig,
+        current_time: datetime | None = None,
     ) -> tuple[bool, str]:
-        """判断是否应刷新 MEMORY.md。
-
-        :param new_episodes: 新追加的 episode 记录。
-        :param step_count: 当前 agent 步数。
-        :param config: 合并触发配置。
-        :returns: ``(should_consolidate, reason)`` 二元组。
-        """
+        """判断是否应刷新 MEMORY.md（含跨天/夜间睡前合并触发）。"""
         self.ensure()
         if not self.memory_md_path.exists():
             return True, "MEMORY.md missing"
         memory_text = self.memory_md_path.read_text(encoding="utf-8")
         if len(memory_text) > config.max_memory_chars:
             return True, "MEMORY.md exceeds context budget"
+        state = self.read_state()
+        if isinstance(current_time, datetime):
+            cur_date = current_time.date().isoformat()
+            prev_date = str(state.get("last_consolidated_date") or "").strip()
+            has_unconsolidated = any(
+                self.is_long_term_memory_candidate(item)
+                for item in self.unconsolidated()
+            )
+            if has_unconsolidated:
+                if prev_date and cur_date > prev_date:
+                    return True, f"day_rollover_consolidation ({prev_date}->{cur_date})"
+                if current_time.hour >= 22 and prev_date != cur_date:
+                    return True, f"day_rollover_consolidation (nightly {cur_date})"
         for item in new_episodes:
             item_type = str(item.get("type") or "").strip().lower()
             is_candidate = self.is_long_term_memory_candidate(item)
@@ -593,7 +601,6 @@ class AgentMemoryStore:
                 and item_type != "identity"
             ):
                 return True, "trigger episode type"
-        state = self.read_state()
         if int(state.get("pending_episode_count") or 0) >= config.pending_threshold:
             if any(
                 self.is_long_term_memory_candidate(item)

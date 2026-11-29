@@ -951,6 +951,32 @@ class LLMClient:
         effective_model = model or self.model_name
         request_kwargs = self._resolve_thinking_kwargs(thinking, kwargs)
         request_kwargs.pop("timeout", None)
+
+        replay_mode = os.getenv("AGENTSOCIETY_LLM_REPLAY_MODE", "off").strip().lower()
+        tape_path = os.getenv("AGENTSOCIETY_LLM_TAPE_PATH", "").strip()
+        replay_tape = None
+        replay_req_hash = ""
+        if replay_mode in {"record", "replay_strict"} and tape_path:
+            from agentsociety2.backend.services.urban_sim.reproducibility import (
+                LLMReplayTape,
+                compute_llm_request_hash,
+            )
+
+            replay_tape = LLMReplayTape(
+                tape_path,
+                run_dir=os.getenv("AGENTSOCIETY_RUN_DIR", "").strip() or None,
+            )
+            replay_req_hash = compute_llm_request_hash(
+                effective_model,
+                messages,
+                request_kwargs,
+            )
+            if replay_mode == "replay_strict":
+                recorded_payload = replay_tape.replay_next(replay_req_hash)
+                replayed = ModelResponse.model_validate(recorded_payload)
+                self._record_tokens(effective_model, replayed)
+                return replayed
+
         self._ensure_runtime()
         router = self._router
         sem = self._sem
@@ -1052,6 +1078,20 @@ class LLMClient:
                             effective_model,
                             self.api_type,
                         )
+                if replay_mode == "record" and replay_tape is not None and replay_req_hash:
+                    try:
+                        dumped = (
+                            response.model_dump()
+                            if hasattr(response, "model_dump")
+                            else dict(response)
+                        )
+                        replay_tape.record(
+                            request_hash=replay_req_hash,
+                            model=effective_model,
+                            response_payload=dumped,
+                        )
+                    except Exception:
+                        logger.debug("Failed to record LLM replay tape", exc_info=True)
                 return response
             except Exception as e:
                 latency_ms = (time.monotonic() - t0) * 1000

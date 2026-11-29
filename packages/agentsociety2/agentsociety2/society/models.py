@@ -3,7 +3,7 @@
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 __all__ = [
     "AgentConfig",
@@ -80,14 +80,55 @@ class InitConfig(BaseModel):
         gt=0,
         description="可选单次运行预算上限（USD），超出后在 tick 边界自动 Pause",
     )
+    agent_failure_policy: Literal["fail_fast", "degrade"] = Field(
+        "fail_fast",
+        description="单步 agent 异常策略：fail_fast（默认，立即抛错中断）或 degrade（记录 step_failed 并按阈值 auto-Pause）",
+    )
+    max_tick_failure_ratio: float = Field(
+        0.20,
+        gt=0.0,
+        le=1.0,
+        description="degrade 模式下单 tick 错误率超过此阈值时 auto-Pause",
+    )
+    consecutive_failure_ratio: float = Field(
+        0.10,
+        gt=0.0,
+        le=1.0,
+        description="degrade 模式下连续错误 tick 判定比例",
+    )
+    max_consecutive_degraded_ticks: int = Field(
+        3,
+        ge=1,
+        description="连续超过 consecutive_failure_ratio 的 tick 数达到此上限时 auto-Pause",
+    )
 
 
 class RunStep(BaseModel):
-    """运行指定步数的步骤"""
+    """运行指定步数或截止时间的步骤"""
 
     type: Literal["run"] = Field("run", description="步骤类型")
-    num_steps: int = Field(..., gt=0, description="运行的步数")
+    num_steps: int | None = Field(None, gt=0, description="运行的步数上限")
     tick: int = Field(1, gt=0, description="每步的时间间隔（秒）")
+    adaptive_tick: bool = Field(
+        False, description="是否启用自适应步长（白天/夜间睡眠/活跃事件）"
+    )
+    day_tick_seconds: int = Field(300, gt=0, description="白天常规步长（秒）")
+    night_tick_seconds: int = Field(1800, gt=0, description="夜间睡眠步长（秒）")
+    event_tick_seconds: int = Field(120, gt=0, description="事件/灾害活跃步长（秒）")
+    night_start_hour: int = Field(22, ge=0, le=23)
+    night_end_hour: int = Field(6, ge=0, le=23)
+    end_sim_time: datetime | None = Field(
+        None, description="可选结束仿真时间（用于自适应步长与 sim-time resume）"
+    )
+    max_steps: int | None = Field(
+        None, gt=0, description="自适应模式下最多步数保护上限"
+    )
+
+    @model_validator(mode="after")
+    def _validate_horizon(self) -> "RunStep":
+        if self.num_steps is None and self.end_sim_time is None:
+            raise ValueError("RunStep requires num_steps or end_sim_time")
+        return self
 
 
 class AskStep(BaseModel):

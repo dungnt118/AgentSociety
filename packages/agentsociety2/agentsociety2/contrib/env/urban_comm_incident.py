@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import math
+import random
 from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
@@ -15,6 +17,13 @@ from pydantic import BaseModel
 from agentsociety2.contrib.env._urban_events_sink import (
     append_urban_event,
     effective_caller_agent_id,
+)
+from agentsociety2.contrib.env.urban_spatial_engine import (
+    SpatialMovementEngine,
+    map_purpose_to_movement_status,
+)
+from agentsociety2.backend.services.urban_sim.routine_compiler import (
+    resolve_active_routine_slot,
 )
 from agentsociety2.env import EnvBase, tool
 from agentsociety2.storage import ColumnDef
@@ -41,6 +50,10 @@ class UrbanIncident(BaseModel):
 class UrbanCommAndIncidentEnv(EnvBase):
     """Môi trường giao tiếp nội bộ khu đô thị (Cư dân ↔ Lễ tân ↔ BQL) & quản lý sự vụ/vị trí Zone cấu hình động (không phụ thuộc bản đồ Bắc Kinh)."""
 
+    FASTPATH_ALLOWED_TOOLS: ClassVar[frozenset[str]] = frozenset(
+        {"move_to_zone", "move_to_checkpoint", "explore_curious_location"}
+    )
+
     _agent_state_columns: ClassVar[list[ColumnDef]] = [
         ColumnDef("current_zone", "TEXT"),
         ColumnDef("current_x_pct", "REAL"),
@@ -56,6 +69,7 @@ class UrbanCommAndIncidentEnv(EnvBase):
         ColumnDef("open_incidents", "INTEGER"),
         ColumnDef("resolved_incidents", "INTEGER"),
     ]
+    STEP_PHASE_ORDER = 20
 
     @classmethod
     def is_concurrency_safe(cls) -> bool:
@@ -67,7 +81,8 @@ class UrbanCommAndIncidentEnv(EnvBase):
 
     @classmethod
     def skill_dirs(cls) -> list:
-        return [Path(__file__).resolve().parent / "urban_sim_skills" / "resident"]
+        base = Path(__file__).resolve().parent / "urban_sim_skills"
+        return [base / "resident", base / "common"]
 
     def __init__(
         self,
@@ -79,6 +94,11 @@ class UrbanCommAndIncidentEnv(EnvBase):
         bql_agent_ids: list[int] | None = None,
         resident_agent_ids: list[int] | None = None,
         events_log_path: str | None = None,
+        map_width_m: float = 300.0,
+        map_aspect_ratio: float = 1.6,
+        tick_seconds: int = 300,
+        compiled_routines: dict[str, list[dict[str, Any]]] | dict[int, list[dict[str, Any]]] | None = None,
+        run_seed: int = 42,
     ):
         super().__init__()
         self._project_name = project_name
@@ -169,6 +189,23 @@ class UrbanCommAndIncidentEnv(EnvBase):
         self._last_move_event_seq: int = 0
         self._next_msg_id = 1
         self._next_inc_id = 1
+        self._tick_seconds_hint: int = max(30, int(tick_seconds or 300))
+        self._compiled_routines: dict[int, list[dict[str, Any]]] = {
+            int(k): list(v)
+            for k, v in (compiled_routines or {}).items()
+            if isinstance(v, list)
+        }
+        self._manual_moved_in_tick: set[int] = set()
+        self._curiosity_seed: int = int(run_seed or 42)
+        self._step_idx: int = 0
+        self._visited_checkpoints: dict[int, list[str]] = {}
+        self._spatial_engine = SpatialMovementEngine(
+            zones=self._zones,
+            checkpoints=self._checkpoints,
+            personas=self._personas,
+            map_width_m=float(map_width_m or 300.0),
+            map_aspect_ratio=float(map_aspect_ratio or 1.6),
+        )
 
     def _zone_center(self, zone_key: str) -> tuple[float, float]:
         zmeta = self._zones.get(zone_key)
@@ -190,11 +227,86 @@ class UrbanCommAndIncidentEnv(EnvBase):
             meta.get("role_title") or ""
         )
 
+    @staticmethod
+    def resolve_contention_tiebreak(
+        contender_agent_ids: list[int],
+        *,
+        run_seed: int,
+        step_idx: int,
+        resource_key: str,
+    ) -> int:
+        """Deterministic seeded tiebreak when multiple agents contend for the same resource in a tick (QA-V3-25)."""
+        unique_sorted = sorted({int(x) for x in contender_agent_ids})
+        if not unique_sorted:
+            raise ValueError("contender_agent_ids must not be empty")
+        if len(unique_sorted) == 1:
+            return unique_sorted[0]
+        from agentsociety2.backend.services.urban_sim.reproducibility import (
+            derive_subsystem_seed,
+        )
+
+        s = derive_subsystem_seed(int(run_seed), "tiebreak", int(step_idx), str(resource_key))
+        return unique_sorted[s % len(unique_sorted)]
+
     def _default_receptionist_id(self) -> int:
         for aid, meta in self._personas.items():
             if meta.get("role_code") == "BQL_RECEPTIONIST":
                 return int(aid)
         return next(iter(sorted(self._bql_ids)), 1)
+
+    def _resolve_agents_run_dir(self) -> Path | None:
+        if self._events_log_path:
+            return Path(self._events_log_path).parent
+        if self._workspace_root is not None:
+            if self._workspace_root.parent.name == "env":
+                return self._workspace_root.parent.parent
+            return self._workspace_root.parent
+        return None
+
+    def _read_agent_life_and_human_state(self, aid: int) -> tuple[str, float, float, float]:
+        """Read (life_state, health, fatigue, stress) from agent workspace SSOT files."""
+        rdir = self._resolve_agents_run_dir()
+        if rdir is None:
+            return ("ACTIVE", 1.0, 0.0, 0.2)
+        st_dir = rdir / "agents" / f"agent_{int(aid):04d}" / "state"
+        life_state = "ACTIVE"
+        health = 1.0
+        fatigue = 0.0
+        stress = 0.2
+        life_path = st_dir / "life.json"
+        if life_path.is_file():
+            try:
+                ld = json.loads(life_path.read_text(encoding="utf-8"))
+                if isinstance(ld, dict):
+                    raw_ls = str(ld.get("life_state") or "ACTIVE").strip().upper()
+                    life_state = "HOSPITALIZED" if raw_ls == "DECEASED" else raw_ls
+            except Exception:
+                pass
+        hs_path = st_dir / "human_state.json"
+        if hs_path.is_file():
+            try:
+                hd = json.loads(hs_path.read_text(encoding="utf-8"))
+                if isinstance(hd, dict):
+                    if hd.get("life_state"):
+                        raw_ls = str(hd.get("life_state")).strip().upper()
+                        life_state = "HOSPITALIZED" if raw_ls == "DECEASED" else raw_ls
+                    health = float(hd.get("health", health))
+                    fatigue = float(hd.get("fatigue", fatigue))
+                    stress = float(hd.get("stress", stress))
+            except Exception:
+                pass
+        return (life_state, health, fatigue, stress)
+
+    def _check_life_gate_error(self, aid: int, action: str) -> dict[str, Any] | None:
+        ls, _, _, _ = self._read_agent_life_and_human_state(aid)
+        if ls in {"HOSPITALIZED", "INCAPACITATED"}:
+            return {
+                "ok": False,
+                "code": "LIFE_STATE_BLOCKED",
+                "life_state": ls,
+                "error": f"Nhân vật đang ở trạng thái {ls}, không thể thực hiện '{action}'.",
+            }
+        return None
 
     async def to_workspace(self, workspace_path=None) -> None:
         if workspace_path is not None:
@@ -209,6 +321,10 @@ class UrbanCommAndIncidentEnv(EnvBase):
             "agent_zones": {str(k): v for k, v in self._agent_zones.items()},
             "agent_positions": {str(k): v for k, v in self._agent_positions.items()},
             "last_move_event_seq": int(self._last_move_event_seq),
+            "step_idx": int(self._step_idx),
+            "spatial_engine": self._spatial_engine.to_dict(),
+            "curiosity_seed": int(self._curiosity_seed),
+            "visited_checkpoints": {str(k): list(v) for k, v in self._visited_checkpoints.items()},
             "next_msg_id": self._next_msg_id,
             "next_inc_id": self._next_inc_id,
         }
@@ -266,6 +382,13 @@ class UrbanCommAndIncidentEnv(EnvBase):
                     "updated_at": None,
                 }
         self._last_move_event_seq = int(state.get("last_move_event_seq") or 0)
+        self._step_idx = int(state.get("step_idx") or 0)
+        self._spatial_engine.load_dict(state.get("spatial_engine"))
+        if state.get("curiosity_seed") is not None:
+            self._curiosity_seed = int(state["curiosity_seed"])
+        raw_visited = state.get("visited_checkpoints") or {}
+        if isinstance(raw_visited, dict):
+            self._visited_checkpoints = {int(k): list(v) for k, v in raw_visited.items() if isinstance(v, list)}
         self._next_msg_id = int(state.get("next_msg_id") or 1)
         self._next_inc_id = int(state.get("next_inc_id") or 1)
         return True
@@ -286,6 +409,10 @@ class UrbanCommAndIncidentEnv(EnvBase):
         zone_name = str(zone_meta.get("name") or current_zone)
         zone_desc = str(zone_meta.get("description") or "").strip()
         configured_signals = list(zone_meta.get("ambient_signals_list") or [])
+        routine_slot = resolve_active_routine_slot(
+            self._compiled_routines.get(agent_id),
+            sim_dt if isinstance(sim_dt, datetime) else None,
+        )
 
         if 6 <= h < 9:
             time_band = "MORNING_RUSH"
@@ -327,7 +454,14 @@ class UrbanCommAndIncidentEnv(EnvBase):
         building_signals: list[str] = list(configured_signals)
         if not building_signals and zone_desc:
             building_signals.append(f"Ngữ cảnh khu vực {zone_name}: {zone_desc}")
-        building_signals.append(rhythm_note)
+        if routine_slot:
+            building_signals.append(
+                f"Nhịp sinh hoạt cá nhân hiện tại: {routine_slot.get('activity')} "
+                f"(mục tiêu: {routine_slot.get('target_checkpoint') or routine_slot.get('target_zone')}, "
+                f"mục đích: {routine_slot.get('purpose')})."
+            )
+        else:
+            building_signals.append(rhythm_note)
 
         open_in_zone = sum(
             1
@@ -394,6 +528,7 @@ class UrbanCommAndIncidentEnv(EnvBase):
                 "ambient_signals": configured_signals,
             },
             "building_signals": building_signals,
+            "routine_slot": routine_slot,
             "open_incidents_in_zone": open_in_zone,
             "open_incidents_total": open_total,
             "has_own_open_incident": has_own_open,
@@ -433,15 +568,24 @@ class UrbanCommAndIncidentEnv(EnvBase):
                 }
                 for m in self._personas.values()
                 if m.get("group_type") == "BQL"
+                and self._read_agent_life_and_human_state(int(m["agent_id"]))[0]
+                not in {"HOSPITALIZED", "INCAPACITATED"}
             ]
             current_zone = self._agent_zones.get(aid, self._default_zone_key())
             cur_pos = self._agent_positions.get(aid) or {}
+            cur_cp = cur_pos.get("checkpoint_key")
             cur_x = float(cur_pos.get("x_pct") if cur_pos.get("x_pct") is not None else self._zone_center(current_zone)[0])
             cur_y = float(cur_pos.get("y_pct") if cur_pos.get("y_pct") is not None else self._zone_center(current_zone)[1])
             nearby_cps: list[dict[str, Any]] = []
             if self._checkpoints:
+                # Filter out the agent's current checkpoint so observe never nudges a self-loop
+                candidate_cps = [
+                    cp
+                    for cp in self._checkpoints.values()
+                    if cp.get("checkpoint_key") != cur_cp
+                ]
                 ranked = sorted(
-                    self._checkpoints.values(),
+                    candidate_cps,
                     key=lambda cp: (
                         0 if cp.get("zone_key") == current_zone else 1,
                         math.hypot(float(cp["x_pct"]) - cur_x, float(cp["y_pct"]) - cur_y),
@@ -475,6 +619,8 @@ class UrbanCommAndIncidentEnv(EnvBase):
                     "current_x_pct": round(cur_x, 2),
                     "current_y_pct": round(cur_y, 2),
                     "current_activity": cur_pos.get("activity") or "",
+                    "movement_status": cur_pos.get("movement_status") or "idle",
+                    "active_segment": self._spatial_engine.active_segments.get(aid),
                     "nearby_checkpoints": nearby_cps,
                 },
                 "sim_time": ambient["sim_time"],
@@ -510,6 +656,9 @@ class UrbanCommAndIncidentEnv(EnvBase):
     ) -> dict[str, Any]:
         """Gửi báo cáo sự vụ/yêu cầu dịch vụ từ cư dân (hoặc nhân sự) tới Lễ tân."""
         aid = effective_caller_agent_id(agent_id)
+        blocked = self._check_life_gate_error(aid, "report_resident_incident")
+        if blocked is not None:
+            return blocked
         target_id = int(recipient_agent_id or self._default_receptionist_id())
         async with self._lock:
             inc_id = f"INC-{self._next_inc_id:04d}"
@@ -569,11 +718,12 @@ class UrbanCommAndIncidentEnv(EnvBase):
     ) -> dict[str, Any]:
         """Gửi tin nhắn trao đổi trực tiếp giữa Cư dân ↔ Lễ tân hoặc điều phối giữa các nhân sự BQL."""
         aid = effective_caller_agent_id(agent_id)
+        blocked = self._check_life_gate_error(aid, "send_urban_message")
+        if blocked is not None:
+            return blocked
         target_id = int(recipient_agent_id)
         if target_id not in self._personas:
             return {"ok": False, "error": f"Không tìm thấy người nhận agent_id={target_id}"}
-        if aid in self._resident_ids and target_id not in self._bql_ids:
-            return {"ok": False, "error": "Cư dân chỉ giao tiếp với bộ phận Lễ tân/BQL."}
 
         async with self._lock:
             msg_id = self._next_msg_id
@@ -617,6 +767,9 @@ class UrbanCommAndIncidentEnv(EnvBase):
     ) -> dict[str, Any]:
         """Điều phối/cập nhật trạng thái sự vụ nội bộ (Chỉ dành cho Ban Quản Lý)."""
         aid = effective_caller_agent_id(agent_id)
+        blocked = self._check_life_gate_error(aid, "manage_incident")
+        if blocked is not None:
+            return blocked
         if aid not in self._bql_ids:
             return {
                 "ok": False,
@@ -669,6 +822,177 @@ class UrbanCommAndIncidentEnv(EnvBase):
         )
         return {"ok": True, "incident": inc_dump}
 
+    def _sync_world_hazards_locked(self) -> dict[str, Any] | None:
+        rdir = self._resolve_agents_run_dir()
+        if rdir is None:
+            return None
+        haz_path = rdir / "state" / "world_hazards.json"
+        if not haz_path.is_file():
+            return None
+        try:
+            data = json.loads(haz_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        blocked_z = [str(z) for z in (data.get("blocked_zones") or []) if str(z)]
+        closed_cp = [str(c) for c in (data.get("closed_checkpoints") or []) if str(c)]
+        self._spatial_engine.set_blocked_locations(
+            blocked_zones=blocked_z,
+            blocked_checkpoints=closed_cp,
+        )
+        return data
+
+    def _apply_planned_move_locked(
+        self,
+        *,
+        aid: int,
+        action: str,
+        target_zone: str,
+        target_xy: tuple[float, float],
+        target_checkpoint_key: str | None = None,
+        target_checkpoint_name: str | None = None,
+        icon_emoji: str = "📍",
+        purpose: str = "moving",
+        activity: str = "",
+        note: str = "",
+        source: str = "agent",
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        """Execute ``SpatialMovementEngine.start_move`` and update state under ``self._lock``."""
+        prev_zone = self._agent_zones.get(aid, self._default_zone_key())
+        prev_pos = self._agent_positions.get(aid) or {
+            "x_pct": self._zone_center(prev_zone)[0],
+            "y_pct": self._zone_center(prev_zone)[1],
+            "zone_key": prev_zone,
+            "checkpoint_key": None,
+            "checkpoint_name": None,
+            "activity": "",
+            "movement_status": "idle",
+        }
+        from_x = float(prev_pos.get("x_pct") if prev_pos.get("x_pct") is not None else self._zone_center(prev_zone)[0])
+        from_y = float(prev_pos.get("y_pct") if prev_pos.get("y_pct") is not None else self._zone_center(prev_zone)[1])
+        from_cp = prev_pos.get("checkpoint_key")
+        now_dt = getattr(self, "t", None)
+        now_str = now_dt.isoformat() if isinstance(now_dt, datetime) else ""
+
+        self._sync_world_hazards_locked()
+        _, health_val, fatigue_val, _ = self._read_agent_life_and_human_state(aid)
+        sp_meta = self._spatial_engine.personas.setdefault(aid, {"agent_id": aid})
+        sp_meta["health"] = health_val
+        sp_meta["fatigue"] = fatigue_val
+
+        plan = self._spatial_engine.start_move(
+            agent_id=aid,
+            current_pos=prev_pos,
+            target_zone=target_zone,
+            target_checkpoint_key=target_checkpoint_key,
+            target_checkpoint_name=target_checkpoint_name,
+            target_xy=target_xy,
+            purpose=purpose,
+            activity=activity,
+            now=now_dt if isinstance(now_dt, datetime) else None,
+            tick_budget_seconds=self._tick_seconds_hint,
+        )
+        if plan.get("already_here"):
+            return plan, None
+        if plan.get("trapped"):
+            self._agent_positions[aid] = {
+                **prev_pos,
+                "movement_status": "trapped",
+                "activity": activity or prev_pos.get("activity") or "",
+                "updated_at": now_str,
+            }
+            return plan, None
+
+        seg = plan["segment"]
+        end_zone = str(plan["tick_end_zone"])
+        end_x = float(plan["tick_end_x_pct"])
+        end_y = float(plan["tick_end_y_pct"])
+        end_cp = plan["tick_end_checkpoint_key"]
+        end_cp_name = plan["tick_end_checkpoint_name"]
+        mv_status = str(plan["movement_status"])
+
+        self._agent_zones[aid] = end_zone
+        self._agent_positions[aid] = {
+            "x_pct": end_x,
+            "y_pct": end_y,
+            "zone_key": end_zone,
+            "checkpoint_key": end_cp,
+            "checkpoint_name": end_cp_name,
+            "activity": activity or (target_checkpoint_name or ""),
+            "movement_status": mv_status,
+            "updated_at": now_str,
+        }
+        if source == "agent":
+            self._manual_moved_in_tick.add(aid)
+        if target_checkpoint_key:
+            hist = self._visited_checkpoints.setdefault(aid, [])
+            if target_checkpoint_key not in hist:
+                hist.append(target_checkpoint_key)
+
+        name, role = self._persona_label(aid)
+        summary = (
+            f"{name} -> {icon_emoji} {target_checkpoint_name}"
+            if target_checkpoint_key and target_checkpoint_name
+            else f"{name} di chuyển {prev_zone} -> {target_zone}"
+        )
+        if activity:
+            summary += f" ({activity})"
+        event_spec = {
+            "stream": "COMM",
+            "agent_id": aid,
+            "agent_name": name,
+            "role_title": role,
+            "action": action,
+            "summary": summary,
+            "sim_time": now_dt,
+            "details": {
+                "from_zone": prev_zone,
+                "to_zone": target_zone,
+                "from_checkpoint_key": from_cp,
+                "checkpoint_key": target_checkpoint_key,
+                "checkpoint_name": target_checkpoint_name,
+                "icon_emoji": icon_emoji,
+                "from_x_pct": round(from_x, 2),
+                "from_y_pct": round(from_y, 2),
+                "to_x_pct": end_x,
+                "to_y_pct": end_y,
+                "dest_x_pct": round(float(target_xy[0]), 2),
+                "dest_y_pct": round(float(target_xy[1]), 2),
+                "activity": activity or (target_checkpoint_name or ""),
+                "movement_status": mv_status,
+                "purpose": seg["purpose"],
+                "polyline": seg["polyline"],
+                "distance_m": seg["distance_m"],
+                "speed_mps": seg["speed_mps"],
+                "eta_seconds": seg["eta_seconds"],
+                "depart_sim": seg["depart_sim"],
+                "arrive_sim": seg["arrive_sim"],
+                "in_transit": bool(plan["in_transit"]),
+                "source": source,
+                "note": note.strip()[:200],
+            },
+        }
+        return {
+            "ok": True,
+            "already_here": False,
+            "agent_id": aid,
+            "zone_key": end_zone,
+            "destination_zone": target_zone,
+            "checkpoint_key": target_checkpoint_key,
+            "checkpoint_name": target_checkpoint_name,
+            "icon_emoji": icon_emoji,
+            "x_pct": end_x,
+            "y_pct": end_y,
+            "activity": activity or (target_checkpoint_name or ""),
+            "movement_status": mv_status,
+            "purpose": seg["purpose"],
+            "eta_seconds": seg["eta_seconds"],
+            "distance_m": seg["distance_m"],
+            "in_transit": bool(plan["in_transit"]),
+            "polyline": seg["polyline"],
+        }, event_spec
+
     @tool(readonly=False)
     async def move_to_zone(
         self,
@@ -676,64 +1000,35 @@ class UrbanCommAndIncidentEnv(EnvBase):
         zone_key: str,
         activity: str = "",
         reason: str = "",
+        purpose: str = "moving",
     ) -> dict[str, Any]:
-        """Di chuyển sang khu vực (Zone) khác trong khu đô thị và cập nhật tọa độ trên Bản đồ Số."""
+        """Di chuyển sang khu vực (Zone) khác trong khu đô thị dọc theo đồ thị lối đi với tốc độ & ETA thực tế."""
         aid = effective_caller_agent_id(agent_id)
+        blocked = self._check_life_gate_error(aid, "move_to_zone")
+        if blocked is not None:
+            return blocked
         z = zone_key.strip()
         if self._zones and z not in self._zones:
             return {"ok": False, "error": f"Khu vực '{z}' không tồn tại. Khả dụng: {list(self._zones.keys())}"}
         to_x, to_y = self._zone_center(z)
         act_text = (activity or reason or "").strip()[:140]
-        now_str = self.t.isoformat() if isinstance(getattr(self, "t", None), datetime) else ""
+        purp = purpose.strip() or "moving"
         async with self._lock:
-            prev = self._agent_zones.get(aid, self._default_zone_key())
-            prev_pos = self._agent_positions.get(aid) or {}
-            from_x = float(prev_pos.get("x_pct") if prev_pos.get("x_pct") is not None else self._zone_center(prev)[0])
-            from_y = float(prev_pos.get("y_pct") if prev_pos.get("y_pct") is not None else self._zone_center(prev)[1])
-            from_cp = prev_pos.get("checkpoint_key")
-            self._agent_zones[aid] = z
-            self._agent_positions[aid] = {
-                "x_pct": to_x,
-                "y_pct": to_y,
-                "zone_key": z,
-                "checkpoint_key": None,
-                "checkpoint_name": None,
-                "activity": act_text,
-                "movement_status": "moving",
-                "updated_at": now_str,
-            }
-        name, role = self._persona_label(aid)
-        ev_rec = append_urban_event(
-            self._events_log_path,
-            stream="COMM",
-            agent_id=aid,
-            agent_name=name,
-            role_title=role,
-            action="move_to_zone",
-            summary=f"{name} di chuyển {prev} -> {z}" + (f" ({act_text})" if act_text else ""),
-            sim_time=getattr(self, "t", None),
-            details={
-                "from_zone": prev,
-                "to_zone": z,
-                "from_checkpoint_key": from_cp,
-                "from_x_pct": round(from_x, 2),
-                "from_y_pct": round(from_y, 2),
-                "to_x_pct": to_x,
-                "to_y_pct": to_y,
-                "activity": act_text,
-                "movement_status": "moving",
-            },
-        )
-        if isinstance(ev_rec, dict) and ev_rec.get("seq"):
-            self._last_move_event_seq = max(self._last_move_event_seq, int(ev_rec["seq"]))
-        return {
-            "ok": True,
-            "agent_id": aid,
-            "zone_key": z,
-            "x_pct": to_x,
-            "y_pct": to_y,
-            "activity": act_text,
-        }
+            res, ev_spec = self._apply_planned_move_locked(
+                aid=aid,
+                action="move_to_zone",
+                target_zone=z,
+                target_xy=(to_x, to_y),
+                purpose=purp,
+                activity=act_text,
+                note=reason,
+                source="agent",
+            )
+        if ev_spec is not None:
+            ev_rec = append_urban_event(self._events_log_path, **ev_spec)
+            if isinstance(ev_rec, dict) and ev_rec.get("seq"):
+                self._last_move_event_seq = max(self._last_move_event_seq, int(ev_rec["seq"]))
+        return res
 
     @tool(readonly=False)
     async def move_to_checkpoint(
@@ -742,9 +1037,13 @@ class UrbanCommAndIncidentEnv(EnvBase):
         checkpoint_key: str,
         activity: str = "",
         note: str = "",
+        purpose: str = "",
     ) -> dict[str, Any]:
-        """Di chuyển tới một Chốt/Pin địa điểm cụ thể trên Bản đồ Số (tuần tra, kiểm tra, sinh hoạt tiện ích)."""
+        """Di chuyển tới một Chốt/Pin địa điểm cụ thể trên Bản đồ Số dọc đồ thị lối đi với ETA & trạng thái mục đích."""
         aid = effective_caller_agent_id(agent_id)
+        blocked = self._check_life_gate_error(aid, "move_to_checkpoint")
+        if blocked is not None:
+            return blocked
         ckey = checkpoint_key.strip().upper()
         cp = self._checkpoints.get(ckey)
         if cp is None:
@@ -763,78 +1062,234 @@ class UrbanCommAndIncidentEnv(EnvBase):
         cp_zone = cp.get("zone_key")
         act_text = (activity or note or "").strip()[:140]
         cat = str(cp.get("category") or "general").lower()
-        mv_status = {
-            "security": "patrolling",
-            "facility": "working",
-            "service": "working",
+        default_purpose = {
+            "security": "patrol",
+            "facility": "work",
+            "service": "work",
             "amenity": "leisure",
         }.get(cat, "moving")
-        now_str = self.t.isoformat() if isinstance(getattr(self, "t", None), datetime) else ""
+        resolved_purpose = (purpose or default_purpose).strip().lower()
         async with self._lock:
             prev_zone = self._agent_zones.get(aid, self._default_zone_key())
-            prev_pos = self._agent_positions.get(aid) or {}
-            from_x = float(prev_pos.get("x_pct") if prev_pos.get("x_pct") is not None else self._zone_center(prev_zone)[0])
-            from_y = float(prev_pos.get("y_pct") if prev_pos.get("y_pct") is not None else self._zone_center(prev_zone)[1])
-            from_cp = prev_pos.get("checkpoint_key")
             next_zone = str(cp_zone) if cp_zone and (not self._zones or cp_zone in self._zones) else prev_zone
-            self._agent_zones[aid] = next_zone
-            self._agent_positions[aid] = {
-                "x_pct": to_x,
-                "y_pct": to_y,
-                "zone_key": next_zone,
-                "checkpoint_key": ckey,
-                "checkpoint_name": cp["name"],
-                "activity": act_text or cp["name"],
-                "movement_status": mv_status,
-                "updated_at": now_str,
+            res, ev_spec = self._apply_planned_move_locked(
+                aid=aid,
+                action="move_to_checkpoint",
+                target_zone=next_zone,
+                target_xy=(to_x, to_y),
+                target_checkpoint_key=ckey,
+                target_checkpoint_name=cp["name"],
+                icon_emoji=str(cp.get("icon_emoji") or "📍"),
+                purpose=resolved_purpose,
+                activity=act_text or cp["name"],
+                note=note,
+                source="agent",
+            )
+        if ev_spec is not None:
+            ev_rec = append_urban_event(self._events_log_path, **ev_spec)
+            if isinstance(ev_rec, dict) and ev_rec.get("seq"):
+                self._last_move_event_seq = max(self._last_move_event_seq, int(ev_rec["seq"]))
+        if res.get("ok") and not res.get("already_here"):
+            res["description_md"] = cp.get("description_md") or ""
+        return res
+
+    @tool(readonly=False)
+    async def explore_curious_location(
+        self,
+        agent_id: int,
+        reason: str = "",
+    ) -> dict[str, Any]:
+        """Khám phá một chốt/điểm mới chưa từng ghé thăm trên Bản đồ Số qua SpatialMovementEngine (chống teleport)."""
+        aid = effective_caller_agent_id(agent_id)
+        blocked = self._check_life_gate_error(aid, "explore_curious_location")
+        if blocked is not None:
+            return blocked
+
+        _, _, _, stress_val = self._read_agent_life_and_human_state(aid)
+        if stress_val > 0.85:
+            return {
+                "ok": False,
+                "code": "TOO_STRESSED_TO_EXPLORE",
+                "stress": round(stress_val, 3),
+                "error": "Mức độ căng thẳng hiện tại quá cao (>0.85), chưa phù hợp để tự đi khám phá.",
             }
-        name, role = self._persona_label(aid)
-        ev_rec = append_urban_event(
-            self._events_log_path,
-            stream="COMM",
-            agent_id=aid,
-            agent_name=name,
-            role_title=role,
-            action="move_to_checkpoint",
-            summary=f"{name} -> {cp.get('icon_emoji', '📍')} {cp['name']}" + (f" ({act_text})" if act_text else ""),
-            sim_time=getattr(self, "t", None),
-            details={
-                "from_zone": prev_zone,
-                "to_zone": next_zone,
-                "from_checkpoint_key": from_cp,
-                "checkpoint_key": ckey,
-                "checkpoint_name": cp["name"],
-                "icon_emoji": cp.get("icon_emoji") or "📍",
-                "from_x_pct": round(from_x, 2),
-                "from_y_pct": round(from_y, 2),
-                "to_x_pct": to_x,
-                "to_y_pct": to_y,
-                "activity": act_text or cp["name"],
-                "movement_status": mv_status,
-                "note": note.strip()[:200],
-            },
-        )
-        if isinstance(ev_rec, dict) and ev_rec.get("seq"):
-            self._last_move_event_seq = max(self._last_move_event_seq, int(ev_rec["seq"]))
-        return {
-            "ok": True,
-            "agent_id": aid,
-            "checkpoint_key": ckey,
-            "checkpoint_name": cp["name"],
-            "icon_emoji": cp.get("icon_emoji") or "📍",
-            "zone_key": next_zone,
-            "x_pct": to_x,
-            "y_pct": to_y,
-            "activity": act_text or cp["name"],
-            "movement_status": mv_status,
-            "description_md": cp.get("description_md") or "",
-        }
+        if not self._checkpoints:
+            return {"ok": False, "code": "NO_CHECKPOINTS", "error": "Bản đồ hiện chưa có chốt/địa điểm nào để khám phá."}
+
+        async with self._lock:
+            cur_z = self._agent_zones.get(aid, self._default_zone_key())
+            zx, zy = self._zone_center(cur_z)
+            cur_pos = self._agent_positions.get(aid) or {}
+            cur_cp = cur_pos.get("checkpoint_key")
+            cur_x = float(cur_pos.get("x_pct") if cur_pos.get("x_pct") is not None else zx)
+            cur_y = float(cur_pos.get("y_pct") if cur_pos.get("y_pct") is not None else zy)
+            visited = list(self._visited_checkpoints.get(aid, []))
+            if cur_cp and cur_cp not in visited:
+                visited.append(str(cur_cp))
+
+            def _is_distinct_target(cp: dict[str, Any]) -> bool:
+                ck = str(cp.get("checkpoint_key") or "")
+                if ck == cur_cp:
+                    return False
+                return math.hypot(float(cp.get("x_pct") or 0.0) - cur_x, float(cp.get("y_pct") or 0.0) - cur_y) >= 3.0
+
+            unvisited_cps = [
+                cp for ckey, cp in self._checkpoints.items()
+                if ckey not in visited and _is_distinct_target(cp)
+            ]
+            candidates = unvisited_cps or [
+                cp for _, cp in self._checkpoints.items() if _is_distinct_target(cp)
+            ]
+            if not candidates:
+                return {"ok": True, "already_here": True, "code": "NO_OTHER_CHECKPOINT", "visited_count": len(visited)}
+
+            seed_bytes = hashlib.sha256(
+                f"{self._curiosity_seed}|{aid}|{len(visited)}".encode("utf-8")
+            ).digest()
+            rng = random.Random(int.from_bytes(seed_bytes[:8], "big", signed=False))
+            chosen = candidates[rng.randrange(len(candidates))]
+            ckey = chosen["checkpoint_key"]
+            dest_zone = str(chosen.get("zone_key") or self._agent_zones.get(aid, self._default_zone_key()))
+            res, ev_spec = self._apply_planned_move_locked(
+                aid=aid,
+                action="explore_curious_location",
+                target_zone=dest_zone,
+                target_xy=(round(float(chosen["x_pct"]), 2), round(float(chosen["y_pct"]), 2)),
+                target_checkpoint_key=ckey,
+                target_checkpoint_name=chosen["name"],
+                icon_emoji=str(chosen.get("icon_emoji") or "🧭"),
+                purpose="leisure",
+                activity=reason.strip() or f"Khám phá {chosen['name']}",
+                note=reason,
+                source="curiosity_skill",
+            )
+        if ev_spec is not None:
+            ev_rec = append_urban_event(self._events_log_path, **ev_spec)
+            if isinstance(ev_rec, dict) and ev_rec.get("seq"):
+                self._last_move_event_seq = max(self._last_move_event_seq, int(ev_rec["seq"]))
+        if res.get("ok"):
+            res["curiosity_target"] = ckey
+            res["unvisited_before"] = len(unvisited_cps)
+        return res
 
     async def step(self, tick: int, t: datetime):
         self.t = t
+        self._tick_seconds_hint = max(30, int(tick or 300))
+        autopilot_events: list[dict[str, Any]] = []
         async with self._lock:
             step_idx = int(getattr(self, "_step_idx", 0)) + 1
             self._step_idx = step_idx
+
+            # 0. Sync latest WorldEventEngine hazards/closures (Phase 10) before Phase 20 movement
+            self._sync_world_hazards_locked()
+
+            # 1. Advance active multi-tick spatial segments & trigger reroute/settlement
+            self._spatial_engine.advance_all(
+                self._tick_seconds_hint,
+                t,
+                self._agent_positions,
+                self._agent_zones,
+            )
+
+            # 1b. Apply pending household evacuation moves synchronously (WI-H1)
+            rdir = self._resolve_agents_run_dir()
+            evac_path = (rdir / "state" / "household_evacuations.json") if rdir is not None else None
+            if evac_path is not None and evac_path.is_file():
+                try:
+                    raw_evacs = json.loads(evac_path.read_text(encoding="utf-8"))
+                    if isinstance(raw_evacs, list) and raw_evacs:
+                        remaining_evacs: list[dict[str, Any]] = []
+                        for cmd in raw_evacs:
+                            if not isinstance(cmd, dict) or cmd.get("applied"):
+                                continue
+                            tgt_zone = str(cmd.get("target_zone") or "").strip()
+                            tgt_cp = str(cmd.get("target_checkpoint_key") or "").strip().upper() or None
+                            reason_txt = str(cmd.get("reason") or "Sơ tán theo hộ gia đình").strip()
+                            member_ids = [int(x) for x in (cmd.get("member_agent_ids") or []) if int(x) in self._personas]
+                            cp_obj = self._checkpoints.get(tgt_cp) if tgt_cp else None
+                            if cp_obj is not None:
+                                tx = round(float(cp_obj["x_pct"]), 2)
+                                ty = round(float(cp_obj["y_pct"]), 2)
+                                dest_z = str(cp_obj.get("zone_key") or tgt_zone or self._default_zone_key())
+                                action_name = "move_to_checkpoint"
+                                cp_name = cp_obj["name"]
+                                cp_icon = str(cp_obj.get("icon_emoji") or "🚨")
+                            elif tgt_zone and (not self._zones or tgt_zone in self._zones):
+                                tx, ty = self._zone_center(tgt_zone)
+                                dest_z = tgt_zone
+                                action_name = "move_to_zone"
+                                cp_name = None
+                                cp_icon = "🚨"
+                            else:
+                                continue
+                            for maid in member_ids:
+                                if self._check_life_gate_error(maid, "household_evacuation") is not None:
+                                    continue
+                                res_ev, ev_spec = self._apply_planned_move_locked(
+                                    aid=maid,
+                                    action=action_name,
+                                    target_zone=dest_z,
+                                    target_xy=(tx, ty),
+                                    target_checkpoint_key=tgt_cp if cp_obj is not None else None,
+                                    target_checkpoint_name=cp_name,
+                                    icon_emoji=cp_icon,
+                                    purpose="evacuate",
+                                    activity=reason_txt,
+                                    source="household_evacuation",
+                                )
+                                self._manual_moved_in_tick.add(maid)
+                                if ev_spec is not None and res_ev.get("ok"):
+                                    autopilot_events.append(ev_spec)
+                        atomic_write_text(evac_path, json.dumps(remaining_evacs, ensure_ascii=False))
+                except Exception:
+                    pass
+
+            # 2. Routine Autopilot (WI-B3): move idle non-transit agents toward their active routine slot
+            for aid in sorted(self._personas):
+                if aid in self._manual_moved_in_tick:
+                    continue
+                cur_seg = self._spatial_engine.active_segments.get(aid)
+                if cur_seg and (cur_seg.get("in_transit") or cur_seg.get("trapped")):
+                    continue
+                routine = self._compiled_routines.get(aid)
+                slot = resolve_active_routine_slot(routine, t if isinstance(t, datetime) else None)
+                if not slot or slot.get("idle_skip"):
+                    continue
+                tgt_cp_key = str(slot.get("target_checkpoint") or "").strip().upper() or None
+                tgt_zone = str(slot.get("target_zone") or "").strip()
+                if tgt_cp_key and tgt_cp_key in self._checkpoints:
+                    cp_obj = self._checkpoints[tgt_cp_key]
+                    dest_zone = str(cp_obj.get("zone_key") or tgt_zone or self._agent_zones.get(aid, self._default_zone_key()))
+                    res, ev_spec = self._apply_planned_move_locked(
+                        aid=aid,
+                        action="move_to_checkpoint",
+                        target_zone=dest_zone,
+                        target_xy=(round(float(cp_obj["x_pct"]), 2), round(float(cp_obj["y_pct"]), 2)),
+                        target_checkpoint_key=tgt_cp_key,
+                        target_checkpoint_name=cp_obj["name"],
+                        icon_emoji=str(cp_obj.get("icon_emoji") or "📍"),
+                        purpose=str(slot.get("purpose") or "routine"),
+                        activity=str(slot.get("activity") or cp_obj["name"]),
+                        source="routine_autopilot",
+                    )
+                    if ev_spec is not None and res.get("ok"):
+                        autopilot_events.append(ev_spec)
+                elif tgt_zone and (not self._zones or tgt_zone in self._zones):
+                    zx, zy = self._zone_center(tgt_zone)
+                    res, ev_spec = self._apply_planned_move_locked(
+                        aid=aid,
+                        action="move_to_zone",
+                        target_zone=tgt_zone,
+                        target_xy=(zx, zy),
+                        purpose=str(slot.get("purpose") or "routine"),
+                        activity=str(slot.get("activity") or ""),
+                        source="routine_autopilot",
+                    )
+                    if ev_spec is not None and res.get("ok"):
+                        autopilot_events.append(ev_spec)
+
+            self._manual_moved_in_tick.clear()
+
             records = []
             for aid in sorted(self._personas):
                 unread_cnt = sum(1 for m in self._mailboxes.get(aid, []) if not m.get("read"))
@@ -862,6 +1317,28 @@ class UrbanCommAndIncidentEnv(EnvBase):
             total_inc = len(self._incidents)
             open_inc = sum(1 for inc in self._incidents.values() if inc.status != "RESOLVED")
             res_inc = sum(1 for inc in self._incidents.values() if inc.status == "RESOLVED")
+
+        rdir = self._resolve_agents_run_dir()
+        if rdir is not None:
+            pos_out = {
+                str(aid): {
+                    "zone_key": self._agent_zones.get(aid, self._default_zone_key()),
+                    "x_pct": (self._agent_positions.get(aid) or {}).get("x_pct"),
+                    "y_pct": (self._agent_positions.get(aid) or {}).get("y_pct"),
+                    "checkpoint_key": (self._agent_positions.get(aid) or {}).get("checkpoint_key"),
+                    "movement_status": (self._agent_positions.get(aid) or {}).get("movement_status", "idle"),
+                    "trapped": bool((self._spatial_engine.active_segments.get(aid) or {}).get("trapped", False)),
+                }
+                for aid in sorted(self._personas)
+            }
+            pos_path = rdir / "state" / "agent_positions.json"
+            pos_path.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write_text(pos_path, json.dumps(pos_out, ensure_ascii=False))
+
+        for ev_spec in autopilot_events:
+            ev_rec = append_urban_event(self._events_log_path, **ev_spec)
+            if isinstance(ev_rec, dict) and ev_rec.get("seq"):
+                self._last_move_event_seq = max(self._last_move_event_seq, int(ev_rec["seq"]))
 
         await self._write_agent_state_batch(step_idx, t, records)
         await self._write_env_state(

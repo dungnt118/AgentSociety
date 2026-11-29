@@ -57,6 +57,7 @@ class ReActRouter(RouterBase):
         self._all_readonly_tools: list[ChatCompletionToolParam] = []
         self._tool_name_to_module: dict[str, EnvBase] = {}
         self._tool_name_to_tool_obj: dict[str, Any] = {}
+        self._tool_name_to_schema: dict[str, ChatCompletionToolParam] = {}
 
         self._collect_all_tools()
 
@@ -65,6 +66,7 @@ class ReActRouter(RouterBase):
 
     def _collect_all_tools(self):
         """收集所有模块的所有工具"""
+        self.validate_unique_tool_names(self.env_modules)
         for module in self.env_modules:
             registered_tools = getattr(module.__class__, "_registered_tools", {})
 
@@ -80,6 +82,7 @@ class ReActRouter(RouterBase):
                     self._all_tools.append(tool_schema)
                     self._tool_name_to_module[tool_name] = module
                     self._tool_name_to_tool_obj[tool_name] = tool_obj
+                    self._tool_name_to_schema[tool_name] = tool_schema
 
                     # 检查是否是readonly工具
                     readonly_tools = getattr(module.__class__, "_readonly_tools", {})
@@ -138,6 +141,13 @@ class ReActRouter(RouterBase):
         )
         _trace_token = self._set_trace_context(trace_id, parent_span_id, agent_id)
         try:
+            # Direct structured fast-path for allowlisted internal engine tools (WI-F7)
+            handled, fp_ctx, fp_ans = await self._try_direct_tool_call(
+                ctx, instruction, readonly, trace_id=trace_id, parent_span_id=parent_span_id
+            )
+            if handled:
+                return fp_ctx, fp_ans
+
             # 添加当前时间信息到 ctx，以便工具调用可以访问
             self._add_current_time_to_ctx(ctx)
 
@@ -182,6 +192,9 @@ class ReActRouter(RouterBase):
             # status 表示用户的指令在环境模块中是否被有效地完成了，还是需要等待一段时间后由用户主动检测指令的完成性
             status = "success"
             error: str | None = None
+            explicit_status_set = False
+            last_tool_ok: bool | None = None
+            last_tool_error: str | None = None
 
             while step_count < self.max_steps:
                 step_count += 1
@@ -250,6 +263,9 @@ class ReActRouter(RouterBase):
                     get_logger().info(
                         f"ReActRouter: Task completed after {step_count} steps"
                     )
+                    if not explicit_status_set and last_tool_ok is False:
+                        status = "fail"
+                        error = last_tool_error or error or "ENV_TOOL_FAILED"
                     return await self._build_final_response(
                         ctx, instruction, results, execution_log, status, error, assistant_content
                     )
@@ -288,6 +304,7 @@ class ReActRouter(RouterBase):
 
                     # 处理set_status工具调用
                     if func_name == "set_status":
+                        explicit_status_set = True
                         status = func_args.get("status", "unknown")
                         reason = func_args.get("reason", "")
                         results["status"] = status
@@ -323,6 +340,18 @@ class ReActRouter(RouterBase):
                             func_name, func_args, readonly, ctx=ctx
                         )
                         result_str = json.dumps(result, default=str)
+                        tool_ok = not (
+                            isinstance(result, dict) and result.get("ok") is False
+                        )
+                        last_tool_ok = tool_ok
+                        if not tool_ok:
+                            last_tool_error = str(
+                                result.get("error")
+                                or result.get("code")
+                                or "ENV_TOOL_FAILED"
+                            )
+                        else:
+                            last_tool_error = None
                         tool_results.append(
                             {
                                 "role": "tool",
@@ -337,7 +366,7 @@ class ReActRouter(RouterBase):
                                 "tool": func_name,
                                 "arguments": func_args,
                                 "result": result,
-                                "success": True,
+                                "success": tool_ok,
                             }
                         )
                         get_logger().debug(
@@ -347,6 +376,8 @@ class ReActRouter(RouterBase):
                         error_msg = f"Error executing {func_name}: {e!s}"
                         get_logger().error(f"ReActRouter: {error_msg}")
                         error_result = {"error": error_msg}
+                        last_tool_ok = False
+                        last_tool_error = error_msg
                         tool_results.append(
                             {
                                 "role": "tool",
@@ -385,6 +416,9 @@ class ReActRouter(RouterBase):
 
             # 达到最大步数
             get_logger().warning(f"ReActRouter: Reached max steps ({self.max_steps})")
+            if not explicit_status_set and last_tool_ok is False:
+                status = "fail"
+                error = last_tool_error or error or "ENV_TOOL_FAILED"
             return await self._build_final_response(
                 ctx, instruction, results, execution_log, status, error, ""
             )
@@ -411,7 +445,7 @@ class ReActRouter(RouterBase):
             final_answer, determined_status = await self.generate_final_answer(
                 ctx, instruction, results, process_text, status, error
             )
-            results["status"] = determined_status
+            results["status"] = "fail" if status == "fail" else determined_status
             if error:
                 results["error"] = error
             return results, final_answer
@@ -469,8 +503,11 @@ class ReActRouter(RouterBase):
             raise ValueError(f"Tool function for {tool_name} not found")
 
         call_args = dict(args or {})
+        sig_params = inspect.signature(tool_func).parameters
+        tool_schema = self._tool_name_to_schema.get(tool_name) or {}
+        schema_props = (tool_schema.get("function") or {}).get("parameters", {}).get("properties") or {}
         if (
-            tool_name == "ask_atlas_support"
+            ("attach_screenshot" in sig_params or "attach_screenshot" in schema_props)
             and isinstance(ctx, dict)
             and ctx.get("attach_screenshot")
             and "attach_screenshot" not in call_args
@@ -480,7 +517,6 @@ class ReActRouter(RouterBase):
             raw_bound = ctx.get("agent_id", ctx.get("id", ctx.get("person_id")))
             if raw_bound is not None:
                 bound_id = int(raw_bound)
-                sig_params = inspect.signature(tool_func).parameters
                 for param_key in ("agent_id", "id", "person_id"):
                     if param_key in sig_params:
                         if param_key in call_args and str(call_args[param_key]) != str(bound_id):
@@ -494,35 +530,57 @@ class ReActRouter(RouterBase):
                         call_args[param_key] = bound_id
 
         # 执行工具函数（可能是async）
+        bound_log_id = (
+            ctx.get("agent_id", ctx.get("id", ctx.get("person_id")))
+            if isinstance(ctx, dict)
+            else None
+        )
         if inspect.iscoroutinefunction(tool_func):
             result = await tool_func(module, **call_args)
         else:
             result = tool_func(module, **call_args)
 
+        res_ok = not (isinstance(result, dict) and result.get("ok") is False)
+        self.record_tick_tool_call(
+            bound_log_id,
+            tool_name,
+            ok=res_ok,
+            args_summary={k: str(v)[:80] for k, v in call_args.items() if k != "agent_id"},
+        )
         return result
+
+    def _collect_support_routing_note(self, ctx: dict | None, readonly: bool) -> str:
+        """Thu thập chỉ dẫn routing động từ env modules mà không hardcode tên tool vào core router."""
+        if readonly:
+            return ""
+        notes: list[str] = []
+        for mod in self.env_modules:
+            rtool = getattr(mod, "support_routing_tool", None) or getattr(
+                mod.__class__, "SUPPORT_ROUTING_TOOL", None
+            )
+            if not rtool or rtool not in self._tool_name_to_module:
+                continue
+            hint_fn = getattr(mod, "get_support_routing_hint", None)
+            if callable(hint_fn):
+                hint_txt = str(hint_fn(ctx) or "")
+            else:
+                hint_txt = str(
+                    getattr(mod, "support_routing_hint", None)
+                    or getattr(mod.__class__, "SUPPORT_ROUTING_HINT", "")
+                    or ""
+                )
+            if hint_txt and hint_txt not in notes:
+                notes.append(hint_txt)
+        return "".join(notes)
 
     def _build_initial_prompt(self, instruction: str, ctx: dict, readonly: bool) -> str:
         """构建初始prompt，包含ctx和instruction"""
         readonly_note = (
-            " (READONLY MODE — ONLY read-only tools are exposed. If the instruction asks to login, click, fill, select, navigate, ask Atlas, report incident, send message, or mutate state, return status='fail' telling the caller to re-call ask_env with readonly=False!)"
+            " (READONLY MODE — ONLY read-only tools are exposed. If the instruction asks to login, click, fill, select, navigate, ask support, report incident, send message, or mutate state, return status='fail' telling the caller to re-call ask_env with readonly=False!)"
             if readonly
             else ""
         )
-        support_routing_note = ""
-        if not readonly and "ask_atlas_support" in self._tool_name_to_module:
-            if isinstance(ctx, dict) and (ctx.get("attach_screenshot") or ctx.get("support_request")):
-                support_routing_note = (
-                    "\n5. **CRITICAL SUPPORT ROUTING**: The caller explicitly requested vendor support "
-                    "(`attach_screenshot=True` / `support_request=True`). You MUST invoke "
-                    "`ask_atlas_support(question=..., current_url=..., attach_screenshot=True)` — "
-                    "DO NOT replace it with web clicking or navigation tools."
-                )
-            else:
-                support_routing_note = (
-                    "\n5. **Support Escalation Routing**: Whenever `<instruction>` asks to question/consult "
-                    "the support team / CSKH Thần Nông or mentions `ask_atlas_support`, you MUST call "
-                    "`ask_atlas_support` with a natural Vietnamese `question` instead of clicking web menus."
-                )
+        support_routing_note = self._collect_support_routing_note(ctx if isinstance(ctx, dict) else None, readonly)
         context_repr = repr(ctx)
 
         prompt = f"""You are an AI assistant helping an agent accomplish tasks in a virtual world simulation environment.
