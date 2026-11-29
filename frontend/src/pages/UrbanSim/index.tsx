@@ -1,6 +1,7 @@
 import {
     ApiOutlined,
     CaretRightOutlined,
+    ClockCircleOutlined,
     DeleteOutlined,
     ExperimentOutlined,
     EyeOutlined,
@@ -33,10 +34,12 @@ import {
     Switch,
     Table,
     Tag,
+    Tooltip,
     Typography,
     message,
 } from "antd";
 import type { ColumnsType } from "antd/es/table";
+import dayjs from "dayjs";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router";
 import {
@@ -108,6 +111,59 @@ function formatDurationShort(totalSeconds: number): string {
     if (minutes > 0 && days === 0) parts.push(`${minutes} phút`);
     if (remSec > 0 && days === 0 && hours === 0) parts.push(`${remSec} giây`);
     return parts.join(" ") || `${sec} giây`;
+}
+
+function formatRunTimestamp(iso?: string | null): string | null {
+    if (!iso) return null;
+    const parsed = dayjs(iso);
+    return parsed.isValid() ? parsed.format("DD/MM/YYYY HH:mm:ss") : null;
+}
+
+function getRunTimingInfo(run: UrbanSimRun): {
+    startText: string;
+    durationText: string;
+    isRunning: boolean;
+    tooltipLines: string[];
+} {
+    const startIso = run.started_at || run.created_at;
+    const startText = formatRunTimestamp(startIso) || "—";
+    const isRunning = ["STARTING", "RUNNING", "RESUMING"].includes(run.status);
+    const isPaused = ["PAUSED", "PAUSING"].includes(run.status);
+    const endIso = isRunning
+        ? null
+        : isPaused
+          ? run.paused_at || run.ended_at || run.updated_at
+          : run.ended_at || run.updated_at;
+
+    let durationText = "Chưa bắt đầu";
+    if (run.started_at) {
+        const startMs = Date.parse(run.started_at);
+        const endMs = isRunning ? Date.now() : endIso ? Date.parse(endIso) : NaN;
+        if (!Number.isNaN(startMs) && !Number.isNaN(endMs)) {
+            const diffSec = Math.max(0, (endMs - startMs) / 1000);
+            if (diffSec === 0) {
+                durationText = "0 giây";
+            } else if (diffSec < 1) {
+                durationText = "< 1 giây";
+            } else {
+                durationText = formatDurationShort(diffSec);
+            }
+        } else {
+            durationText = "—";
+        }
+    }
+
+    const tooltipLines: string[] = [];
+    const createdText = formatRunTimestamp(run.created_at);
+    const startedText = formatRunTimestamp(run.started_at);
+    const pausedText = formatRunTimestamp(run.paused_at);
+    const endedText = formatRunTimestamp(run.ended_at);
+    if (createdText) tooltipLines.push(`Tạo lúc: ${createdText}`);
+    if (startedText) tooltipLines.push(`Bắt đầu: ${startedText}`);
+    if (pausedText) tooltipLines.push(`Tạm dừng: ${pausedText}`);
+    if (endedText) tooltipLines.push(`Kết thúc: ${endedText}`);
+
+    return { startText, durationText, isRunning, tooltipLines };
 }
 
 function formatSimTimeWindow(startIso: string | undefined, totalSeconds: number): string | null {
@@ -515,6 +571,38 @@ export default function UrbanSimConsolePage() {
             title: "Tiến độ",
             key: "progress",
             render: (_, rec) => <Text>{rec.step_count} / {rec.total_steps} tick</Text>,
+        },
+        {
+            title: "Thời gian",
+            key: "timing",
+            sorter: (a, b) => Date.parse(a.started_at || a.created_at) - Date.parse(b.started_at || b.created_at),
+            render: (_, rec) => {
+                const { startText, durationText, isRunning, tooltipLines } = getRunTimingInfo(rec);
+                const content = (
+                    <Space direction="vertical" size={0}>
+                        <Text>{startText}</Text>
+                        <Text type={isRunning ? "warning" : "secondary"} style={{ fontSize: 11 }}>
+                            <ClockCircleOutlined style={{ marginRight: 4 }} />
+                            {isRunning ? `Đang chạy · ${durationText}` : durationText}
+                        </Text>
+                    </Space>
+                );
+                return tooltipLines.length > 0 ? (
+                    <Tooltip
+                        title={
+                            <div style={{ fontSize: 12 }}>
+                                {tooltipLines.map((line) => (
+                                    <div key={line}>{line}</div>
+                                ))}
+                            </div>
+                        }
+                    >
+                        {content}
+                    </Tooltip>
+                ) : (
+                    content
+                );
+            },
         },
         {
             title: "Chi phí Token",
