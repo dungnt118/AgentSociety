@@ -1,8 +1,11 @@
 import type { RunPlaybackPayload } from "../../../services/urbanSimApi";
 import {
     CanvasRenderOptions,
+    computePlaybackLayout,
     PlaybackImageCache,
+    prerenderTerrainBitmaps,
     renderPlaybackFrameToCanvas,
+    TerrainBitmapSet,
 } from "./playbackCanvasRenderer";
 import {
     advancePlayhead,
@@ -45,7 +48,9 @@ export interface ExportVideoOptions {
     showCheckpoints: boolean;
     showZoneLabels: boolean;
     showAgentNames: boolean;
+    showBubbles?: boolean;
     followAgentId: number | null;
+    inspectedAgentId?: number | null;
     signal?: AbortSignal;
     onProgress?: (pct: number, statusText: string) => void;
     onVisibilityChange?: (isHidden: boolean) => void;
@@ -161,7 +166,9 @@ export async function exportPlaybackVideo(options: ExportVideoOptions): Promise<
         showCheckpoints,
         showZoneLabels,
         showAgentNames,
+        showBubbles = true,
         followAgentId,
+        inspectedAgentId = null,
         signal,
         onProgress,
         onVisibilityChange,
@@ -198,6 +205,9 @@ export async function exportPlaybackVideo(options: ExportVideoOptions): Promise<
     const startMs = index.minPlayheadMs;
     const endMs = index.maxPlayheadMs;
     const totalSpanMs = Math.max(1, endMs - startMs);
+    const ar = Number(data.map?.map_aspect_ratio || 1.6);
+    const layout = computePlaybackLayout(width, height, ar, showPip);
+    let terrainBitmaps: TerrainBitmapSet = {};
 
     const renderOpts: CanvasRenderOptions = {
         speed,
@@ -208,7 +218,10 @@ export async function exportPlaybackVideo(options: ExportVideoOptions): Promise<
         showCheckpoints,
         showZoneLabels,
         showAgentNames,
+        showBubbles,
         followAgentId,
+        inspectedAgentId,
+        terrainBitmaps,
     };
 
     const handleVisibility = () => {
@@ -222,9 +235,18 @@ export async function exportPlaybackVideo(options: ExportVideoOptions): Promise<
     let recorder: MediaRecorder | null = null;
 
     try {
-        onProgress?.(2, "Đang nạp ảnh bản đồ & khung hình đầu...");
+        onProgress?.(2, "Đang nạp ảnh bản đồ 2.5D & khung hình đầu...");
         if (data.map?.image_url) {
             await imageCache.load(data.map.image_url, signal);
+        } else {
+            const rasterScale = followAgentId !== null ? 1.65 : 1;
+            terrainBitmaps = await prerenderTerrainBitmaps(
+                data,
+                Math.round(layout.mapW * rasterScale),
+                Math.round(layout.mapH * rasterScale),
+                signal
+            );
+            renderOpts.terrainBitmaps = terrainBitmaps;
         }
 
         let playheadMs = startMs;
@@ -232,6 +254,7 @@ export async function exportPlaybackVideo(options: ExportVideoOptions): Promise<
             pacingMode,
             isMobile: false,
             followAgentId,
+            selectedAgentId: inspectedAgentId ?? undefined,
         });
         if (firstFrame.activePipCue?.screenshot_url) {
             await imageCache.load(firstFrame.activePipCue.screenshot_url, signal);
@@ -297,6 +320,7 @@ export async function exportPlaybackVideo(options: ExportVideoOptions): Promise<
                 pacingMode,
                 isMobile: false,
                 followAgentId,
+                selectedAgentId: inspectedAgentId ?? undefined,
             });
 
             // Opportunistically preload active and upcoming screenshots asynchronously
@@ -383,6 +407,12 @@ export async function exportPlaybackVideo(options: ExportVideoOptions): Promise<
                     // ignore
                 }
             });
+        }
+        for (const c of Object.values(terrainBitmaps)) {
+            if (c) {
+                c.width = 0;
+                c.height = 0;
+            }
         }
         imageCache.dispose();
         canvas.width = 0;

@@ -1,4 +1,5 @@
 import type {
+    AgentStatusRow,
     PolygonPoint,
     UrbanSimCheckpoint,
     ZoneType,
@@ -1007,4 +1008,150 @@ export function resolveZoneAwareAgentPositions<
             facingLeft,
         };
     });
+}
+
+// =====================================================================
+// Shared Visual Truth: Character Sprite Appearance & 2.5D Terrain Theme
+// (Used by Website SVG components and Export Video Canvas2D renderer)
+// =====================================================================
+
+export const RESIDENT_SHIRT_PALETTE = [
+    "#0ea5e9",
+    "#10b981",
+    "#f59e0b",
+    "#ec4899",
+    "#8b5cf6",
+    "#14b8a6",
+    "#f97316",
+    "#6366f1",
+] as const;
+
+export const SKIN_PALETTE = ["#f6d5b8", "#f1c7a6", "#e8b892", "#f5ceb0"] as const;
+
+export const HAIR_PALETTE = ["#1e293b", "#3f2e21", "#292524", "#4b5563"] as const;
+
+export interface SpriteAppearance {
+    shirt: string;
+    pants: string;
+    skin: string;
+    hair: string;
+    hatKind: "none" | "security_cap" | "hardhat";
+    longHair: boolean;
+}
+
+export function resolveSpriteAppearance(
+    agent: Pick<AgentStatusRow, "agent_id" | "full_name" | "role_code" | "group_type" | "life_state">
+): SpriteAppearance {
+    const id = Math.abs(Number(agent.agent_id || 1));
+    const rc = (agent.role_code || "").toUpperCase();
+    const lowName = (agent.full_name || "").toLowerCase();
+    const isFemale =
+        lowName.includes("bà ") ||
+        lowName.includes("chị ") ||
+        lowName.includes("cô ") ||
+        rc === "BQL_RECEPTIONIST";
+    const isSenior = lowName.includes("ông ") || lowName.includes("bà ");
+
+    const skin = SKIN_PALETTE[id % SKIN_PALETTE.length];
+    const hair = isSenior ? "#64748b" : HAIR_PALETTE[id % HAIR_PALETTE.length];
+
+    if (agent.group_type === "BQL") {
+        if (rc.includes("SEC")) {
+            return {
+                shirt: "#1d4ed8",
+                pants: "#0f172a",
+                skin,
+                hair,
+                hatKind: "security_cap",
+                longHair: false,
+            };
+        }
+        if (rc.includes("ENG") || rc.includes("TECH")) {
+            return {
+                shirt: "#0284c7",
+                pants: "#334155",
+                skin,
+                hair,
+                hatKind: "hardhat",
+                longHair: false,
+            };
+        }
+        if (rc === "BQL_RECEPTIONIST") {
+            return {
+                shirt: "#be185d",
+                pants: "#1e293b",
+                skin,
+                hair,
+                hatKind: "none",
+                longHair: true,
+            };
+        }
+        if (rc.includes("ACCOUNT")) {
+            return {
+                shirt: "#0f766e",
+                pants: "#1e293b",
+                skin,
+                hair,
+                hatKind: "none",
+                longHair: isFemale,
+            };
+        }
+        return {
+            shirt: "#1e40af",
+            pants: "#0f172a",
+            skin,
+            hair,
+            hatKind: "none",
+            longHair: isFemale,
+        };
+    }
+
+    return {
+        shirt: RESIDENT_SHIRT_PALETTE[id % RESIDENT_SHIRT_PALETTE.length],
+        pants: id % 2 === 0 ? "#334155" : "#475569",
+        skin,
+        hair,
+        hatKind: "none",
+        longHair: isFemale,
+    };
+}
+
+export interface TerrainThemeColors {
+    isNight: boolean;
+    isDuskOrDawn: boolean;
+    lawnBase: string;
+    lawnPatch: string;
+    pathCurb: string;
+    pathFill: string;
+    pavingGridStroke: string;
+    walkwayCenterStroke: string;
+}
+
+export function resolveTerrainTheme(clockHour: number, showAmbience: boolean): TerrainThemeColors {
+    const isNight = showAmbience && (clockHour >= 19 || clockHour < 5);
+    const isDuskOrDawn =
+        showAmbience && !isNight && ((clockHour >= 17 && clockHour < 19) || (clockHour >= 5 && clockHour < 7));
+    return {
+        isNight,
+        isDuskOrDawn,
+        lawnBase: isNight ? "#243140" : isDuskOrDawn ? "#e4e3d4" : "#e7efe3",
+        lawnPatch: isNight ? "#2b3a4b" : isDuskOrDawn ? "#dce0cd" : "#dce8d6",
+        pathCurb: isNight ? "#475569" : "#c7d0c0",
+        pathFill: isNight ? "#64748b" : "#efeadf",
+        pavingGridStroke: isNight ? "rgba(148,163,184,0.08)" : "rgba(100,116,139,0.06)",
+        walkwayCenterStroke: isNight ? "rgba(226,232,240,0.22)" : "rgba(148,163,184,0.34)",
+    };
+}
+
+export function resolveTreePalette(variant: number, isNight: boolean): { outerFill: string; innerFill: string } {
+    const outerFill =
+        variant === 0
+            ? isNight ? "#1e4620" : "#7cb369"
+            : variant === 1
+              ? isNight ? "#1b4332" : "#68a357"
+              : isNight ? "#264e36" : "#89be74";
+    return {
+        outerFill,
+        innerFill: isNight ? "#2d6a4f" : "#a3d18d",
+    };
 }

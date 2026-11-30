@@ -671,7 +671,9 @@ export const RunCinemaReplayPlayer: React.FC<RunCinemaReplayPlayerProps> = ({
                 showCheckpoints,
                 showZoneLabels,
                 showAgentNames,
+                showBubbles,
                 followAgentId: exportFollow ? followAgentId : null,
+                inspectedAgentId: activeInspectedAgentId,
                 signal: ctrl.signal,
                 onProgress: (pct, txt) => {
                     setExportPct(pct);

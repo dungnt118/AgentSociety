@@ -1,5 +1,6 @@
 import React from "react";
 import type { AgentStatusRow } from "../../../services/urbanSimApi";
+import { resolveSpriteAppearance } from "../utils/urbanWorldScene";
 
 interface CharacterSprite2DProps {
     agent: Pick<
@@ -13,107 +14,6 @@ interface CharacterSprite2DProps {
     size?: number;
     inTransit?: boolean;
     facingLeft?: boolean;
-}
-
-const RESIDENT_SHIRT_PALETTE = [
-    "#0ea5e9",
-    "#10b981",
-    "#f59e0b",
-    "#ec4899",
-    "#8b5cf6",
-    "#14b8a6",
-    "#f97316",
-    "#6366f1",
-];
-
-const SKIN_PALETTE = ["#f6d5b8", "#f1c7a6", "#e8b892", "#f5ceb0"];
-
-const HAIR_PALETTE = ["#1e293b", "#3f2e21", "#292524", "#4b5563"];
-
-interface SpriteAppearance {
-    shirt: string;
-    pants: string;
-    skin: string;
-    hair: string;
-    hatKind: "none" | "security_cap" | "hardhat";
-    longHair: boolean;
-}
-
-function resolveSpriteAppearance(
-    agent: CharacterSprite2DProps["agent"]
-): SpriteAppearance {
-    const id = Math.abs(Number(agent.agent_id || 1));
-    const rc = (agent.role_code || "").toUpperCase();
-    const lowName = (agent.full_name || "").toLowerCase();
-    const isFemale =
-        lowName.includes("bà ") ||
-        lowName.includes("chị ") ||
-        lowName.includes("cô ") ||
-        rc === "BQL_RECEPTIONIST";
-    const isSenior = lowName.includes("ông ") || lowName.includes("bà ");
-
-    const skin = SKIN_PALETTE[id % SKIN_PALETTE.length];
-    const hair = isSenior ? "#64748b" : HAIR_PALETTE[id % HAIR_PALETTE.length];
-
-    if (agent.group_type === "BQL") {
-        if (rc.includes("SEC")) {
-            return {
-                shirt: "#1d4ed8",
-                pants: "#0f172a",
-                skin,
-                hair,
-                hatKind: "security_cap",
-                longHair: false,
-            };
-        }
-        if (rc.includes("ENG") || rc.includes("TECH")) {
-            return {
-                shirt: "#0284c7",
-                pants: "#334155",
-                skin,
-                hair,
-                hatKind: "hardhat",
-                longHair: false,
-            };
-        }
-        if (rc === "BQL_RECEPTIONIST") {
-            return {
-                shirt: "#be185d",
-                pants: "#1e293b",
-                skin,
-                hair,
-                hatKind: "none",
-                longHair: true,
-            };
-        }
-        if (rc.includes("ACCOUNT")) {
-            return {
-                shirt: "#0f766e",
-                pants: "#1e293b",
-                skin,
-                hair,
-                hatKind: "none",
-                longHair: isFemale,
-            };
-        }
-        return {
-            shirt: "#1e40af",
-            pants: "#0f172a",
-            skin,
-            hair,
-            hatKind: "none",
-            longHair: isFemale,
-        };
-    }
-
-    return {
-        shirt: RESIDENT_SHIRT_PALETTE[id % RESIDENT_SHIRT_PALETTE.length],
-        pants: id % 2 === 0 ? "#334155" : "#475569",
-        skin,
-        hair,
-        hatKind: "none",
-        longHair: isFemale,
-    };
 }
 
 export const CharacterSprite2D: React.FC<CharacterSprite2DProps> = ({

@@ -1,15 +1,23 @@
 import React, { useId } from "react";
-import type { UrbanSimZone, WorldEventsState, ZoneTopologyCard } from "../../../services/urbanSimApi";
-import type { CompiledUrbanWorldScene } from "../utils/urbanWorldScene";
+import type { WorldEventsState } from "../../../services/urbanSimApi";
+import {
+    type CompiledUrbanWorldScene,
+    type ZoneSceneInput,
+    resolveTerrainTheme,
+    resolveTreePalette,
+} from "../utils/urbanWorldScene";
 
-interface UrbanWorldTerrainSvgProps {
+export interface UrbanWorldTerrainSvgProps {
     scene: CompiledUrbanWorldScene;
-    zones: Array<UrbanSimZone | ZoneTopologyCard>;
+    zones: Array<ZoneSceneInput & { open_incidents?: unknown[] }>;
     hasBgImage: boolean;
     clockHour: number;
     showAmbience: boolean;
     worldEvents?: WorldEventsState;
     mode: "edit" | "live";
+    idPrefix?: string;
+    widthPx?: number;
+    heightPx?: number;
 }
 
 export const UrbanWorldTerrainSvg: React.FC<UrbanWorldTerrainSvgProps> = ({
@@ -20,24 +28,25 @@ export const UrbanWorldTerrainSvg: React.FC<UrbanWorldTerrainSvgProps> = ({
     showAmbience,
     worldEvents,
     mode,
+    idPrefix,
+    widthPx,
+    heightPx,
 }) => {
-    const uid = useId().replace(/[^a-zA-Z0-9_-]/g, "");
+    const reactUid = useId().replace(/[^a-zA-Z0-9_-]/g, "");
+    const uid = idPrefix ? idPrefix.replace(/[^a-zA-Z0-9_-]/g, "") : reactUid;
     const ar = scene.aspectRatio || 1.6;
     const W = Number((100 * ar).toFixed(2));
     const sx = (x: number) => Number((x * ar).toFixed(2));
     const sy = (y: number) => Number(y.toFixed(2));
 
-    const isNight = showAmbience && (clockHour >= 19 || clockHour < 5);
-    const isDuskOrDawn = showAmbience && !isNight && ((clockHour >= 17 && clockHour < 19) || (clockHour >= 5 && clockHour < 7));
-
-    const lawnBase = isNight ? "#243140" : isDuskOrDawn ? "#e4e3d4" : "#e7efe3";
-    const lawnPatch = isNight ? "#2b3a4b" : isDuskOrDawn ? "#dce0cd" : "#dce8d6";
-    const pathCurb = isNight ? "#475569" : "#c7d0c0";
-    const pathFill = isNight ? "#64748b" : "#efeadf";
+    const { isNight, isDuskOrDawn, lawnBase, lawnPatch, pathCurb, pathFill } = resolveTerrainTheme(
+        clockHour,
+        showAmbience
+    );
 
     const zoneIncidentMap = new Map<string, { openCnt: number; hazardLvl: number }>();
     for (const z of zones) {
-        const openCnt = "open_incidents" in z ? z.open_incidents.length : 0;
+        const openCnt = Array.isArray(z.open_incidents) ? z.open_incidents.length : 0;
         const hz = mode === "live" ? worldEvents?.zone_hazards?.[z.zone_key] : undefined;
         zoneIncidentMap.set(z.zone_key, {
             openCnt,
@@ -45,21 +54,29 @@ export const UrbanWorldTerrainSvg: React.FC<UrbanWorldTerrainSvgProps> = ({
         });
     }
 
+    const svgStyle: React.CSSProperties =
+        widthPx && heightPx
+            ? { display: "block" }
+            : {
+                  position: "absolute",
+                  inset: 0,
+                  width: "100%",
+                  height: "100%",
+                  pointerEvents: "none",
+              };
+
     if (hasBgImage) {
         // Respect user-uploaded architectural blueprint: render subtle night lamps only
         if (!isNight && !isDuskOrDawn) return null;
         return (
             <svg
+                xmlns="http://www.w3.org/2000/svg"
                 data-testid="urban-world-terrain-svg"
+                width={widthPx}
+                height={heightPx}
                 viewBox={`0 0 ${W} 100`}
                 preserveAspectRatio="none"
-                style={{
-                    position: "absolute",
-                    inset: 0,
-                    width: "100%",
-                    height: "100%",
-                    pointerEvents: "none",
-                }}
+                style={svgStyle}
             >
                 {scene.lamps.map((lp) => (
                     <circle
@@ -76,16 +93,13 @@ export const UrbanWorldTerrainSvg: React.FC<UrbanWorldTerrainSvgProps> = ({
 
     return (
         <svg
+            xmlns="http://www.w3.org/2000/svg"
             data-testid="urban-world-terrain-svg"
+            width={widthPx}
+            height={heightPx}
             viewBox={`0 0 ${W} 100`}
             preserveAspectRatio="none"
-            style={{
-                position: "absolute",
-                inset: 0,
-                width: "100%",
-                height: "100%",
-                pointerEvents: "none",
-            }}
+            style={svgStyle}
         >
             <defs>
                 <style>{`
@@ -384,13 +398,7 @@ export const UrbanWorldTerrainSvg: React.FC<UrbanWorldTerrainSvgProps> = ({
                 const tx = sx(tr.x);
                 const ty = sy(tr.y);
                 const r = tr.radius;
-                const outerFill =
-                    tr.variant === 0
-                        ? isNight ? "#1e4620" : "#7cb369"
-                        : tr.variant === 1
-                          ? isNight ? "#1b4332" : "#68a357"
-                          : isNight ? "#264e36" : "#89be74";
-                const innerFill = isNight ? "#2d6a4f" : "#a3d18d";
+                const { outerFill, innerFill } = resolveTreePalette(tr.variant, isNight);
                 return (
                     <g key={tr.id}>
                         <ellipse cx={tx + 0.55} cy={ty + 0.75} rx={r * 0.95} ry={r * 0.78} fill="rgba(15,23,42,0.16)" />
