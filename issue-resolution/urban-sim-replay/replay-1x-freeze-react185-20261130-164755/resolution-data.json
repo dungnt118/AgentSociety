@@ -1,0 +1,169 @@
+{
+  "schemaVersion": "1.0.0",
+  "projectName": "AgentSociety",
+  "businessDomain": "urban-sim-replay",
+  "moduleSlug": "urban-sim-replay",
+  "issueId": "replay-1x-freeze-react185",
+  "issueTitle": "Cinema Replay ở tốc độ 1x bị dừng nửa chừng và kẹt nút Tạm dừng (React Error #185)",
+  "sessionFolderName": "replay-1x-freeze-react185-20261130-164755",
+  "createdAt": "2026-11-30T09:47:55.368Z",
+  "resolvedAt": "2026-11-30T10:02:30.000Z",
+  "verdict": "VERIFIED_DOD_LEVEL_1",
+  "dockerEnvironment": {
+    "composeFile": "docker-compose.local.yml",
+    "containers": [
+      "agentsociety-gateway-1",
+      "agentsociety-backend-1"
+    ],
+    "appBaseUrl": "http://127.0.0.1:5173",
+    "apiBaseUrl": "http://127.0.0.1:5173/api"
+  },
+  "reproScript": {
+    "relativePath": "repro-scenario.mjs",
+    "executionCommand": "node repro-scenario.mjs --phase after",
+    "sha256AtStep1": "ee27808edbf0096ca63ea3987f34ef34b529bf86685027f10416e5f9a6483d9c",
+    "lockedAt": "2026-11-30T09:48:57.403Z"
+  },
+  "rootCause": {
+    "expectedBehavior": "Khi người dùng chuyển sang tab Xem lại Video (Replay), chọn tốc độ 1x, bấm hoặc kéo thanh tua thời gian rồi nhấn Phát, Cinema Replay phải chạy mượt liên tục cho tới cuối mốc thời gian (08:20:00) và chuyển nút thành Phát lại để xem lại bình thường, không phát sinh lỗi React hay treo khung hình.",
+    "actualBuggyBehavior": "Sau khi bấm vào thanh tua (Slider) rồi nhấn Phát ở tốc độ 1x, video chỉ chạy được khoảng ~1–1.5 giây (~50 khung hình, dừng ở khoảng 08:10:50 hoặc 08:11:58) rồi đứng yên hoàn toàn. Nút điều khiển kẹt ở trạng thái '|| Tạm dừng' và console ném ngoại lệ 'Minified React error #185' (Maximum update depth exceeded); mỗi lần bấm Tạm dừng rồi Phát lại chỉ nhích thêm ~50 khung hình rồi dừng tiếp.",
+    "technicalExplanation": "Có 2 tầng nguyên nhân kết hợp: (1) Ban đầu RunCinemaReplayPlayer.tsx đặt side-effect setPlaying(false) bên trong updater của setPlayheadMs. (2) Nguyên nhân gốc rễ sâu hơn nằm ở Ant Design <Slider> (@rc-component/slider/es/hooks/useDrag.js:27-31) gọi setCacheValues(rawValues) đồng bộ bên trong useLayoutEffect mỗi khi prop value đổi mảng mới, đồng thời antd/es/slider/index.js mount cổng Portal SliderTooltip cùng listener document.mouseup -> raf(setFocusOpen). Dưới React 19 (react-dom-client, NESTED_UPDATE_LIMIT = 50), mỗi khung hình 1x (~1000ms sim/frame ở 60fps) liên tiếp kích hoạt nested sync update trong commit phase khiến nestedUpdateCount > 50 và ném Error(185) ngay tại dòng setPlayheadSync(res.nextMs) trước khi requestAnimationFrame(step) kịp hẹn khung tiếp theo. Vì thế vòng lặp animation chết hẳn trong khi state playing vẫn kẹt là true. Tốc độ 10x ít lộ lỗi hơn vì toàn bộ run chỉ kéo dài ~40 khung hình (< 50), kết thúc trước khi chạm trần 50 lần.",
+    "sourceLocations": [
+      "frontend/src/pages/UrbanSim/components/RunCinemaReplayPlayer.tsx:256-281 (vòng lặp requestAnimationFrame 60fps gọi setPlayheadSync mỗi frame)",
+      "frontend/src/pages/UrbanSim/components/RunCinemaReplayPlayer.tsx:759-780 (Ant Design <Slider> dùng @rc-component/slider + SliderTooltip Portal)",
+      "frontend/node_modules/@rc-component/slider/es/hooks/useDrag.js:27-31 (useLayoutEffect gọi setCacheValues đồng bộ khi rawValues đổi)",
+      "frontend/src/pages/UrbanSim/utils/playbackEngine.ts:515 (điều kiện biên ticks.length <= 1)"
+    ],
+    "fixSummary": "Loại bỏ hoàn toàn phụ thuộc Ant Design <Slider> (@rc-component/slider & SliderTooltip Portal) khỏi RunCinemaReplayPlayer.tsx và thay bằng component thanh tua thuần React ReplayTimelineScrubber (không dùng useLayoutEffect, giữ class .ant-slider, hỗ trợ click/kéo chuột/cảm ứng/phím mũi tên và pill hiển thị giờ thuần CSS khi tạm dừng); đồng thời chuẩn hóa nhịp commit của vòng requestAnimationFrame ở 30 FPS (MIN_FRAME_COMMIT_MS = 32ms) với playheadMsRef; sửa điều kiện biên playbackEngine.ts từ ticks.length <= 1 thành ticks.length === 0.",
+    "modifiedFiles": [
+      {
+        "path": "frontend/src/pages/UrbanSim/components/RunCinemaReplayPlayer.tsx",
+        "change": "Thêm component ReplayTimelineScrubber thuần React (zero useLayoutEffect, zero Portal), thay <Slider> và xóa import Slider; dùng playheadMsRef + setPlayheadSync và nhịp commit rAF 32ms (~30 FPS)."
+      },
+      {
+        "path": "frontend/src/pages/UrbanSim/utils/playbackEngine.ts",
+        "change": "Sửa điều kiện biên tại dòng 515 từ data.ticks.length <= 1 thành data.ticks.length === 0."
+      }
+    ]
+  },
+  "beforeEvidence": {
+    "status": "REPRODUCED_FAIL",
+    "executedAt": "2026-11-30T09:48:24.000Z",
+    "summary": "Kịch bản repro-scenario.mjs tái hiện đúng lỗi trên bản Docker chưa sửa: sau khi chọn 1x, bấm vào .ant-slider (nhảy tới 08:07:59) rồi bấm Phát, đồng hồ tiến tới 08:10:21 -> 08:10:50 (~1.0s) thì đứng im hoàn toàn suốt 15s, nút kẹt chữ 'Tạm dừng' và trang phát sinh Uncaught Error: Minified React error #185.",
+    "httpOrEventCheck": {
+      "endpointOrTrigger": "Playwright Desktop 1440x900 trên http://gateway:5173/urban-sim/proj_5737687c333e/runs/urbrun_021_1b4efa/monitor?tab=replay",
+      "statusCodeOrOutcome": "FAILED (Exit Code 1) · Uncaught pageerror: Minified React error #185",
+      "requestSnippet": "1x -> click .ant-slider tại 40% (08:07:59) -> click [data-testid='replay-play-pause-btn'] -> monitor 15s",
+      "responseSnippet": "t_sec=0.5s: 08:10:21 -> t_sec=1.0s..15.0s: đóng băng ở '08:10:50 · 26/11/2026', btn='Tạm dừng', freeze_detected=true"
+    },
+    "databaseOrStateCheck": {
+      "targetEntityOrTable": "React UI Playhead / rAF Loop State",
+      "observedState": "playing=true nhưng rafId đã chết do setPlayheadSync ném Error #185 trước khi gọi lại window.requestAnimationFrame(step)."
+    },
+    "containerLogsSnippet": "Gateway HTTP 200 cho GET /api/v1/urban-sim/projects/proj_5737687c333e/runs/urbrun_021_1b4efa/playback (98089 bytes); lỗi xảy ra thuần túy ở React render/commit phía client.",
+    "screenshots": [
+      {
+        "path": "artifacts/before/screenshots/replay-1x-state.png",
+        "caption": "TRƯỚC KHI SỬA: Đồng hồ Replay 1x đóng băng tại 08:10:50 · 26/11/2026 trong khi nút vẫn kẹt '|| Tạm dừng' vì Error #185."
+      }
+    ]
+  },
+  "afterEvidence": {
+    "status": "VERIFIED_PASS",
+    "executedAt": "2026-11-30T10:00:02.000Z",
+    "reproScriptSha256": "ee27808edbf0096ca63ea3987f34ef34b529bf86685027f10416e5f9a6483d9c",
+    "summary": "Chạy lại nguyên vẹn kịch bản khóa SHA-256 trên Docker gateway mới (Vòng 2): chọn 1x, bấm .ant-slider tại 40%, bấm Phát -> đồng hồ chạy liên tục qua từng mốc 08:10:17 -> 08:15:29 -> 08:20:00 trong 10.0s, tự chuyển nút thành 'Phát lại', bấm Phát lại tiếp tục chạy mượt qua 08:04:06 với 0 lỗi trang và 0 lỗi console.",
+    "httpOrEventCheck": {
+      "endpointOrTrigger": "node repro-scenario.mjs --phase after (SHA-256 khớp 100%)",
+      "statusCodeOrOutcome": "PASSED (Exit Code 0) · page_errors=[], console_errors=[], freeze_detected=false",
+      "requestSnippet": "GET /api/v1/urban-sim/projects/proj_5737687c333e/runs/urbrun_021_1b4efa/playback -> HTTP 200 OK",
+      "responseSnippet": "t_sec=10.0s: clock='08:20:00 · 26/11/2026', btn='Phát lại', reached_end=true, replay_restart_ok=true"
+    },
+    "databaseOrStateCheck": {
+      "targetEntityOrTable": "API & Runtime Playback State (Run #21 & Run #20)",
+      "observedState": "Gateway Nginx (192.168.128.2) & Backend FastAPI (Up healthy) trả HTTP 200 OK sạch cho toàn bộ request /state, /events, /playback; UI không rò rỉ frame hay kẹt state playing."
+    },
+    "containerLogsSnippet": "INFO: 192.168.128.3 - GET /api/v1/urban-sim/projects/proj_5737687c333e/runs/urbrun_021_1b4efa/playback HTTP/1.1 200 OK | GET .../urbrun_020_de7e27/playback HTTP/1.1 200 OK (0 HTTP 4xx/5xx, 0 traceback)",
+    "screenshots": [
+      {
+        "path": "artifacts/after/screenshots/replay-1x-state.png",
+        "caption": "SAU KHI SỬA (Green Gate): Replay 1x chạy trọn vẹn tới 08:20:00 · 26/11/2026 và nút chuyển thành 'Phát lại' với 0 lỗi."
+      },
+      {
+        "path": "artifacts/after/screenshots/human-like-run21-desktop.png",
+        "caption": "Human-Like Test Run #21 Desktop (1440x900): Sau F5 reload và bấm Phát lại từ cuối, đồng hồ tiếp tục chạy mượt qua 08:01:32 cùng tia COMM & Kính X-Quang."
+      },
+      {
+        "path": "artifacts/after/screenshots/human-like-run20-mobile.png",
+        "caption": "Hồi quy Run #20 Mobile (390x844): Chọn 1x + chạm thanh tua + phát liên tục tới 08:16:56, không tràn ngang."
+      }
+    ]
+  },
+  "humanLikeChecks": [
+    {
+      "step": "1. Mở trang Tổng quan Run #21 -> chuyển tab Xem lại Video (Replay)",
+      "expected": "Hiển thị đầy đủ trình phát Replay, không lỗi console/network.",
+      "observed": "Tab Replay hiển thị sạch sẽ (overview_to_replay_tab=true, 0 console/page/HTTP errors).",
+      "status": "PASS"
+    },
+    {
+      "step": "2. Hover lên thanh tua ReplayTimelineScrubber (.ant-slider) khi tạm dừng",
+      "expected": "Hiện pill hiển thị giờ chính xác tại vị trí con trỏ.",
+      "observed": "Hiện pill thời gian '08:07:00' đúng tọa độ trỏ chuột.",
+      "status": "PASS"
+    },
+    {
+      "step": "3. Kéo chuột (drag) trên thanh tua từ 20% sang 45%",
+      "expected": "Đồng hồ và vị trí nhân vật trên canvas tua mượt theo thao tác kéo.",
+      "observed": "Đồng hồ dịch chuyển mượt từ 08:03:59 sang 08:08:59 · 26/11/2026.",
+      "status": "PASS"
+    },
+    {
+      "step": "4. Đổi tốc độ 0.5x -> 2x -> 1x kèm Tạm dừng / Tiếp tục nhiều lần",
+      "expected": "Tất cả tốc độ chạy ổn định, bấm Tạm dừng và Phát lại vẫn tiếp tục tiến thời gian.",
+      "observed": "0.5x tiến 08:08:59->08:10:48; 2x tiến 08:10:53->08:13:54; 1x Pause/Resume 2 lượt liên tiếp đều tiến đều 08:14:10->08:15:23 và 08:15:25->08:16:37.",
+      "status": "PASS"
+    },
+    {
+      "step": "5. Bấm các mốc Hotspot sự kiện & chuyển chế độ Nhịp điện ảnh <-> 1:1 Sim-Time",
+      "expected": "Nhảy đúng mốc sự kiện, cập nhật X-Quang Nội tâm, chuyển pacing không văng lỗi.",
+      "observed": "31 hotspots hoạt động; nhảy mốc 08:04:46 -> 08:12:30, X-Quang hiển thị bình thường; 1:1 Sim-Time tiến 08:12:30 -> 08:14:00.",
+      "status": "PASS"
+    },
+    {
+      "step": "6. Bấm F5 Reload, chọn 1x, click thanh tua 50%, chạy hết 08:20:00 rồi bấm Phát lại",
+      "expected": "Không mất ổn định sau reload, chạy hết về 08:20:00 và bấm Phát lại chạy tiếp bình thường.",
+      "observed": "Chạm mốc 08:20:00 -> Phát lại, sau khi bấm Phát lại chạy mượt qua 08:01:28 (08:01:32 lúc chụp ảnh).",
+      "status": "PASS"
+    },
+    {
+      "step": "7. Hồi quy Run #20 trên Mobile 390x844 (1x + chạm thanh tua + Phát 3s)",
+      "expected": "Chạy mượt liên tục ở 1x trên mobile, không tràn chiều ngang, 0 lỗi HTTP/JS.",
+      "observed": "Đồng hồ tiến từ 08:13:56 lên 08:16:54 (08:16:56 lúc chụp), scrollWidth <= innerWidth + 4, 0 lỗi.",
+      "status": "PASS"
+    }
+  ],
+  "regressionSuite": {
+    "command": "npm run lint && npx tsc --noEmit && npm run build (plus Docker E2E Run #21 Desktop & Run #20 Mobile)",
+    "status": "PASS",
+    "summary": "ESLint (--max-warnings=0): 0 lỗi; TypeScript (tsc --noEmit): 0 lỗi; Vite build: thành công (3.20s); Container gateway & backend Up/Healthy; Hồi quy E2E Run #21 Desktop & Run #20 Mobile: 100% PASS."
+  },
+  "iterations": [
+    {
+      "iteration": 1,
+      "finding": "Phát hiện hàm cập nhật setPlayheadMs chứa side-effect setPlaying(false) và phỏng đoán SliderTooltip forceAlign rAF gây vòng lặp.",
+      "fixApplied": "Tách playheadMsRef + setPlayheadSync, làm tròn slider value theo 1000ms và truyền tooltip={playing ? { open: false, formatter: null } : ...}.",
+      "outcome": "STILL_FAILING — Build thành công nhưng chạy lại repro-scenario.mjs --phase after vẫn văng Minified React error #185 sau ~50 frame (~1s) tại 08:10:48. Điều tra sâu @rc-component/slider cho thấy chính useDrag.js useLayoutEffect gọi setCacheValues đồng bộ mỗi frame mới là nguyên nhân gốc."
+    },
+    {
+      "iteration": 2,
+      "finding": "Xác nhận @rc-component/slider/es/hooks/useDrag.js:27-31 gọi setCacheValues trong useLayoutEffect mỗi khi value đổi kết hợp Portal SliderTooltip kích hoạt nestedUpdateCount > 50 trong React 19.",
+      "fixApplied": "Xóa hẳn Ant Design <Slider>, viết component ReplayTimelineScrubber thuần React (zero useLayoutEffect, zero Portal, giữ .ant-slider) và chuẩn hóa nhịp commit rAF ~30 FPS (MIN_FRAME_COMMIT_MS = 32ms).",
+      "outcome": "VERIFIED_PASS — repro-scenario.mjs --phase after PASS 100% (Exit Code 0, SHA-256 nguyên vẹn), toàn bộ 7 kiểm tra Human-Like & Mobile trên Run #21 và Run #20 PASS 100% không cần chỉnh thêm code."
+    }
+  ],
+  "environmentParity": [
+    "Kiểm thử toàn phần trực tiếp trên cụm Docker Desktop cục bộ (docker-compose.local.yml) phục vụ qua Nginx gateway cổng 5173 giống kiến trúc deploy thật.",
+    "Trình duyệt Playwright Headless Chromium chạy trực diện qua mạng nội bộ Docker (http://gateway:5173) với đúng bản production vite build."
+  ]
+}

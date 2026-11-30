@@ -1,5 +1,6 @@
 from .charts import validate_chart_file, validate_chart_script
 from .claims import validate_claims
+from .distortion import validate_distortion_audit
 from .explore import validate_explore
 from .plan import validate_plan
 from .refine import validate_refine
@@ -11,6 +12,7 @@ __all__ = [
     "validate_chart_file",
     "validate_chart_script",
     "validate_claims",
+    "validate_distortion_audit",
     "validate_explore",
     "validate_plan",
     "validate_refine",

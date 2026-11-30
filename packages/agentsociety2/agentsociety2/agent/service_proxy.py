@@ -89,12 +89,15 @@ class ReplayLike(Protocol):
 class LLMClients:
     """按角色组织的 LLM client 集合。
 
-    Agent 使用 ``default``,env router 使用 ``coder`` / ``default`` 。
+    Agent sử dụng ``default`` (CPU tuyến công cụ) và tùy chọn ``behavior`` (GPU tuyến hành vi),
+    env router sử dụng ``coder`` / ``default`` 。
     """
 
     coder: Any
     default: Any
     embedding: Any | None = None
+    behavior: Any | None = None
+    dual_model_active: bool = False
 
 
 @dataclass
@@ -126,8 +129,17 @@ class ServiceProxy:
         from agentsociety2.config.llm_dispatcher import merge_token_stats
 
         deltas: list[dict] = []
-        for client in (self.llm.default, self.llm.coder, self.llm.embedding):
-            if client is not None and hasattr(client, "take_token_stats"):
+        seen_ids: set[int] = set()
+        for client in (
+            self.llm.default,
+            self.llm.coder,
+            self.llm.behavior,
+            self.llm.embedding,
+        ):
+            if client is None or id(client) in seen_ids:
+                continue
+            seen_ids.add(id(client))
+            if hasattr(client, "take_token_stats"):
                 deltas.append(client.take_token_stats())
         return merge_token_stats(*deltas) if deltas else {}
 
@@ -194,16 +206,20 @@ def build_service_proxy(
         :class:`~agentsociety2.storage.replay_proxy.ReplayProxy` 时被忽略。
     :returns: 接线完备的 :class:`ServiceProxy` 。
     """
+    from agentsociety2.config.config import is_behavior_llm_configured
     from agentsociety2.config.llm_dispatcher import build_client_for_role
     from agentsociety2.storage.replay_proxy import ReplayProxy
     from agentsociety2.trace import TraceProxy
 
+    behavior_configured = is_behavior_llm_configured()
     llm = LLMClients(
         coder=build_client_for_role("coder"),
         default=build_client_for_role("default"),
         embedding=build_client_for_role("embedding")
         if _role_configured("embedding")
         else None,
+        behavior=build_client_for_role("behavior") if behavior_configured else None,
+        dual_model_active=behavior_configured,
     )
 
     # Trace wiring: a pre-built TraceProxy wins; otherwise build one. Trace is

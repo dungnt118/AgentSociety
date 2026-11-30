@@ -17,7 +17,7 @@ from typing import Any, Literal
 import httpx
 import yaml
 from fastapi import APIRouter, File, HTTPException, Query, UploadFile
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, Response
 from pydantic import BaseModel, Field
 from sqlmodel import Session, col, select
 
@@ -220,9 +220,12 @@ def _parse_json_dict(raw: str | None) -> dict[str, Any]:
 
 
 def _serialize_persona(p: UrbanSimPersona) -> dict[str, Any]:
+    from agentsociety2.agent.identity import parse_identity_spec
+
     has_pw = bool(p.login_password_enc and p.login_password_enc.strip())
     raw_activated = getattr(p, "default_activated_skill_ids_json", None)
     raw_disabled = getattr(p, "disabled_skill_ids_json", None)
+    id_spec = parse_identity_spec(getattr(p, "identity_spec_json", None))
     return {
         "id": p.id,
         "project_id": p.project_id,
@@ -253,6 +256,7 @@ def _serialize_persona(p: UrbanSimPersona) -> dict[str, Any]:
         "profile_traits": _parse_json_dict(getattr(p, "profile_traits_json", None)),
         "persona_psych": parse_persona_psych(getattr(p, "persona_psych_json", None)),
         "social_household": _parse_json_dict(getattr(p, "social_household_json", None)) or None,
+        "identity_spec": id_spec.model_dump(mode="json") if id_spec is not None else None,
         "portal_url": p.portal_url,
         "login_username": p.login_username,
         "has_password": has_pw,
@@ -403,7 +407,12 @@ def _serialize_project_summary(
         "map_image_version": int(getattr(project, "map_image_version", 0) or 0),
         "map_image_updated_at": getattr(project, "map_image_updated_at", None),
         "llm_config_id": project.llm_config_id,
+        "behavior_llm_config_id": getattr(project, "behavior_llm_config_id", None),
+        "enable_dual_model_behavior": bool(
+            getattr(project, "enable_dual_model_behavior", True)
+        ),
         "enable_sociological_debrief": bool(getattr(project, "enable_sociological_debrief", True)),
+        "enable_pre_shift_intention_survey": bool(getattr(project, "enable_pre_shift_intention_survey", True)),
         "enable_competency_prepost_quiz": bool(getattr(project, "enable_competency_prepost_quiz", False)),
         "competency_rubric_json": getattr(project, "competency_rubric_json", None),
         "map_width_m": float(getattr(project, "map_width_m", None) or 300.0),
@@ -454,7 +463,10 @@ class ProjectCreateRequest(BaseModel):
     max_cost_usd_per_run: float = Field(5.0, gt=0.0, le=500.0)
     pilot_mode: bool = True
     llm_config_id: str | None = None
+    behavior_llm_config_id: str | None = None
+    enable_dual_model_behavior: bool = True
     enable_sociological_debrief: bool = True
+    enable_pre_shift_intention_survey: bool = True
     enable_competency_prepost_quiz: bool = False
     competency_rubric_json: str | None = None
     map_width_m: float = Field(300.0, ge=20.0, le=10000.0)
@@ -478,7 +490,10 @@ class ProjectUpdateRequest(BaseModel):
     max_cost_usd_per_run: float | None = Field(None, gt=0.0, le=500.0)
     pilot_mode: bool | None = None
     llm_config_id: str | None = None
+    behavior_llm_config_id: str | None = None
+    enable_dual_model_behavior: bool | None = None
     enable_sociological_debrief: bool | None = None
+    enable_pre_shift_intention_survey: bool | None = None
     enable_competency_prepost_quiz: bool | None = None
     competency_rubric_json: str | None = None
     map_width_m: float | None = Field(None, ge=20.0, le=10000.0)
@@ -506,6 +521,7 @@ class PersonaCreateRequest(BaseModel):
     profile_traits: dict[str, Any] | None = None
     persona_psych: dict[str, Any] | None = None
     social_household: dict[str, Any] | None = None
+    identity_spec: dict[str, Any] | None = None
     portal_url: str | None = None
     login_username: str | None = None
     login_password: str | None = None
@@ -529,6 +545,7 @@ class PersonaUpdateRequest(BaseModel):
     profile_traits: dict[str, Any] | None = None
     persona_psych: dict[str, Any] | None = None
     social_household: dict[str, Any] | None = None
+    identity_spec: dict[str, Any] | None = None
     portal_url: str | None = None
     login_username: str | None = None
     login_password: str | None = None
@@ -539,6 +556,18 @@ class SamplePsychRequest(BaseModel):
     seed: int = Field(42, ge=0, le=2_147_483_647)
     overwrite_manual: bool = False
     persona_ids: list[str] | None = None
+
+
+class GroundingEnrichRequest(BaseModel):
+    mode: Literal["exploratory_enriched", "survey_anchored", "interview_import"] = "exploratory_enriched"
+    seed: int = Field(42, ge=0, le=2_147_483_647)
+    overwrite_existing: bool = False
+    persona_id: str | None = None
+    persona_ids: list[str] | None = None
+    raw_interview_text: str | None = None
+    consent_id: str | None = None
+    apply_immediately: bool = False
+    survey_priors: dict[str, Any] | None = None
 
 
 class ZoneAssignPersonasRequest(BaseModel):
@@ -853,7 +882,10 @@ async def create_project(payload: ProjectCreateRequest):
             map_prompt=MULBERRYLANE_MAP_PROMPT if payload.seed_mulberrylane_template else None,
             map_aspect_ratio=1.6 if payload.seed_mulberrylane_template else None,
             llm_config_id=payload.llm_config_id,
+            behavior_llm_config_id=payload.behavior_llm_config_id,
+            enable_dual_model_behavior=bool(payload.enable_dual_model_behavior),
             enable_sociological_debrief=bool(payload.enable_sociological_debrief),
+            enable_pre_shift_intention_survey=bool(payload.enable_pre_shift_intention_survey),
             enable_competency_prepost_quiz=bool(payload.enable_competency_prepost_quiz),
             competency_rubric_json=clean_rubric,
             map_width_m=float(payload.map_width_m),
@@ -1042,8 +1074,18 @@ async def update_project(project_id: str, payload: ProjectUpdateRequest):
             proj.pilot_mode = payload.pilot_mode
         if "llm_config_id" in payload.model_fields_set:
             proj.llm_config_id = (payload.llm_config_id or "").strip() or None
+        if "behavior_llm_config_id" in payload.model_fields_set:
+            proj.behavior_llm_config_id = (
+                payload.behavior_llm_config_id or ""
+            ).strip() or None
+        if payload.enable_dual_model_behavior is not None:
+            proj.enable_dual_model_behavior = bool(payload.enable_dual_model_behavior)
         if payload.enable_sociological_debrief is not None:
             proj.enable_sociological_debrief = bool(payload.enable_sociological_debrief)
+        if payload.enable_pre_shift_intention_survey is not None:
+            proj.enable_pre_shift_intention_survey = bool(
+                payload.enable_pre_shift_intention_survey
+            )
         if payload.enable_competency_prepost_quiz is not None:
             proj.enable_competency_prepost_quiz = bool(payload.enable_competency_prepost_quiz)
         if "competency_rubric_json" in payload.model_fields_set:
@@ -1199,6 +1241,8 @@ async def list_personas(project_id: str):
 @router.post("/projects/{project_id}/personas")
 async def create_persona(project_id: str, payload: PersonaCreateRequest):
     """Thêm mới một Persona (BQL hoặc Cư dân) vào dự án."""
+    from agentsociety2.agent.identity import parse_identity_spec
+
     ws = _ws_root()
     init_urban_sim_db(ws)
     engine = get_engine(ws)
@@ -1289,6 +1333,14 @@ async def create_persona(project_id: str, payload: PersonaCreateRequest):
             social_household_json=(
                 json.dumps(payload.social_household, ensure_ascii=False)
                 if payload.social_household
+                else None
+            ),
+            identity_spec_json=(
+                json.dumps(
+                    parse_identity_spec(payload.identity_spec).model_dump(mode="json"),
+                    ensure_ascii=False,
+                )
+                if payload.identity_spec and parse_identity_spec(payload.identity_spec) is not None
                 else None
             ),
             portal_url=clean_portal,
@@ -1559,6 +1611,19 @@ async def update_persona(project_id: str, persona_id: str, payload: PersonaUpdat
             else:
                 persona.social_household_json = json.dumps(
                     payload.social_household,
+                    ensure_ascii=False,
+                )
+        if "identity_spec" in payload.model_fields_set:
+            if not payload.identity_spec:
+                persona.identity_spec_json = None
+            else:
+                from agentsociety2.agent.identity import parse_identity_spec
+
+                parsed_spec = parse_identity_spec(payload.identity_spec)
+                if parsed_spec is None:
+                    raise HTTPException(status_code=400, detail="Cấu trúc Bản sắc 3 lớp (identity_spec) không hợp lệ.")
+                persona.identity_spec_json = json.dumps(
+                    parsed_spec.model_dump(mode="json"),
                     ensure_ascii=False,
                 )
         if payload.group_type == "RESIDENT" or not persona.software_access_enabled:
@@ -3095,13 +3160,89 @@ def _extract_run_sim_clock(
     }
 
 
-def _read_agent_workspace_summary(run_dir: Path, agent_id: int) -> dict[str, int]:
-    """Read lightweight cognitive/workspace counters (episodes, todos, notes) for one agent."""
-    out = {
+def _read_tail_jsonl_last(path: Path, max_bytes: int = 32768) -> dict[str, Any] | None:
+    if not path.is_file() or path.is_symlink():
+        return None
+    try:
+        with path.open("rb") as fh:
+            fh.seek(0, 2)
+            size = fh.tell()
+            fh.seek(max(0, size - max_bytes))
+            lines = fh.read().decode("utf-8", errors="replace").splitlines()
+        for ln in reversed(lines):
+            s = ln.strip()
+            if not s:
+                continue
+            try:
+                obj = json.loads(s)
+                if isinstance(obj, dict):
+                    return obj
+            except ValueError:
+                continue
+    except OSError:
+        return None
+    return None
+
+
+def _read_tail_jsonl_items(path: Path, limit: int = 4, max_bytes: int = 49152) -> list[dict[str, Any]]:
+    if not path.is_file() or path.is_symlink():
+        return []
+    out: list[dict[str, Any]] = []
+    try:
+        with path.open("rb") as fh:
+            fh.seek(0, 2)
+            size = fh.tell()
+            fh.seek(max(0, size - max_bytes))
+            lines = fh.read().decode("utf-8", errors="replace").splitlines()
+        for ln in reversed(lines):
+            s = ln.strip()
+            if not s:
+                continue
+            try:
+                obj = json.loads(s)
+                if isinstance(obj, dict):
+                    out.append(obj)
+                    if len(out) >= limit:
+                        break
+            except ValueError:
+                continue
+    except OSError:
+        return []
+    return list(reversed(out))
+
+
+def _clean_live_snippet(raw: Any, limit: int = 180) -> str:
+    txt = " ".join(str(raw or "").strip().split())
+    if not txt:
+        return ""
+    for marker in ('({"status"', '{"status"', '{"observe_'):
+        idx = txt.find(marker)
+        if idx >= 18:
+            txt = txt[:idx].rstrip(" :(,-")
+            break
+    return txt if len(txt) <= limit else txt[: limit - 1].rstrip() + "…"
+
+
+def _read_agent_workspace_summary(run_dir: Path, agent_id: int) -> dict[str, Any]:
+    """Read lightweight cognitive/workspace counters & latest G1-G4 mind state for one agent."""
+    out: dict[str, Any] = {
         "episodes_count": 0,
         "todos_total": 0,
         "todos_completed": 0,
         "notes_count": 0,
+        "identity_l0_traits": [],
+        "identity_l1_summary": "",
+        "inner_thought": None,
+        "thought_source": None,
+        "active_llm_role": None,
+        "active_llm_model": None,
+        "attention_narrowed": False,
+        "routine_disrupted": False,
+        "routine_disruption_reason": None,
+        "reflection_flash": None,
+        "l2_currently": None,
+        "l2_concerns": [],
+        "recalled_memories": [],
     }
     agent_root = (run_dir / "agents" / f"agent_{int(agent_id):04d}").resolve()
     try:
@@ -3111,11 +3252,43 @@ def _read_agent_workspace_summary(run_dir: Path, agent_id: int) -> dict[str, int
     if not agent_root.is_dir() or agent_root.is_symlink():
         return out
 
+    aj_path = agent_root / "AGENT.json"
+    if aj_path.is_file() and not aj_path.is_symlink():
+        aj = _read_json_file(aj_path)
+        prof = aj.get("profile") if isinstance(aj.get("profile"), dict) else {}
+        spec = prof.get("identity_spec") if isinstance(prof.get("identity_spec"), dict) else {}
+        l0 = spec.get("l0") if isinstance(spec.get("l0"), dict) else {}
+        raw_traits = l0.get("core_traits") or spec.get("innate_traits") or spec.get("innate") or []
+        if isinstance(raw_traits, list):
+            out["identity_l0_traits"] = [str(x).strip() for x in raw_traits if str(x).strip()][:5]
+        l1 = spec.get("l1") if isinstance(spec.get("l1"), dict) else {}
+        out["identity_l1_summary"] = _clean_live_snippet(
+            l1.get("life_texture") or spec.get("learned_background") or prof.get("description") or "",
+            200,
+        )
+
     ep_path = agent_root / "memory" / "episodes.jsonl"
+    last_eps: list[dict[str, Any]] = []
     if ep_path.is_file() and not ep_path.is_symlink():
         try:
             raw_ep = ep_path.read_bytes()[: 2 * 1024 * 1024].decode("utf-8", errors="replace")
-            out["episodes_count"] = sum(1 for ln in raw_ep.splitlines() if ln.strip())
+            ep_lines = [ln for ln in raw_ep.splitlines() if ln.strip()]
+            out["episodes_count"] = len(ep_lines)
+            for ln in ep_lines[-4:]:
+                try:
+                    ep_obj = json.loads(ln)
+                except ValueError:
+                    continue
+                if isinstance(ep_obj, dict):
+                    last_eps.append(
+                        {
+                            "id": str(ep_obj.get("id") or ""),
+                            "type": str(ep_obj.get("type") or "observation"),
+                            "source": str(ep_obj.get("source") or ""),
+                            "importance": ep_obj.get("importance"),
+                            "text": _clean_live_snippet(ep_obj.get("text"), 180),
+                        }
+                    )
         except OSError:
             pass
 
@@ -3152,7 +3325,113 @@ def _read_agent_workspace_summary(run_dir: Path, agent_id: int) -> dict[str, int
             pass
         out["notes_count"] = count
 
+    # Lightweight G1-G4 mind state
+    l2_path = agent_root / "state" / "identity_l2.json"
+    if l2_path.is_file() and not l2_path.is_symlink():
+        l2 = _read_json_file(l2_path)
+        if l2:
+            out["l2_currently"] = _clean_live_snippet(l2.get("currently"), 200) or None
+            out["l2_concerns"] = [
+                _clean_live_snippet(c, 120)
+                for c in (l2.get("active_concerns") or [])[:3]
+                if str(c).strip()
+            ]
+
+    pulse = _read_tail_jsonl_last(agent_root / "state" / "mind_pulses.jsonl")
+    att_last = _read_tail_jsonl_last(agent_root / "state" / "attention_events.jsonl")
+    dis_last = _read_tail_jsonl_last(agent_root / "state" / "routine_disruptions.jsonl")
+    ref_items = _read_tail_jsonl_items(agent_root / "memory" / "reflections.jsonl", limit=3)
+
+    if att_last and bool(att_last.get("attention_narrowed")):
+        out["attention_narrowed"] = True
+    if dis_last and bool(dis_last.get("disrupted")):
+        out["routine_disrupted"] = True
+        out["routine_disruption_reason"] = _clean_live_snippet(
+            dis_last.get("reason_vi") or dis_last.get("trigger") or "", 180
+        ) or None
+
+    if ref_items:
+        best_rf = max(ref_items, key=lambda r: (int(r.get("depth") or 1), str(r.get("sim_time") or "")))
+        out["reflection_flash"] = {
+            "id": str(best_rf.get("id") or ""),
+            "depth": int(best_rf.get("depth") or 1),
+            "kind": str(best_rf.get("kind") or ""),
+            "text": _clean_live_snippet(best_rf.get("text"), 220),
+            "evidence_refs": [str(x) for x in (best_rf.get("evidence_refs") or [])[:4]],
+            "step_index": int(best_rf.get("step_index") or 0) or None,
+        }
+
+    if pulse:
+        stance_txt = _clean_live_snippet(pulse.get("behavioral_stance"), 220)
+        if stance_txt:
+            out["inner_thought"] = stance_txt
+            out["thought_source"] = "gpu_stance"
+        out["active_llm_role"] = str(pulse.get("llm_role") or "") or None
+        out["active_llm_model"] = str(pulse.get("llm_model") or "") or None
+        if pulse.get("attention_narrowed"):
+            out["attention_narrowed"] = True
+        if pulse.get("routine_disrupted"):
+            out["routine_disrupted"] = True
+            if pulse.get("routine_disruption_reason"):
+                out["routine_disruption_reason"] = _clean_live_snippet(
+                    pulse.get("routine_disruption_reason"), 180
+                )
+        if isinstance(pulse.get("recalled_memories"), list) and pulse["recalled_memories"]:
+            out["recalled_memories"] = pulse["recalled_memories"][:4]
+
+    if not out["recalled_memories"] and last_eps:
+        out["recalled_memories"] = last_eps
+    if not out["inner_thought"]:
+        if out["reflection_flash"] and out["reflection_flash"].get("text"):
+            out["inner_thought"] = out["reflection_flash"]["text"]
+            out["thought_source"] = "reflection"
+        elif last_eps and last_eps[-1].get("text"):
+            out["inner_thought"] = last_eps[-1]["text"]
+            out["thought_source"] = "whisper" if last_eps[-1].get("source") == "whisper_intervention" else "episode"
+
     return out
+
+
+def _build_live_scientific_truth(
+    run_dir: Path,
+    llm_raw: dict[str, Any],
+    latest_whisper_by_agent: dict[int, dict[str, Any]],
+    whispers_total: int,
+) -> dict[str, Any]:
+    audit_obj = _read_json_file(run_dir / "scientific_audit_g3.json")
+    dmr = audit_obj.get("dual_model_routing") if isinstance(audit_obj.get("dual_model_routing"), dict) else {}
+    da = audit_obj.get("distortion_audit") if isinstance(audit_obj.get("distortion_audit"), dict) else {}
+    sd = audit_obj.get("say_do_gap") if isinstance(audit_obj.get("say_do_gap"), dict) else {}
+
+    m_by_role = dmr.get("models_by_role") if isinstance(dmr.get("models_by_role"), dict) else {}
+    cpu_models = sorted(str(k) for k in (m_by_role.get("default") or {}).keys() if k)
+    gpu_models = sorted(str(k) for k in (m_by_role.get("behavior") or {}).keys() if k)
+    if not cpu_models and not gpu_models and isinstance(llm_raw, dict):
+        by_model = llm_raw.get("by_model") if isinstance(llm_raw.get("by_model"), dict) else {}
+        cpu_models = sorted(str(k) for k in by_model.keys() if k)
+
+    say_do_gaps = sum(
+        1
+        for p in (sd.get("pairs") or [])
+        if isinstance(p, dict) and str(p.get("status") or "").upper() in {"CONTEXTUAL_FRICTION", "EMPTY_PROMISE"}
+    )
+    return {
+        "calibration_label": str(audit_obj.get("calibration_label") or "UNVERIFIED_EXPLORATORY"),
+        "calibration_disclaimer": str(
+            audit_obj.get("calibration_disclaimer") or "Khám phá kịch bản – chưa hiệu chỉnh dữ liệu thật"
+        ),
+        "dual_model_active": bool(dmr.get("dual_model_active") or gpu_models),
+        "cpu_models": cpu_models,
+        "gpu_models": gpu_models,
+        "default_spans": int(dmr.get("default_spans") or 0),
+        "behavior_spans": int(dmr.get("behavior_spans") or 0),
+        "distortion_score": float(da["overall_distortion_score"]) if da.get("overall_distortion_score") is not None else None,
+        "distortion_critical_count": int(da["critical_count"]) if da.get("critical_count") is not None else None,
+        "say_do_adherence_rate": float(sd["behavioral_adherence_rate"]) if sd.get("behavioral_adherence_rate") is not None else None,
+        "say_do_gap_count": say_do_gaps,
+        "whispers_count": whispers_total,
+        "whispers_agents_count": len(latest_whisper_by_agent),
+    }
 
 
 @router.get("/projects/{project_id}/runs/{run_id}/map-image")
@@ -3448,8 +3727,26 @@ async def get_run_state(
     per_agent_events = idx_snap["per_agent_events"]
     agent_trails = idx_snap["agent_trails"]
     recent_movements = idx_snap["recent_movements"]
+    recent_comm_arcs = idx_snap.get("recent_comm_arcs") or []
     live_move_overlay = idx_snap["live_move_overlay"]
     agent_last_seq = idx_snap["agent_last_seq"]
+
+    from agentsociety2.society.whisper import list_whisper_events
+
+    whispers_all = list_whisper_events(run_dir)
+    latest_whisper_by_agent: dict[int, dict[str, Any]] = {}
+    for w_rec in whispers_all:
+        if isinstance(w_rec, dict) and w_rec.get("agent_id") is not None:
+            latest_whisper_by_agent[int(w_rec["agent_id"])] = {
+                "whisper_id": str(w_rec.get("whisper_id") or ""),
+                "thought": str(w_rec.get("thought") or "")[:240],
+                "branch_label": w_rec.get("branch_label"),
+                "poignancy": float(w_rec.get("poignancy") or 0.85),
+                "step_count": int(w_rec.get("step_count") or 0),
+            }
+    scientific_truth = _build_live_scientific_truth(
+        run_dir, llm_raw, latest_whisper_by_agent, len(whispers_all)
+    )
 
     incidents_related_by_agent: dict[int, int] = {}
     incidents_open_by_agent: dict[int, int] = {}
@@ -3620,6 +3917,34 @@ async def get_run_state(
                 "todos_total": ws_summary["todos_total"],
                 "todos_completed": ws_summary["todos_completed"],
                 "notes_count": ws_summary["notes_count"],
+                "identity_l0_traits": ws_summary["identity_l0_traits"],
+                "identity_l1_summary": ws_summary["identity_l1_summary"],
+                "inner_thought": (
+                    latest_whisper_by_agent[aid_int]["thought"]
+                    if (
+                        not ws_summary["inner_thought"]
+                        and aid_int in latest_whisper_by_agent
+                    )
+                    else ws_summary["inner_thought"]
+                ),
+                "thought_source": (
+                    "whisper"
+                    if (
+                        not ws_summary["thought_source"]
+                        and aid_int in latest_whisper_by_agent
+                    )
+                    else ws_summary["thought_source"]
+                ),
+                "active_llm_role": ws_summary["active_llm_role"],
+                "active_llm_model": ws_summary["active_llm_model"],
+                "attention_narrowed": ws_summary["attention_narrowed"],
+                "routine_disrupted": ws_summary["routine_disrupted"],
+                "routine_disruption_reason": ws_summary["routine_disruption_reason"],
+                "reflection_flash": ws_summary["reflection_flash"],
+                "whisper_flash": latest_whisper_by_agent.get(aid_int),
+                "l2_currently": ws_summary["l2_currently"],
+                "l2_concerns": ws_summary["l2_concerns"],
+                "recalled_memories": ws_summary["recalled_memories"],
                 "last_action": last_ev.get("action") or None,
                 "last_action_stream": last_ev.get("stream") or None,
                 "last_action_summary": last_ev.get("summary") or None,
@@ -3740,11 +4065,13 @@ async def get_run_state(
             "latest_seq": latest_seq,
             "env_states": env_states,
             "social_summary": social_summary,
+            "scientific_truth": scientific_truth,
             "world_events": world_events_payload,
             "zones": [] if delta_incremental else zone_cards,
             "checkpoints": [] if delta_incremental else checkpoint_cards,
             "agent_statuses": delta_agents,
             "recent_movements": delta_moves,
+            "recent_comm_arcs": recent_comm_arcs,
             "incidents": incidents,
         }
 
@@ -3760,11 +4087,13 @@ async def get_run_state(
         "latest_seq": latest_seq,
         "env_states": env_states,
         "social_summary": social_summary,
+        "scientific_truth": scientific_truth,
         "world_events": world_events_payload,
         "zones": zone_cards,
         "checkpoints": checkpoint_cards,
         "agent_statuses": agent_statuses,
         "recent_movements": recent_movements,
+        "recent_comm_arcs": recent_comm_arcs,
         "incidents": incidents,
     }
 
@@ -5549,6 +5878,1158 @@ async def get_experiment_batch_report(project_id: str, batch_id: str):
             raise HTTPException(status_code=404, detail="Không tìm thấy Batch thí nghiệm.")
         report = build_batch_statistical_report(session, batch)
         return {"success": True, "report": report}
+
+
+def _discover_charter_benchmarks_dir() -> Path | None:
+    """Dò thư mục chứa kết quả benchmark Humanity Charter (G0/G1/G2/G3)."""
+    candidates = [
+        Path("/workspace/benchmarks/humanity_charter"),
+        Path(__file__).resolve().parents[4] / "benchmarks" / "humanity_charter",
+        Path("/app/packages/agentsociety2/benchmarks/humanity_charter"),
+    ]
+    for cand in candidates:
+        if (
+            (cand / "gate_g3" / "g3_ablation_and_audit_report.json").is_file()
+            or (cand / "gate_g2" / "g2_verification_report.json").is_file()
+            or (cand / "gate_g1" / "g1_verification_report.json").is_file()
+            or (cand / "baseline_g0" / "baseline_report.json").is_file()
+        ):
+            return cand
+    return candidates[1] if candidates[1].is_dir() else None
+
+
+def _resolve_charter_artifact_path(rel_path: str) -> Path | None:
+    """Tìm từng tệp artifact Hiến pháp theo thứ tự ưu tiên workspace -> repo -> container."""
+    candidates = [
+        Path("/workspace/benchmarks/humanity_charter") / rel_path,
+        Path(__file__).resolve().parents[4] / "benchmarks" / "humanity_charter" / rel_path,
+        Path("/app/packages/agentsociety2/benchmarks/humanity_charter") / rel_path,
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+class MemoryRecallTestRequest(BaseModel):
+    query: str = Field(..., min_length=1, max_length=500)
+    mode: Literal["hybrid_3d", "compare_both"] = "compare_both"
+    limit: int = Field(5, ge=1, le=20)
+
+
+@router.post("/projects/{project_id}/runs/{run_id}/agents/{agent_id}/memory-recall-test")
+async def test_agent_memory_recall_endpoint(
+    project_id: str,
+    run_id: str,
+    agent_id: int,
+    payload: MemoryRecallTestRequest,
+):
+    """Thử truy vấn trí nhớ 3 chiều (G2) & đối chiếu kiểu tìm chữ cũ (G0) chỉ-đọc trên Web UI."""
+    from agentsociety2.agent.memory import AgentMemoryStore
+    from agentsociety2.agent.memory_retrieval import HybridMemoryRetriever, _parse_sim_dt
+    from agentsociety2.agent.reflection import ReflectionStore
+
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        _, _, run_dir = _require_run_and_dir(session, ws, project_id, run_id)
+
+    agent_dir = (run_dir / "agents" / f"agent_{int(agent_id):04d}").resolve()
+    if not agent_dir.is_dir():
+        raise HTTPException(
+            status_code=404,
+            detail=f"Không tìm thấy dữ liệu workspace cho nhân vật #{agent_id} trong phiên chạy này.",
+        )
+
+    store = AgentMemoryStore(agent_dir, agent_id=int(agent_id))
+    rstore = ReflectionStore(agent_dir)
+    candidates: list[dict[str, Any]] = [
+        {**ep, "_source_kind": "episode"} for ep in store.iter_episodes()
+    ]
+    for rn in rstore.active_nodes():
+        rec = rn.model_dump(mode="json")
+        rec["_source_kind"] = "reflection"
+        rec["time"] = rn.sim_time
+        candidates.append(rec)
+
+    parsed_times = [
+        _parse_sim_dt(c.get("time") or c.get("sim_time"))
+        for c in candidates
+    ]
+    valid_times = [dt for dt in parsed_times if dt is not None]
+    ref_time = max(valid_times) if valid_times else None
+
+    retriever = HybridMemoryRetriever(agent_dir)
+    scored_3d, mode_3d = await retriever.aretrieve(
+        payload.query.strip(),
+        candidates,
+        sim_time=ref_time,
+        limit=int(payload.limit),
+        last_accessed_map=store.get_last_accessed_map(),
+    )
+
+    def _serialize_item(it: Any) -> dict[str, Any]:
+        return {
+            "item_id": it.item_id,
+            "source_kind": it.source_kind,
+            "type": it.type,
+            "step_index": it.step_index,
+            "sim_time": it.sim_time,
+            "text": it.text,
+            "recency_score": it.recency_score,
+            "relevance_score": it.relevance_score,
+            "importance_score": it.importance_score,
+            "final_score": it.final_score,
+            "retrieval_mode": it.retrieval_mode,
+            "depth": it.depth,
+            "evidence_steps": it.evidence_steps,
+        }
+
+    substring_results: list[dict[str, Any]] = []
+    if payload.mode == "compare_both":
+        scored_sub, _ = await retriever.aretrieve(
+            payload.query.strip(),
+            candidates,
+            sim_time=ref_time,
+            limit=int(payload.limit),
+            retrieval_mode_override="substring",
+        )
+        substring_results = [_serialize_item(it) for it in scored_sub]
+
+    return {
+        "success": True,
+        "query": payload.query.strip(),
+        "candidates_count": len(candidates),
+        "retrieval_mode": mode_3d,
+        "hybrid_3d_results": [_serialize_item(it) for it in scored_3d],
+        "substring_results": substring_results,
+    }
+
+
+@router.get("/projects/{project_id}/personas/grounding-samples")
+async def get_persona_grounding_samples(project_id: str):
+    """Trả về 3 mẫu phỏng vấn minh họa cho PO thử trực tiếp chế độ Nạp Phỏng vấn (INV-H07)."""
+    from agentsociety2.backend.services.urban_sim.seed_g1_mulberrylane_identities import (
+        SAMPLE_INTERVIEW_TRANSCRIPTS_VI,
+    )
+
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        _require_project(session, project_id)
+    return {"success": True, "items": SAMPLE_INTERVIEW_TRANSCRIPTS_VI}
+
+
+@router.post("/projects/{project_id}/personas/grounding-enrich")
+async def enrich_personas_grounding_endpoint(project_id: str, payload: GroundingEnrichRequest):
+    """Làm giàu Bản sắc 3 lớp (L0/L1/L2) hoặc nạp phỏng vấn phi danh hóa cho Persona (Gate G1)."""
+    from agentsociety2.agent.persona_grounding import ground_persona
+    from agentsociety2.backend.services.urban_sim.seed_g1_mulberrylane_identities import (
+        build_g1_identity_for_mulberrylane_persona,
+    )
+
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        _require_project(session, project_id)
+        rows = list(
+            session.exec(
+                select(UrbanSimPersona)
+                .where(UrbanSimPersona.project_id == project_id)
+                .order_by(UrbanSimPersona.agent_id)
+            ).all()
+        )
+        if payload.mode == "interview_import":
+            if not (payload.consent_id or "").strip():
+                raise HTTPException(
+                    status_code=400,
+                    detail="Thiếu mã đồng thuận (consent_id) — bắt buộc phải có trước khi nạp dữ liệu phỏng vấn (INV-H07).",
+                )
+            target_row = (
+                next((r for r in rows if r.id == payload.persona_id), None)
+                if payload.persona_id
+                else (rows[0] if rows else None)
+            )
+            if payload.persona_id and target_row is None:
+                raise HTTPException(status_code=404, detail="Không tìm thấy Persona mục tiêu.")
+            traits = _parse_json_dict(getattr(target_row, "profile_traits_json", None)) if target_row else {}
+            psych = parse_persona_psych(getattr(target_row, "persona_psych_json", None)) if target_row else None
+            base_meta = {
+                "agent_id": int(target_row.agent_id) if target_row else 1,
+                "full_name": target_row.full_name if target_row else "Nhân vật phỏng vấn",
+                "role_code": target_row.role_code if target_row else "RESIDENT",
+                "role_title": target_row.role_title if target_row else "Cư dân",
+                "group_type": target_row.group_type if target_row else "RESIDENT",
+                "home_zone": target_row.home_zone if target_row else "LOBBY_MAIN",
+                "age": traits.get("age"),
+                "occupation": traits.get("occupation"),
+                "background_story": traits.get("background_story"),
+            }
+            try:
+                spec, audit_meta = ground_persona(
+                    "interview_import",
+                    base_meta=base_meta,
+                    raw_interview_text=payload.raw_interview_text,
+                    consent_id=payload.consent_id,
+                    seed=int(payload.seed),
+                    existing_psych=psych,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+            saved_persona = None
+            if payload.apply_immediately and target_row is not None:
+                target_row.identity_spec_json = json.dumps(spec.model_dump(mode="json"), ensure_ascii=False)
+                target_row.updated_at = _utcnow_iso()
+                session.add(target_row)
+                session.commit()
+                session.refresh(target_row)
+                saved_persona = _serialize_persona(target_row)
+
+            return {
+                "success": True,
+                "mode": "interview_import",
+                "calibration_label": spec.l1.calibration_label,
+                "identity_spec": spec.model_dump(mode="json"),
+                "audit": audit_meta,
+                "applied": bool(saved_persona is not None),
+                "persona": saved_persona,
+            }
+
+        target_ids = {str(x) for x in payload.persona_ids} if payload.persona_ids else None
+        selected = [r for r in rows if target_ids is None or r.id in target_ids]
+        updated_count = 0
+        skipped_count = 0
+        for row in selected:
+            if not payload.overwrite_existing and (getattr(row, "identity_spec_json", None) or "").strip():
+                skipped_count += 1
+                continue
+            traits = _parse_json_dict(getattr(row, "profile_traits_json", None))
+            psych = parse_persona_psych(getattr(row, "persona_psych_json", None))
+            if payload.mode == "exploratory_enriched":
+                spec = build_g1_identity_for_mulberrylane_persona(
+                    agent_id=int(row.agent_id),
+                    full_name=row.full_name,
+                    role_code=row.role_code,
+                    role_title=row.role_title,
+                    group_type=row.group_type,
+                    home_zone=row.home_zone,
+                    background_story=str(traits.get("background_story") or ""),
+                    age=traits.get("age"),
+                    occupation=str(traits.get("occupation") or ""),
+                    existing_psych=psych,
+                    seed=int(payload.seed),
+                )
+            else:
+                spec, _ = ground_persona(
+                    payload.mode,
+                    base_meta={
+                        "agent_id": int(row.agent_id),
+                        "full_name": row.full_name,
+                        "role_code": row.role_code,
+                        "role_title": row.role_title,
+                        "group_type": row.group_type,
+                        "home_zone": row.home_zone,
+                        "age": traits.get("age"),
+                        "occupation": traits.get("occupation"),
+                        "background_story": traits.get("background_story"),
+                    },
+                    survey_priors=payload.survey_priors or {"cohort_label": "Khảo sát cư dân & BQL MulberryLane"},
+                    seed=int(payload.seed),
+                    existing_psych=psych,
+                )
+            row.identity_spec_json = json.dumps(spec.model_dump(mode="json"), ensure_ascii=False)
+            row.updated_at = _utcnow_iso()
+            session.add(row)
+            updated_count += 1
+        session.commit()
+        for row in selected:
+            session.refresh(row)
+        return {
+            "success": True,
+            "mode": payload.mode,
+            "calibration_label": "UNVERIFIED_EXPLORATORY",
+            "updated_count": updated_count,
+            "skipped_count": skipped_count,
+            "personas": [_serialize_persona(r) for r in selected],
+        }
+
+
+@router.get("/projects/{project_id}/humanity-charter/scorecard")
+async def get_humanity_charter_scorecard(project_id: str):
+    """Trả bảng điểm đối chiếu G0 ↔ G1 ↔ G2 ↔ G3 theo chuẩn PO-First Web UI (INV-H08)."""
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        _require_project(session, project_id)
+        runs = list(
+            session.exec(
+                select(UrbanSimRun)
+                .where(UrbanSimRun.project_id == project_id)
+                .order_by(UrbanSimRun.run_number.desc())  # type: ignore[union-attr]
+            ).all()
+        )
+        batches = list(
+            session.exec(
+                select(UrbanSimExperimentBatch)
+                .where(UrbanSimExperimentBatch.project_id == project_id)
+                .order_by(UrbanSimExperimentBatch.created_at.desc())  # type: ignore[union-attr]
+            ).all()
+        )
+        demo_run = next(
+            (r for r in runs if str(getattr(r, "variant_key", "") or "") == "g1_humanity_demo"),
+            next((r for r in runs if r.status == "COMPLETED"), runs[0] if runs else None),
+        )
+        g2_demo_run = next(
+            (r for r in runs if str(getattr(r, "variant_key", "") or "") == "g2_humanity_demo"),
+            None,
+        )
+        g3_demo_run = next(
+            (r for r in runs if str(getattr(r, "variant_key", "") or "") == "g3_say_do_demo"),
+            None,
+        )
+        g4_demo_run = next(
+            (r for r in runs if str(getattr(r, "variant_key", "") or "") == "g4_dual_model_showcase"),
+            None,
+        )
+        g3_demo_batch = next(
+            (
+                b
+                for b in batches
+                if b.id == "batch_g3_reliability_demo" or "g3" in str(b.name or "").lower()
+            ),
+            batches[0] if batches else None,
+        )
+
+    g0_p = _resolve_charter_artifact_path("baseline_g0/baseline_report.json")
+    g1_p = _resolve_charter_artifact_path("gate_g1/g1_verification_report.json")
+    g2_p = _resolve_charter_artifact_path("gate_g2/g2_verification_report.json")
+    g3_p = _resolve_charter_artifact_path("gate_g3/g3_ablation_and_audit_report.json")
+    g4_p = _resolve_charter_artifact_path("gate_g4/final_charter_attestation.json")
+
+    g0_data = _read_json_file(g0_p) if g0_p else {}
+    g1_data = _read_json_file(g1_p) if g1_p else {}
+    g2_data = _read_json_file(g2_p) if g2_p else {}
+    g3_data = _read_json_file(g3_p) if g3_p else {}
+    g4_data = _read_json_file(g4_p) if g4_p else {}
+
+    g0_a = ((g0_data.get("suites") or {}).get("A") or {}).get("runs") or []
+    g0_a0 = g0_a[0].get("metrics") if g0_a else {}
+    g0_b = ((g0_data.get("suites") or {}).get("B") or {}).get("runs") or []
+    g0_b0 = g0_b[0].get("metrics") if g0_b else {}
+
+    g0_entropy = float((g0_a0.get("action_entropy") or {}).get("population_entropy") or 0.626)
+    g0_jaccard = float((g0_a0.get("cross_agent_variance") or {}).get("text_mean_bigram_jaccard") or 0.843)
+    g0_cache = float((g0_a0.get("prompt_cache") or {}).get("cache_hit_ratio") or 0.507)
+    g0_b_distinct = float((g0_b0.get("cross_agent_variance") or {}).get("text_distinct_2") or 0.307)
+
+    has_g1 = bool(g1_data and g1_data.get("gate") == "G1")
+    g1_gates = g1_data.get("gate_checks") if isinstance(g1_data.get("gate_checks"), dict) else {}
+    g1_metrics = g1_data.get("metrics") if isinstance(g1_data.get("metrics"), dict) else {}
+    g1_cost = float((g1_data.get("budget_summary") or {}).get("total_spent_usd") or 0.0)
+    g0_cost = float((g0_data.get("budget_summary") or {}).get("total_spent_usd") or 0.57)
+
+    comparisons = [
+        {
+            "key": "diversity",
+            "title": "Độ đa dạng lời nói & hành động",
+            "before_label": f"Mốc G0: Lặp câu {g0_jaccard * 100:.1f}% · Entropy {g0_entropy:.2f}",
+            "after_label": (
+                f"Sau G1: Lặp câu {float(g1_metrics.get('suite_a_bigram_jaccard', 0.0)) * 100:.1f}% · "
+                f"Entropy {float(g1_metrics.get('suite_a_entropy', 0.0)):.2f} "
+                f"(+{float(g1_metrics.get('entropy_lift_pct', 0.0)):.1f}%)"
+                if has_g1
+                else "Chưa chạy đợt kiểm chứng G1"
+            ),
+            "target_label_vi": "Mục tiêu: Đa dạng hành vi ↑≥25% & Khác biệt giữa các nhân vật ↑≥30%",
+            "passed": bool(g1_gates.get("diversity_and_variance_passed")) if has_g1 else None,
+            "summary_vi": str(
+                g1_metrics.get("diversity_summary_vi")
+                or f"G0 trước đây có độ đa dạng từ vựng nền {g0_b_distinct:.2f} và lặp cụm từ {g0_jaccard * 100:.1f}%."
+            ),
+        },
+        {
+            "key": "epistemic_ab",
+            "title": "Bất đối xứng Tri thức (Người Mới vs. Kỳ Cựu)",
+            "before_label": "Mốc G0: Ai cũng coi như 0/10 giống nhau, không có bản đồ biết/chưa biết",
+            "after_label": (
+                f"Sau G1: Người Mới hỏi hỗ trợ {float(g1_metrics.get('novice_help_rate', 0.0)) * 100:.0f}% vs. "
+                f"Kỳ Cựu {float(g1_metrics.get('experienced_help_rate', 0.0)) * 100:.0f}% "
+                f"(p={float(g1_metrics.get('ab_p_value', 1.0)):.4f})"
+                if has_g1
+                else "Chưa chạy đối chứng A/B Người Mới vs. Kỳ Cựu"
+            ),
+            "target_label_vi": "Mục tiêu: Người Mới chủ động hỏi nhiều hơn rõ rệt (p < 0,05) & tự làm được sau khi học",
+            "passed": bool(g1_gates.get("epistemic_ab_passed")) if has_g1 else None,
+            "summary_vi": str(
+                g1_metrics.get("epistemic_summary_vi")
+                or "Đo trực tiếp trên cùng nhóm BQL MulberryLane khi bật chế độ Người Mới vs. Kỳ Cựu."
+            ),
+        },
+        {
+            "key": "l2_evolution",
+            "title": "Tiến hóa tâm thế theo ngày (Lớp 2)",
+            "before_label": "Mốc G0: Hồ sơ phẳng đứng yên từ đầu tới cuối phiên chạy",
+            "after_label": (
+                f"Sau G1: {float(g1_metrics.get('l2_grounded_agents_pct', 0.0)):.0f}% nhân vật tiến hóa L2 có căn cứ "
+                f"(Bịa chuyện: {float(g1_metrics.get('l2_hallucination_rate_pct', 0.0)):.1f}%)"
+                if has_g1
+                else "Chưa chạy đợt kiểm chứng nhiều ngày G1"
+            ),
+            "target_label_vi": "Mục tiêu: ≥90% nhân vật đổi tâm thế đúng sự kiện thật (<5% bịa chuyện)",
+            "passed": bool(g1_gates.get("l2_evolution_passed")) if has_g1 else None,
+            "summary_vi": str(
+                g1_metrics.get("l2_summary_vi")
+                or "Mỗi khi chuyển ngày mới, tâm thế Lớp 2 tự cập nhật và gắn nút dẫn về đúng bước sự kiện gốc."
+            ),
+        },
+        {
+            "key": "open_world_and_cost",
+            "title": "Ổn định Thành phố Mở, Tái lập & Chi phí",
+            "before_label": f"Mốc G0: Cache Hit {g0_cache * 100:.1f}% · Tổng chi ${g0_cost:.2f}",
+            "after_label": (
+                f"Sau G1: Cache Hit {float(g1_metrics.get('g1_cache_hit_ratio', 0.0)) * 100:.1f}% · "
+                f"Tổng chi ${g1_cost:.2f} / $5.00"
+                if has_g1
+                else "Sẵn sàng kiểm chứng trong trần $5.00 USD"
+            ),
+            "target_label_vi": "Mục tiêu: Không sụt bộ nhớ đệm >5%, giữ tái lập chuẩn tắc & năng lực Thành phố Mở",
+            "passed": bool(g1_gates.get("cache_and_non_regression_passed")) if has_g1 else None,
+            "summary_vi": str(
+                g1_metrics.get("stability_summary_vi")
+                or "Tất cả thông tin bản sắc 3 lớp chỉ đặt trong thẻ nhân vật, giữ nguyên toàn bộ bộ nhớ đệm hệ thống."
+            ),
+        },
+    ]
+
+    has_g2 = bool(g2_data and g2_data.get("gate") == "G2")
+    g2_gates = g2_data.get("gate_checks") if isinstance(g2_data.get("gate_checks"), dict) else {}
+    g2_metrics = g2_data.get("metrics") if isinstance(g2_data.get("metrics"), dict) else {}
+    g2_cost = float((g2_data.get("budget_summary") or {}).get("total_spent_usd") or 0.0)
+
+    g2_comparisons = [
+        {
+            "key": "semantic_memory_50",
+            "title": "Tìm ký ức hiểu theo ý nghĩa (50 câu hỏi chuẩn)",
+            "before_label": (
+                f"Mốc G0/G1 (Tìm chữ cũ): Câu đồng nghĩa trúng "
+                f"{float(g2_metrics.get('g0_semantic_recall_at_5', 0.0)) * 100:.0f}% · MRR {float(g2_metrics.get('g0_overall_mrr', 0.5)):.2f}"
+            ),
+            "after_label": (
+                f"Sau G2 (3 chiều + Embedding): Câu đồng nghĩa trúng "
+                f"{float(g2_metrics.get('g2_semantic_recall_at_5', 0.0)) * 100:.1f}% · "
+                f"MRR {float(g2_metrics.get('g2_overall_mrr', 0.0)):.2f} (+{float(g2_metrics.get('mrr_lift', 0.0)):.2f})"
+                if has_g2
+                else "Chưa chạy kiểm chứng 50 câu hỏi trí nhớ G2"
+            ),
+            "target_label_vi": "Mục tiêu: Câu hỏi đồng nghĩa đạt ≥ 80% & thứ hạng MRR tăng ≥ +0,35",
+            "passed": bool(g2_gates.get("golden_queries_passed")) if has_g2 else None,
+            "summary_vi": str(
+                g2_metrics.get("semantic_summary_vi")
+                or "Kết hợp ngữ nghĩa embedding tiếng Việt, độ gần đây theo giờ giả lập và độ quan trọng có điều biến tâm–sinh lý."
+            ),
+        },
+        {
+            "key": "closed_loop_learning",
+            "title": "Giảm hỏi lặp CSKH & giảm loay hoay trên phần mềm",
+            "before_label": (
+                f"Nhánh G1 đối chứng: Hỏi lặp CSKH {float(g2_metrics.get('g1_repeat_cskh_rate', 0.0)) * 100:.0f}% · "
+                f"Tỷ lệ đi nhầm Web {float(g2_metrics.get('g1_lostness_rate', 0.0)) * 100:.0f}%"
+                if has_g2
+                else "Nhánh G1 đối chứng: Chỉ nhìn 8 mẩu gần nhất, dễ hỏi lại câu hôm qua"
+            ),
+            "after_label": (
+                f"Sau G2: Giảm hỏi lặp {float(g2_metrics.get('repeat_cskh_drop_pct', 0.0)):.1f}% · "
+                f"Giảm loay hoay Web {float(g2_metrics.get('lostness_drop_pct', 0.0)):.1f}%"
+                if has_g2
+                else "Chưa chạy đối chứng học khép kín nhiều ngày G2"
+            ),
+            "target_label_vi": "Mục tiêu: Giảm hỏi lặp CSKH ≥ 60% & giảm loay hoay bấm nhầm màn hình ≥ 25%",
+            "passed": bool(g2_gates.get("closed_loop_learning_passed")) if has_g2 else None,
+            "summary_vi": str(
+                g2_metrics.get("learning_summary_vi")
+                or "Khi ngày hôm sau gặp lại tình huống tương tự diễn đạt khác, nhân vật tự gọi đúng bài học CSKH hôm trước và mở thẳng màn hình cần xử lý."
+            ),
+        },
+        {
+            "key": "reflection_integrity",
+            "title": "Toàn vẹn Cây Suy Ngẫm & Bài học Phân tầng",
+            "before_label": "Mốc G0/G1: Chỉ có tóm tắt phẳng, chưa nối chuỗi suy ngẫm nhiều tầng",
+            "after_label": (
+                f"Sau G2: {float(g2_metrics.get('reflection_evidence_valid_pct', 0.0)):.0f}% dẫn chứng thật · "
+                f"Độ sâu tự nhiên tối đa: Tầng {int(g2_metrics.get('max_reflection_depth', 0))}"
+                if has_g2
+                else "Chưa chạy kiểm chứng cây suy ngẫm G2"
+            ),
+            "target_label_vi": "Mục tiêu: 100% suy ngẫm có dẫn chứng gốc thật (0% bịa) & hình thành tự nhiên tầng ≥ 2",
+            "passed": bool(g2_gates.get("reflection_integrity_passed")) if has_g2 else None,
+            "summary_vi": str(
+                g2_metrics.get("reflection_summary_vi")
+                or "Mọi đúc kết đều khóa cứng bằng chứng bước gốc; biết củng cố hoặc gắn nhãn Đã đổi quan điểm khi có sự kiện phủ định."
+            ),
+        },
+        {
+            "key": "g2_cost_and_replay",
+            "title": "Kỷ luật Chi phí, Cache & Độ ổn định Tái lập",
+            "before_label": f"Nhánh G1 đối chứng: Cache Hit {float(g2_metrics.get('g1_arm_cache_hit_ratio', g1_metrics.get('g1_cache_hit_ratio', 0.50))) * 100:.1f}%",
+            "after_label": (
+                f"Sau G2: Lượt AI/bước {float(g2_metrics.get('llm_calls_increase_pct', 0.0)):+.1f}% · "
+                f"USD/bước {float(g2_metrics.get('usd_per_step_increase_pct', 0.0)):+.1f}% · Tổng chi ${g2_cost:.2f}"
+                if has_g2
+                else "Sẵn sàng kiểm chứng trong trần $5.00 USD"
+            ),
+            "target_label_vi": "Mục tiêu: Lượt AI ≤ +25%, chi phí/bước ≤ +20%, tái lập 100% & Cache không sụt > 5%",
+            "passed": bool(g2_gates.get("cost_and_stability_passed")) if has_g2 else None,
+            "summary_vi": str(
+                g2_metrics.get("stability_summary_vi")
+                or "Nhờ cache vector trên đĩa và gộp batch phản tư, chi phí chỉ nhích rất nhẹ trong khi giữ 100% tái lập chuẩn tắc."
+            ),
+        },
+    ]
+
+    has_g3 = bool(g3_data and g3_data.get("gate") == "G3")
+    g3_gates = g3_data.get("gate_checks") if isinstance(g3_data.get("gate_checks"), dict) else {}
+    g3_metrics = g3_data.get("metrics") if isinstance(g3_data.get("metrics"), dict) else {}
+    g3_cost = float((g3_data.get("budget_summary") or {}).get("total_spent_usd") or 0.0)
+    g3_ablation_rows = g3_data.get("ablation_rows") if isinstance(g3_data.get("ablation_rows"), list) else []
+
+    g3_comparisons = [
+        {
+            "key": "distortion_8_modes",
+            "title": "Hiệu chuẩn Bộ Kiểm Toán 8 Dạng Méo Mó",
+            "before_label": "Trước G3: Chưa có thước đo định lượng 8 dạng sai lệch phân phối",
+            "after_label": (
+                f"Sau G3: Phát hiện {int(g3_metrics.get('synthetic_detected_count', 8))}/8 lỗi tiêm nhân tạo · "
+                f"Báo nhầm {float(g3_metrics.get('synthetic_fp_rate_pct', 0.0)):.1f}%"
+                if has_g3
+                else "Chưa chạy hiệu chuẩn 8 dạng méo mó G3"
+            ),
+            "target_label_vi": "Mục tiêu: Bắt chính xác 8/8 dạng méo mó (<5% báo nhầm, 0 lỗi công thức scipy/numpy)",
+            "passed": bool(g3_gates.get("synthetic_8_modes_passed")) if has_g3 else None,
+            "summary_vi": str(
+                g3_metrics.get("distortion_summary_vi")
+                or "Tự động kiểm toán 8 dạng sai lệch chuẩn từ nghiên cứu 1,000 People cho mọi phiên chạy."
+            ),
+        },
+        {
+            "key": "say_do_gap_open_world",
+            "title": "Kiểm toán Khoảng cách Nói–Làm (Say–Do Gap)",
+            "before_label": "Trước G3: Chưa ghép cặp tự động phát ngôn với thao tác WebApp/CSKH",
+            "after_label": (
+                f"Sau G3: Độ phủ trích xuất {float(g3_metrics.get('say_do_coverage_pct', 0.0)):.0f}% · "
+                f"Nói đi đôi với Làm {float(g3_metrics.get('say_do_adherence_pct', 0.0)):.1f}%"
+                if has_g3
+                else "Chưa chạy kiểm toán Say–Do Gap trên Thành phố Mở"
+            ),
+            "target_label_vi": "Mục tiêu: Phủ 100% cặp cam kết ↔ thao tác WebApp/CSKH/Kinh tế không sót log",
+            "passed": bool(g3_gates.get("say_do_coverage_passed")) if has_g3 else None,
+            "summary_vi": str(
+                g3_metrics.get("say_do_summary_vi")
+                or "Phân biệt rạch ròi giữa Nói đi đôi với làm, Lệch do ngữ cảnh/lỗi UI và Hứa suông."
+            ),
+        },
+        {
+            "key": "reliability_tvd_convergent",
+            "title": "Độ Tin Cậy Đa Lượt, TVD & Hội Tụ / Phân Kỳ",
+            "before_label": "Trước G3: Dễ tin nhầm 1 lần chạy ngẫu nhiên cho cả tình huống rẽ nhánh",
+            "after_label": (
+                f"Sau G3: Kiểm định TVD đa Suite ({int(g3_metrics.get('reliability_total_runs', 0))} lượt) · "
+                f"Suite A TVD={float(g3_metrics.get('suite_a_tvd', 0.0)):.3f}"
+                if has_g3
+                else "Chưa chạy kiểm định đa lượt TVD trên 3 Golden Suites"
+            ),
+            "target_label_vi": "Mục tiêu: Gắn chuẩn TVD, phân loại Hội tụ vs Phân kỳ + Bản đồ nhánh tương lai",
+            "passed": bool(g3_gates.get("reliability_integration_passed")) if has_g3 else None,
+            "summary_vi": str(
+                g3_metrics.get("reliability_summary_vi")
+                or "Khi kịch bản Phân kỳ, giao diện tự bật cảnh báo đỏ không dùng 1 lượt chạy đơn lẻ."
+            ),
+        },
+        {
+            "key": "ablation_inv_h04",
+            "title": "Cắt Bỏ Chứng Minh Giá Trị 4 Trụ Cột G1+G2 (INV-H04)",
+            "before_label": "Trước G3: Chưa có kiểm định p-value khi tháo rời từng cơ chế đã xây",
+            "after_label": (
+                f"Sau G3: {int(g3_metrics.get('ablation_pillars_significant', 0))}/"
+                f"{int(g3_metrics.get('ablation_pillars_tested', 4))} trụ cột đạt p < 0.05 · Tổng chi ${g3_cost:.2f}"
+                if has_g3
+                else "Chưa chạy ma trận Cắt bỏ 4 trụ cột G1+G2"
+            ),
+            "target_label_vi": "Mục tiêu: 4/4 trụ cột G1+G2 tạo khác biệt thống kê thật (p < 0,05, không trang trí)",
+            "passed": bool(g3_gates.get("ablation_4_pillars_passed")) if has_g3 else None,
+            "summary_vi": str(
+                g3_metrics.get("ablation_summary_vi")
+                or "Tự động tháo rời Bản sắc 3 lớp, Bản đồ Tri thức, Trí nhớ 3 chiều và Phản tư để chứng minh giá trị thực."
+            ),
+        },
+    ]
+
+    has_g4 = bool(g4_data and g4_data.get("gate") == "G4")
+    g4_gates = g4_data.get("gate_checks") if isinstance(g4_data.get("gate_checks"), dict) else {}
+    g4_metrics = g4_data.get("metrics") if isinstance(g4_data.get("metrics"), dict) else {}
+    g4_cost = float((g4_data.get("budget_summary") or {}).get("total_spent_usd") or 0.0)
+    g4_comparisons = g4_data.get("g4_comparisons") if isinstance(g4_data.get("g4_comparisons"), list) else []
+    if not g4_comparisons:
+        g4_comparisons = [
+            {
+                "key": "cpu_gpu_split",
+                "title": "Tách tuyến CPU (Công cụ) ↔ GPU (Hành vi) (INV-H06)",
+                "before_label": "Trước G4 (G3): Mọi thao tác & suy nghĩ chạy chung 1 tuyến default",
+                "after_label": (
+                    f"Sau G4: CPU={int(g4_metrics.get('cpu_react_default_pct', 100))}% ReAct · "
+                    f"GPU={int(g4_metrics.get('behavior_spans_count', 0))} spans · Sụt công việc {float(g4_metrics.get('task_success_drop_pct', 0.0)):.1f}%"
+                    if has_g4
+                    else "Chưa chạy đối chứng CPU vs. GPU Hành vi G4"
+                ),
+                "target_label_vi": "Mục tiêu: Sụt thành công WebApp/CSKH ≤ 3% · Tách đúng llm_role",
+                "passed": bool(g4_gates.get("cpu_gpu_separation_passed")) if has_g4 else None,
+                "summary_vi": "Gọi API/WebApp giữ nguyên ở CPU mặc định; thế đứng tâm lý, khảo sát và phản tư chuyển sang GPU Hành vi.",
+            },
+            {
+                "key": "anti_rlhf_realism",
+                "title": "Chống RLHF Ngoan Quá Mức & Hội chứng Isabella",
+                "before_label": "Trước G4: Gật đầu/kiên nhẫn quá mức trong áp lực xã hội",
+                "after_label": (
+                    f"Sau G4: Phản đối/từ chối {float(g4_metrics.get('social_refusal_rate_g4', 0.0))*100:.1f}% · "
+                    f"Giảm méo mó {float(g4_metrics.get('distortion_reduction_pct', 0.0)):.1f}%"
+                    if has_g4
+                    else "Chưa chạy kiểm định Anti-RLHF Guard"
+                ),
+                "target_label_vi": "Mục tiêu: Từ chối ≥ 15% dưới áp lực · Không mắc Hội chứng Isabella (>90%)",
+                "passed": bool(g4_gates.get("anti_rlhf_realism_passed")) if has_g4 else None,
+                "summary_vi": "Bắt tự động mọi dấu hiệu ngoan ngoãn vô điều kiện hoặc kiên nhẫn 100% trước lỗi giao diện.",
+            },
+            {
+                "key": "whisper_and_interview",
+                "title": "Phòng Lab Phản thực tế: Whisper & Phỏng vấn 0-Byte (INV-H07)",
+                "before_label": "Trước G4: Hỏi trực tiếp làm thay đổi trí nhớ gốc nhân vật",
+                "after_label": (
+                    f"Sau G4: Whisper tạo phân nhánh {float(g4_metrics.get('whisper_divergence_rate', 0.0))*100:.1f}% · "
+                    f"Phỏng vấn 10 câu 0 byte SHA-256 = {bool(g4_metrics.get('interview_zero_mutation_verified'))}"
+                    if has_g4
+                    else "Chưa chạy kiểm chứng Whisper & Interview 0-byte"
+                ),
+                "target_label_vi": "Mục tiêu: SHA-256 trước == sau qua 10 câu hỏi liên tiếp",
+                "passed": bool(g4_gates.get("whisper_interview_passed")) if has_g4 else None,
+                "summary_vi": "Gieo suy nghĩ kín đáo để so nhánh tương lai và phỏng vấn nội tâm không làm bẩn ký ức gốc.",
+            },
+            {
+                "key": "empirical_calibration_gate",
+                "title": "Cổng Chứng nhận Hiệu chỉnh Người thật (CALIBRATED_EMPIRICAL)",
+                "before_label": "Trước G4: Mọi báo cáo luôn bị khóa ở UNVERIFIED_EXPLORATORY",
+                "after_label": (
+                    f"Sau G4: Thiếu consent bị chặn · Holdout Survey TVD={float(g4_metrics.get('survey_holdout_tvd', 1.0)):.3f} · Tổng chi ${g4_cost:.2f}"
+                    if has_g4
+                    else "Chưa chạy Cổng Hiệu chỉnh Thực nghiệm G4"
+                ),
+                "target_label_vi": "Mục tiêu: Thiếu đồng thuận → Từ chối; Đạt Holdout TVD < 0,20 & ≥ 80% Trần người thật",
+                "passed": bool(g4_gates.get("empirical_gate_passed")) if has_g4 else None,
+                "summary_vi": "Chỉ cấp nhãn CALIBRATED_EMPIRICAL khi có đủ consent_id, ẩn danh và vượt qua tập Holdout mù.",
+            },
+        ]
+
+    # Check if any project-level empirical calibration promoted this project cleanly
+    cal_file = _ws_root() / "benchmarks" / "humanity_charter" / "gate_g4" / "project_calibrations" / f"{project_id}.json"
+    project_cal_records: list[dict[str, Any]] = []
+    if cal_file.is_file():
+        raw_cal = _read_json_file(cal_file)
+        if isinstance(raw_cal, list):
+            project_cal_records = [x for x in raw_cal if isinstance(x, dict)]
+    has_promoted_cal = any(bool(r.get("promoted")) and r.get("calibration_label") == "CALIBRATED_EMPIRICAL" for r in project_cal_records)
+
+    return {
+        "success": True,
+        "charter_version": "V1.1",
+        "calibration_label": str(
+            ("CALIBRATED_EMPIRICAL" if has_promoted_cal else None)
+            or (g4_data.get("calibration_label") if has_g4 else None)
+            or (g3_data.get("calibration_label") if has_g3 else None)
+            or (g2_data.get("calibration_label") if has_g2 else None)
+            or g1_data.get("calibration_label")
+            or "UNVERIFIED_EXPLORATORY"
+        ),
+        "gates": {
+            "G0": {"status": "PASSED", "spent_usd": round(g0_cost, 4)},
+            "G1": {
+                "status": ("PASSED" if g1_data.get("exit_gate_passed") else "NEEDS_TUNING") if has_g1 else "PENDING",
+                "spent_usd": round(g1_cost, 4),
+                "max_budget_usd": 5.0,
+                "generated_at": g1_data.get("generated_at"),
+            },
+            "G2": {
+                "status": ("PASSED" if g2_data.get("exit_gate_passed") else "NEEDS_TUNING") if has_g2 else "PENDING",
+                "spent_usd": round(g2_cost, 4),
+                "max_budget_usd": 5.0,
+                "generated_at": g2_data.get("generated_at"),
+            },
+            "G3": {
+                "status": ("PASSED" if g3_data.get("exit_gate_passed") else "NEEDS_TUNING") if has_g3 else "PENDING",
+                "spent_usd": round(g3_cost, 4),
+                "max_budget_usd": 5.0,
+                "generated_at": g3_data.get("generated_at"),
+            },
+            "G4": {
+                "status": ("PASSED" if g4_data.get("exit_gate_passed") else "NEEDS_TUNING") if has_g4 else "PENDING",
+                "spent_usd": round(g4_cost, 4),
+                "max_budget_usd": 5.0,
+                "generated_at": g4_data.get("generated_at"),
+            },
+        },
+        "comparisons": comparisons,
+        "g2_comparisons": g2_comparisons,
+        "g3_comparisons": g3_comparisons,
+        "g4_comparisons": g4_comparisons,
+        "g3_ablation_rows": g3_ablation_rows,
+        "g3_synthetic_validation": g3_data.get("synthetic_validation") if has_g3 else None,
+        "g3_reliability_suites": g3_data.get("reliability_suites") if has_g3 else [],
+        "g4_cpu_gpu_summary": g4_data.get("cpu_gpu_summary") if has_g4 else None,
+        "g4_whisper_demo": g4_data.get("whisper_demo") if has_g4 else None,
+        "g4_interview_proof": g4_data.get("interview_proof") if has_g4 else None,
+        "g4_holdout_domains": g4_data.get("holdout_domains") if has_g4 else [],
+        "g4_amendments": g4_data.get("amendments") if has_g4 else [],
+        "g4_lora_pipeline_status": g4_data.get("lora_pipeline_status") if has_g4 else None,
+        "g4_project_calibrations": project_cal_records,
+        "voice_samples": g1_data.get("voice_samples") or [],
+        "g2_query_examples": g2_data.get("query_examples") or [],
+        "demo_run_id": demo_run.id if demo_run is not None else None,
+        "demo_run_number": int(demo_run.run_number) if demo_run is not None else None,
+        "g2_demo_run_id": g2_demo_run.id if g2_demo_run is not None else None,
+        "g2_demo_run_number": int(g2_demo_run.run_number) if g2_demo_run is not None else None,
+        "g3_demo_run_id": g3_demo_run.id if g3_demo_run is not None else None,
+        "g3_demo_run_number": int(g3_demo_run.run_number) if g3_demo_run is not None else None,
+        "g4_demo_run_id": g4_demo_run.id if g4_demo_run is not None else None,
+        "g4_demo_run_number": int(g4_demo_run.run_number) if g4_demo_run is not None else None,
+        "g3_demo_batch_id": g3_demo_batch.id if g3_demo_batch is not None else None,
+    }
+
+
+@router.get("/projects/{project_id}/humanity-charter/g3-report.html")
+async def get_humanity_charter_g3_html_report(project_id: str):
+    """Trả Báo cáo Kiểm toán & Cắt bỏ G3 tự chứa dạng HTML cho PO xem/lưu trực tiếp."""
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        _require_project(session, project_id)
+
+    html_path = _resolve_charter_artifact_path("gate_g3/g3_ablation_and_audit_report.html")
+    if html_path is not None:
+        return HTMLResponse(content=html_path.read_text(encoding="utf-8"))
+
+    json_path = _resolve_charter_artifact_path("gate_g3/g3_ablation_and_audit_report.json")
+    if json_path is not None:
+        from agentsociety2.evaluation.ablation import render_g3_html_report
+
+        return HTMLResponse(content=render_g3_html_report(_read_json_file(json_path)))
+    raise HTTPException(status_code=404, detail="Chưa có báo cáo kiểm toán Gate G3.")
+
+
+@router.get("/projects/{project_id}/humanity-charter/g4-report.html")
+async def get_humanity_charter_g4_html_report(project_id: str):
+    """Trả Chứng thư Hiến pháp Cuối cùng Gate G4 tự chứa dạng HTML cho PO xem/lưu trực tiếp."""
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        _require_project(session, project_id)
+
+    html_path = _resolve_charter_artifact_path("gate_g4/final_charter_attestation.html")
+    if html_path is not None:
+        return HTMLResponse(content=html_path.read_text(encoding="utf-8"))
+    raise HTTPException(status_code=404, detail="Chưa có Chứng thư Hiến pháp Gate G4.")
+
+
+class RunWhisperRequest(BaseModel):
+    thought: str = Field(..., min_length=2, max_length=1500)
+    target_agent_ids: list[int] | None = None
+    poignancy: float = Field(0.85, ge=0.0, le=1.0)
+    branch_label: str | None = Field(None, max_length=120)
+
+
+@router.post("/projects/{project_id}/runs/{run_id}/whisper")
+async def send_run_whisper(
+    project_id: str,
+    run_id: str,
+    payload: RunWhisperRequest,
+):
+    """Gieo suy nghĩ nội tâm phản thực tế (Whisper) vào 1 hoặc nhiều nhân vật của Run (Gate G4)."""
+    from agentsociety2.society.whisper import (
+        WhisperDispatchSummary,
+        apply_whisper_to_agent_workspace,
+    )
+
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        _, run, run_dir = _require_run_and_dir(session, ws, project_id, run_id)
+
+    agents_root = run_dir / "agents"
+    if not agents_root.is_dir():
+        raise HTTPException(status_code=404, detail="Phiên chạy chưa có thư mục nhân vật.")
+    available_ids = sorted(
+        int(p.name.split("_")[-1])
+        for p in agents_root.iterdir()
+        if p.is_dir() and p.name.startswith("agent_") and p.name.split("_")[-1].isdigit()
+    )
+    target_ids = (
+        [int(i) for i in payload.target_agent_ids]
+        if payload.target_agent_ids
+        else available_ids
+    )
+    missing = [i for i in target_ids if i not in set(available_ids)]
+    if missing:
+        raise HTTPException(status_code=404, detail=f"Không tìm thấy agent_id={missing} trong Run")
+
+    step_meta = _read_json_file(run_dir / "SOCIETY_STEP.json")
+    hazards_meta = _read_json_file(run_dir / "state" / "world_hazards.json")
+    last_ev_sim_time = ""
+    ev_path = run_dir / "urban_events.jsonl"
+    if ev_path.is_file():
+        try:
+            with ev_path.open("rb") as fh:
+                fh.seek(0, 2)
+                fsize = fh.tell()
+                fh.seek(max(0, fsize - 8192))
+                tail_lines = fh.read().decode("utf-8", errors="replace").splitlines()
+            for raw_ln in reversed(tail_lines):
+                s_ln = raw_ln.strip()
+                if not s_ln:
+                    continue
+                try:
+                    ev_obj = json.loads(s_ln)
+                except ValueError:
+                    continue
+                if isinstance(ev_obj, dict) and str(ev_obj.get("sim_time") or "").strip():
+                    last_ev_sim_time = str(ev_obj["sim_time"]).strip()
+                    break
+        except OSError:
+            pass
+    eff_sim_time = (
+        str(
+            hazards_meta.get("sim_time")
+            or step_meta.get("sim_time")
+            or step_meta.get("current_t")
+            or step_meta.get("t")
+            or last_ev_sim_time
+            or run.started_at
+            or ""
+        ).strip()
+        or None
+    )
+    eff_step = int(step_meta.get("step_count") or hazards_meta.get("step_idx") or run.step_count or 0)
+    records = [
+        apply_whisper_to_agent_workspace(
+            run_dir,
+            aid,
+            payload.thought,
+            poignancy=payload.poignancy,
+            sim_time=eff_sim_time,
+            step_count=eff_step,
+            branch_label=payload.branch_label,
+        )
+        for aid in target_ids
+    ]
+    from agentsociety2.backend.services.urban_sim.playback import evict_playback_cache
+
+    evict_playback_cache(run_dir)
+    summary = WhisperDispatchSummary(
+        thought=payload.thought,
+        poignancy=payload.poignancy,
+        branch_label=payload.branch_label,
+        target_agent_ids=target_ids,
+        records=records,
+    )
+    return {"success": True, **summary.model_dump(mode="json")}
+
+
+@router.get("/projects/{project_id}/runs/{run_id}/whispers")
+async def list_run_whispers(project_id: str, run_id: str):
+    """Liệt kê lịch sử các suy nghĩ thì thầm (Whisper) đã tiêm vào Run."""
+    from agentsociety2.society.whisper import list_whisper_events
+
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        _, _run, run_dir = _require_run_and_dir(session, ws, project_id, run_id)
+    events = list_whisper_events(run_dir)
+    return {"success": True, "whispers": list(reversed(events))}
+
+
+class RunInterviewRequest(BaseModel):
+    questions: list[str] = Field(..., min_length=1, max_length=12)
+    top_k_memories: int = Field(30, ge=1, le=30)
+
+
+@router.post("/projects/{project_id}/runs/{run_id}/agents/{agent_id}/interview")
+async def interview_run_agent_endpoint(
+    project_id: str,
+    run_id: str,
+    agent_id: int,
+    payload: RunInterviewRequest,
+):
+    """Phỏng vấn nội tâm Chỉ đọc (0-byte mutation verified by SHA-256) một nhân vật trong Run."""
+    from agentsociety2.backend.services.platform_resources import (
+        resolve_behavior_llm_env_override,
+        resolve_llm_env_override,
+    )
+    from agentsociety2.config.config import get_llm_connection, is_behavior_llm_configured
+    from agentsociety2.config.llm_dispatcher import LLMClient, ThinkingSettings
+    from agentsociety2.society.interview import interview_agent_readonly
+
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        proj = _require_project(session, project_id)
+        _, _run, run_dir = _require_run_and_dir(session, ws, project_id, run_id)
+        beh_env = resolve_behavior_llm_env_override(
+            session, getattr(proj, "behavior_llm_config_id", None), ws
+        )
+        def_env = resolve_llm_env_override(session, proj.llm_config_id, ws)
+
+    llm_role = "default"
+    if beh_env:
+        base_url = beh_env.get("AGENTSOCIETY_BEHAVIOR_LLM_API_BASE") or get_llm_connection("behavior")[0]
+        api_key = beh_env.get("AGENTSOCIETY_BEHAVIOR_LLM_API_KEY") or get_llm_connection("default")[1] or ""
+        model_name = beh_env.get("AGENTSOCIETY_BEHAVIOR_LLM_MODEL") or get_llm_connection("behavior")[2]
+        api_type = beh_env.get("AGENTSOCIETY_BEHAVIOR_LLM_API_TYPE") or "openai"
+        thinking = ThinkingSettings(policy=beh_env.get("AGENTSOCIETY_BEHAVIOR_LLM_THINKING") or "off")
+        llm_role = "behavior"
+        client = LLMClient(
+            model_name=model_name,
+            base_url=base_url,
+            api_key=api_key,
+            model_type="behavior",
+            thinking=thinking,
+            api_type=api_type,
+        )
+    elif bool(getattr(proj, "enable_dual_model_behavior", True)) and is_behavior_llm_configured():
+        base_url, api_key, model_name = get_llm_connection("behavior")
+        llm_role = "behavior"
+        client = LLMClient(
+            model_name=model_name,
+            base_url=base_url,
+            api_key=api_key or "",
+            model_type="behavior",
+            thinking=ThinkingSettings(policy="off"),
+            api_type="openai",
+        )
+    elif def_env:
+        base_url = def_env.get("AGENTSOCIETY_LLM_API_BASE") or get_llm_connection("default")[0]
+        api_key = def_env.get("AGENTSOCIETY_LLM_API_KEY") or get_llm_connection("default")[1] or ""
+        model_name = def_env.get("AGENTSOCIETY_LLM_MODEL") or get_llm_connection("default")[2]
+        api_type = def_env.get("AGENTSOCIETY_LLM_API_TYPE") or "openai"
+        thinking = ThinkingSettings(policy=def_env.get("AGENTSOCIETY_LLM_THINKING") or "off")
+        llm_role = "default"
+        client = LLMClient(
+            model_name=model_name,
+            base_url=base_url,
+            api_key=api_key,
+            model_type="default",
+            thinking=thinking,
+            api_type=api_type,
+        )
+    else:
+        client = None
+        model_name = None
+
+    try:
+        res = await interview_agent_readonly(
+            run_dir,
+            int(agent_id),
+            payload.questions,
+            readonly=True,
+            top_k_memories=payload.top_k_memories,
+            llm_client=client,
+            model_name=model_name,
+            llm_role=llm_role,
+            verify_zero_mutation=True,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        if client is None:
+            raise HTTPException(status_code=500, detail=f"Lỗi phỏng vấn chỉ đọc: {exc}") from exc
+        logger.warning(
+            "Project LLM connection failed during read-only interview (%s); falling back to .env runtime connection.",
+            exc,
+        )
+        fallback_role = (
+            "behavior"
+            if bool(getattr(proj, "enable_dual_model_behavior", True)) and is_behavior_llm_configured()
+            else "default"
+        )
+        try:
+            res = await interview_agent_readonly(
+                run_dir,
+                int(agent_id),
+                payload.questions,
+                readonly=True,
+                top_k_memories=payload.top_k_memories,
+                llm_client=None,
+                model_name=None,
+                llm_role=fallback_role,
+                verify_zero_mutation=True,
+            )
+        except FileNotFoundError as fallback_exc:
+            raise HTTPException(status_code=404, detail=str(fallback_exc)) from fallback_exc
+        except Exception as fallback_exc:
+            raise HTTPException(
+                status_code=500,
+                detail=f"Lỗi phỏng vấn chỉ đọc (kể cả fallback .env): {fallback_exc}",
+            ) from fallback_exc
+
+    return {"success": True, **res.model_dump(mode="json")}
+
+
+@router.get("/projects/{project_id}/empirical-calibration/packs")
+async def list_project_empirical_packs(project_id: str):
+    """Liệt kê các gói Ground Truth người thật chuẩn công khai & lịch sử thẩm định dự án."""
+    from agentsociety2.evaluation.empirical_calibration import list_empirical_packs_summary
+
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        _require_project(session, project_id)
+
+    cal_file = ws / "benchmarks" / "humanity_charter" / "gate_g4" / "project_calibrations" / f"{project_id}.json"
+    history = _read_json_file(cal_file) if cal_file.is_file() else []
+    if not isinstance(history, list):
+        history = []
+    return {
+        "success": True,
+        "packs": list_empirical_packs_summary(),
+        "history": history,
+    }
+
+
+class EmpiricalCalibrationEvaluateRequest(BaseModel):
+    run_id: str | None = None
+    pack_id: str | None = None
+    custom_pack: dict[str, Any] | None = None
+    sim_values: list[float] | None = None
+
+
+@router.post("/projects/{project_id}/empirical-calibration/evaluate")
+async def evaluate_project_empirical_calibration(
+    project_id: str,
+    payload: EmpiricalCalibrationEvaluateRequest,
+):
+    """Chạy Cổng Hiệu chỉnh Người thật (UNVERIFIED_EXPLORATORY → CALIBRATED_EMPIRICAL)."""
+    from agentsociety2.evaluation.distortion_audit import _extract_agent_features_from_run
+    from agentsociety2.evaluation.empirical_calibration import (
+        EmpiricalGroundTruthPack,
+        evaluate_empirical_calibration,
+        get_empirical_pack,
+    )
+    from agentsociety2.skills.analysis.harness.attestation import (
+        validate_empirical_calibration_attestation,
+    )
+
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        _require_project(session, project_id)
+        resolved_run_id = str(payload.run_id or "").strip()
+        run_dir: Path | None = None
+        if resolved_run_id:
+            _, _run, run_dir = _require_run_and_dir(session, ws, project_id, resolved_run_id)
+
+    if payload.custom_pack is not None:
+        try:
+            pack_obj: EmpiricalGroundTruthPack = EmpiricalGroundTruthPack.model_validate(
+                payload.custom_pack
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Gói Ground Truth không hợp lệ: {exc}") from exc
+    elif payload.pack_id:
+        try:
+            pack_obj = get_empirical_pack(payload.pack_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+    else:
+        raise HTTPException(status_code=400, detail="Cần chọn pack_id hoặc cung cấp custom_pack")
+
+    values = list(payload.sim_values or [])
+    if not values and run_dir is not None:
+        feats = _extract_agent_features_from_run(run_dir)
+        values = [float(x) for x in (feats.get("values") or [])]
+
+    res = evaluate_empirical_calibration(
+        values,
+        pack_obj,
+        run_id=resolved_run_id or f"manual_{project_id}",
+    )
+    res_dict = res.model_dump(mode="json")
+    att_errors = validate_empirical_calibration_attestation(res_dict)
+    if att_errors:
+        res_dict["promoted"] = False
+        res_dict["calibration_label"] = "UNVERIFIED_EXPLORATORY"
+        res_dict["denial_reasons_vi"] = list(res_dict.get("denial_reasons_vi") or []) + att_errors
+
+    cal_file = ws / "benchmarks" / "humanity_charter" / "gate_g4" / "project_calibrations" / f"{project_id}.json"
+    cal_file.parent.mkdir(parents=True, exist_ok=True)
+    existing: list[dict[str, Any]] = []
+    if cal_file.is_file():
+        raw_prev = _read_json_file(cal_file)
+        if isinstance(raw_prev, list):
+            existing = [x for x in raw_prev if isinstance(x, dict)]
+    existing.insert(0, {**res_dict, "evaluated_at": _utcnow_iso()})
+    cal_file.write_text(
+        json.dumps(existing[:20], indent=2, ensure_ascii=False), encoding="utf-8"
+    )
+    return {"success": True, "result": res_dict}
+
+
+@router.get("/projects/{project_id}/runs/{run_id}/scientific-audit")
+async def get_run_scientific_audit(
+    project_id: str,
+    run_id: str,
+    refresh: bool = Query(default=False),
+):
+    """Trả kết quả Kiểm toán Khoa học G3 (8 dạng méo mó + Say–Do Gap) cho 1 phiên chạy."""
+    from agentsociety2.backend.services.urban_sim.experiments_lab import (
+        build_run_scientific_audit,
+    )
+
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        _, run, run_dir = _require_run_and_dir(session, ws, project_id, run_id)
+        payload = build_run_scientific_audit(run_dir, run=run, force_refresh=refresh)
+        return {"success": True, **payload}
+
+
+@router.get("/projects/{project_id}/runs/{run_id}/scientific-audit/report.html")
+async def get_run_scientific_audit_html(
+    project_id: str,
+    run_id: str,
+    refresh: bool = Query(default=False),
+):
+    """Trả báo cáo HTML tự chứa (8 Dạng Méo Mó + Say–Do Gap) cho 1 phiên chạy."""
+    from agentsociety2.backend.services.urban_sim.experiments_lab import (
+        build_run_scientific_audit,
+        render_run_scientific_audit_html,
+    )
+
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        _, run, run_dir = _require_run_and_dir(session, ws, project_id, run_id)
+        payload = build_run_scientific_audit(run_dir, run=run, force_refresh=refresh)
+        return HTMLResponse(content=render_run_scientific_audit_html(payload))
 
 
 

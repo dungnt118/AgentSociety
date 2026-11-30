@@ -39,6 +39,7 @@ from agentsociety2.society.models import (
     QuestionnaireStep,
     RunStep,
     StepsConfig,
+    WhisperStep,
 )
 from agentsociety2.society.questionnaire import Questionnaire
 from agentsociety2.society.society import AgentSociety
@@ -963,6 +964,32 @@ class ExperimentRunner:
                             artifact_file,
                         )
 
+                    elif isinstance(step, WhisperStep):
+                        logger.info(
+                            "Applying WhisperStep to %s",
+                            step.target_agent_ids or "all agents",
+                        )
+                        whisper_result = await self.society.whisper(
+                            step.thought,
+                            target_agent_ids=step.target_agent_ids,
+                            poignancy=step.poignancy,
+                            branch_label=step.branch_label,
+                        )
+                        sim_time = self.society.current_time
+                        timestamp = sim_time.strftime("%Y%m%d_%H%M%S")
+                        artifact_file = (
+                            self.artifacts_dir
+                            / f"whisper_step_{step_idx}_{timestamp}.json"
+                        )
+                        with open(artifact_file, "w", encoding="utf-8") as f:
+                            json.dump(
+                                whisper_result,
+                                f,
+                                indent=2,
+                                ensure_ascii=False,
+                            )
+                        logger.info("Whisper result saved to %s", artifact_file)
+
                     else:
                         logger.warning(f"Unknown step type: {step_type}, skipping")
                         continue
@@ -1103,6 +1130,14 @@ class ExperimentRunner:
 
 def main():
     """命令行入口"""
+    if len(sys.argv) > 1 and sys.argv[1] in {"audit-run", "ablation"}:
+        from agentsociety2.evaluation.cli import run_ablation_cli, run_audit_run_cli
+
+        subcmd = sys.argv[1]
+        sub_argv = sys.argv[2:]
+        code = run_audit_run_cli(sub_argv) if subcmd == "audit-run" else run_ablation_cli(sub_argv)
+        sys.exit(code)
+
     parser = argparse.ArgumentParser(
         description="Run AgentSociety2 simulation experiment"
     )

@@ -1,0 +1,30 @@
+# Báo cáo Giải quyết Issue: Cinema Replay ở tốc độ 1x bị dừng nửa chừng và kẹt nút Tạm dừng (React Error #185)
+
+- **Dự án**: `AgentSociety` | **Phân hệ / Domain**: `urban-sim-replay`
+- **Mã Issue**: `replay-1x-freeze-react185`
+- **Phán quyết**: **`VERIFIED_DOD_LEVEL_1`**
+- **Kịch bản Tái hiện & DoD Cấp 1**: `repro-scenario.mjs` (SHA-256 Khớp 100%: `ee27808edbf0096c...`)
+- **Số vòng lặp Fix/Test (Bước 4)**: `2`
+
+## 1. Nguyên nhân Gốc rễ & Giải pháp (`Root-Cause Fix`)
+- **Hành vi kỳ vọng**: Khi người dùng chuyển sang tab Xem lại Video (Replay), chọn tốc độ 1x, bấm hoặc kéo thanh tua thời gian rồi nhấn Phát, Cinema Replay phải chạy mượt liên tục cho tới cuối mốc thời gian (08:20:00) và chuyển nút thành Phát lại để xem lại bình thường, không phát sinh lỗi React hay treo khung hình.
+- **Hiện tượng lỗi**: Sau khi bấm vào thanh tua (Slider) rồi nhấn Phát ở tốc độ 1x, video chỉ chạy được khoảng ~1–1.5 giây (~50 khung hình, dừng ở khoảng 08:10:50 hoặc 08:11:58) rồi đứng yên hoàn toàn. Nút điều khiển kẹt ở trạng thái '|| Tạm dừng' và console ném ngoại lệ 'Minified React error #185' (Maximum update depth exceeded); mỗi lần bấm Tạm dừng rồi Phát lại chỉ nhích thêm ~50 khung hình rồi dừng tiếp.
+- **Phân tích kỹ thuật**: Có 2 tầng nguyên nhân kết hợp: (1) Ban đầu RunCinemaReplayPlayer.tsx đặt side-effect setPlaying(false) bên trong updater của setPlayheadMs. (2) Nguyên nhân gốc rễ sâu hơn nằm ở Ant Design <Slider> (@rc-component/slider/es/hooks/useDrag.js:27-31) gọi setCacheValues(rawValues) đồng bộ bên trong useLayoutEffect mỗi khi prop value đổi mảng mới, đồng thời antd/es/slider/index.js mount cổng Portal SliderTooltip cùng listener document.mouseup -> raf(setFocusOpen). Dưới React 19 (react-dom-client, NESTED_UPDATE_LIMIT = 50), mỗi khung hình 1x (~1000ms sim/frame ở 60fps) liên tiếp kích hoạt nested sync update trong commit phase khiến nestedUpdateCount > 50 và ném Error(185) ngay tại dòng setPlayheadSync(res.nextMs) trước khi requestAnimationFrame(step) kịp hẹn khung tiếp theo. Vì thế vòng lặp animation chết hẳn trong khi state playing vẫn kẹt là true. Tốc độ 10x ít lộ lỗi hơn vì toàn bộ run chỉ kéo dài ~40 khung hình (< 50), kết thúc trước khi chạm trần 50 lần.
+- **Tọa độ mã nguồn**: `frontend/src/pages/UrbanSim/components/RunCinemaReplayPlayer.tsx:256-281 (vòng lặp requestAnimationFrame 60fps gọi setPlayheadSync mỗi frame)`, `frontend/src/pages/UrbanSim/components/RunCinemaReplayPlayer.tsx:759-780 (Ant Design <Slider> dùng @rc-component/slider + SliderTooltip Portal)`, `frontend/node_modules/@rc-component/slider/es/hooks/useDrag.js:27-31 (useLayoutEffect gọi setCacheValues đồng bộ khi rawValues đổi)`, `frontend/src/pages/UrbanSim/utils/playbackEngine.ts:515 (điều kiện biên ticks.length <= 1)`
+- **Tóm tắt bản sửa**: Loại bỏ hoàn toàn phụ thuộc Ant Design <Slider> (@rc-component/slider & SliderTooltip Portal) khỏi RunCinemaReplayPlayer.tsx và thay bằng component thanh tua thuần React ReplayTimelineScrubber (không dùng useLayoutEffect, giữ class .ant-slider, hỗ trợ click/kéo chuột/cảm ứng/phím mũi tên và pill hiển thị giờ thuần CSS khi tạm dừng); đồng thời chuẩn hóa nhịp commit của vòng requestAnimationFrame ở 30 FPS (MIN_FRAME_COMMIT_MS = 32ms) với playheadMsRef; sửa điều kiện biên playbackEngine.ts từ ticks.length <= 1 thành ticks.length === 0.
+
+## 2. Đối sánh Thực nghiệm Trước ↔ Sau (`Local Docker Desktop`)
+| Tiêu chí đối chiếu | TRƯỚC KHI SỬA (Bước 1 — Repro) | SAU KHI SỬA (Bước 3 — Verified) |
+| :--- | :--- | :--- |
+| **Trạng thái** | `REPRODUCED_FAIL` | `VERIFIED_PASS` |
+| **Tóm tắt kết quả** | Kịch bản repro-scenario.mjs tái hiện đúng lỗi trên bản Docker chưa sửa: sau khi chọn 1x, bấm vào .ant-slider (nhảy tới 08:07:59) rồi bấm Phát, đồng hồ tiến tới 08:10:21 -> 08:10:50 (~1.0s) thì đứng im hoàn toàn suốt 15s, nút kẹt chữ 'Tạm dừng' và trang phát sinh Uncaught Error: Minified React error #185. | Chạy lại nguyên vẹn kịch bản khóa SHA-256 trên Docker gateway mới (Vòng 2): chọn 1x, bấm .ant-slider tại 40%, bấm Phát -> đồng hồ chạy liên tục qua từng mốc 08:10:17 -> 08:15:29 -> 08:20:00 trong 10.0s, tự chuyển nút thành 'Phát lại', bấm Phát lại tiếp tục chạy mượt qua 08:04:06 với 0 lỗi trang và 0 lỗi console. |
+| **HTTP / Event Outcome** | `FAILED (Exit Code 1) · Uncaught pageerror: Minified React error #185` | `PASSED (Exit Code 0) · page_errors=[], console_errors=[], freeze_detected=false` |
+| **Database / State** | playing=true nhưng rafId đã chết do setPlayheadSync ném Error #185 trước khi gọi lại window.requestAnimationFrame(step). | Gateway Nginx (192.168.128.2) & Backend FastAPI (Up healthy) trả HTTP 200 OK sạch cho toàn bộ request /state, /events, /playback; UI không rò rỉ frame hay kẹt state playing. |
+
+## 3. Minh chứng Ảnh chụp Màn hình
+- **[TRƯỚC] TRƯỚC KHI SỬA: Đồng hồ Replay 1x đóng băng tại 08:10:50 · 26/11/2026 trong khi nút vẫn kẹt '|| Tạm dừng' vì Error #185.**: ![TRƯỚC KHI SỬA: Đồng hồ Replay 1x đóng băng tại 08:10:50 · 26/11/2026 trong khi nút vẫn kẹt '|| Tạm dừng' vì Error #185.](./artifacts/before/screenshots/replay-1x-state.png)
+- **[SAU] SAU KHI SỬA (Green Gate): Replay 1x chạy trọn vẹn tới 08:20:00 · 26/11/2026 và nút chuyển thành 'Phát lại' với 0 lỗi.**: ![SAU KHI SỬA (Green Gate): Replay 1x chạy trọn vẹn tới 08:20:00 · 26/11/2026 và nút chuyển thành 'Phát lại' với 0 lỗi.](./artifacts/after/screenshots/replay-1x-state.png)
+- **[SAU] Human-Like Test Run #21 Desktop (1440x900): Sau F5 reload và bấm Phát lại từ cuối, đồng hồ tiếp tục chạy mượt qua 08:01:32 cùng tia COMM & Kính X-Quang.**: ![Human-Like Test Run #21 Desktop (1440x900): Sau F5 reload và bấm Phát lại từ cuối, đồng hồ tiếp tục chạy mượt qua 08:01:32 cùng tia COMM & Kính X-Quang.](./artifacts/after/screenshots/human-like-run21-desktop.png)
+- **[SAU] Hồi quy Run #20 Mobile (390x844): Chọn 1x + chạm thanh tua + phát liên tục tới 08:16:56, không tràn ngang.**: ![Hồi quy Run #20 Mobile (390x844): Chọn 1x + chạm thanh tua + phát liên tục tới 08:16:56, không tràn ngang.](./artifacts/after/screenshots/human-like-run20-mobile.png)
+
+> Mở file `issue-report.html` cùng thư mục để xem bảng đối sánh trực diện 2 cột và phóng to ảnh Lightbox.

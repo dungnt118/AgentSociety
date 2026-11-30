@@ -29,13 +29,15 @@ import {
     message,
 } from "antd";
 import React, { useCallback, useEffect, useState } from "react";
-import { useNavigate, useParams } from "react-router";
+import { useNavigate, useParams, useSearchParams } from "react-router";
 import {
     BatchStatisticalReport,
     urbanSimApi,
     UrbanSimExperimentBatch,
     UrbanSimProjectSummary,
 } from "../../services/urbanSimApi";
+import { EmpiricalCalibrationGateCard } from "./components/EmpiricalCalibrationGateCard";
+import { HumanityCharterScorecardPanel } from "./components/HumanityCharterScorecardPanel";
 
 const { Title, Text } = Typography;
 
@@ -48,10 +50,13 @@ const REPRO_TAG_COLOR: Record<string, string> = {
 const ExperimentLabPage: React.FC = () => {
     const { projectId } = useParams<{ projectId: string }>();
     const navigate = useNavigate();
+    const [searchParams, setSearchParams] = useSearchParams();
+    const initialBatchId = searchParams.get("batchId");
 
     const [project, setProject] = useState<UrbanSimProjectSummary | null>(null);
     const [batches, setBatches] = useState<UrbanSimExperimentBatch[]>([]);
-    const [selectedBatchId, setSelectedBatchId] = useState<string | null>(null);
+    const [userSelectedBatchId, setUserSelectedBatchId] = useState<string | null>(null);
+    const selectedBatchId = initialBatchId ?? userSelectedBatchId;
     const [report, setReport] = useState<BatchStatisticalReport | null>(null);
     const [loading, setLoading] = useState(false);
 
@@ -68,15 +73,15 @@ const ExperimentLabPage: React.FC = () => {
             ]);
             setProject(proj);
             setBatches(list);
-            if (!selectedBatchId && list.length > 0) {
-                setSelectedBatchId(list[0].id);
+            if (!userSelectedBatchId && !initialBatchId && list.length > 0) {
+                setUserSelectedBatchId(list[0].id);
             }
         } catch (err) {
             message.error(err instanceof Error ? err.message : "Không tải được danh sách Batch");
         } finally {
             setLoading(false);
         }
-    }, [projectId, selectedBatchId]);
+    }, [projectId, userSelectedBatchId, initialBatchId]);
 
     const loadReport = useCallback(
         async (batchId: string) => {
@@ -150,7 +155,15 @@ const ExperimentLabPage: React.FC = () => {
             });
             message.success(`Đã tạo Batch (${String(res.admission?.reason || "")})`);
             setCreateOpen(false);
-            setSelectedBatchId(res.batch.id);
+            setUserSelectedBatchId(res.batch.id);
+            setSearchParams(
+                (prev) => {
+                    const next = new URLSearchParams(prev);
+                    next.set("batchId", res.batch.id);
+                    return next;
+                },
+                { replace: true }
+            );
             await loadBatches();
             await loadReport(res.batch.id);
         } catch (err) {
@@ -215,6 +228,9 @@ const ExperimentLabPage: React.FC = () => {
                 </Space>
             </Space>
 
+            {projectId && <HumanityCharterScorecardPanel projectId={projectId} />}
+            {projectId && <EmpiricalCalibrationGateCard projectId={projectId} />}
+
             <Alert
                 type="warning"
                 showIcon
@@ -236,7 +252,17 @@ const ExperimentLabPage: React.FC = () => {
                                         key={b.id}
                                         size="small"
                                         hoverable
-                                        onClick={() => setSelectedBatchId(b.id)}
+                                        onClick={() => {
+                                            setUserSelectedBatchId(b.id);
+                                            setSearchParams(
+                                                (prev) => {
+                                                    const next = new URLSearchParams(prev);
+                                                    next.set("batchId", b.id);
+                                                    return next;
+                                                },
+                                                { replace: true }
+                                            );
+                                        }}
                                         style={{
                                             borderColor: b.id === selectedBatchId ? "#722ed1" : undefined,
                                             background: b.id === selectedBatchId ? "#f9f0ff" : undefined,
@@ -374,6 +400,118 @@ const ExperimentLabPage: React.FC = () => {
                                         },
                                     ]}
                                 />
+
+                                {report.reliability && (
+                                    <Card
+                                        size="small"
+                                        style={{
+                                            borderColor: report.reliability.single_run_warning ? "#ffa39e" : "#b7eb8f",
+                                            background: report.reliability.single_run_warning ? "#fff1f0" : "#f6ffed",
+                                        }}
+                                        title={
+                                            <Space wrap>
+                                                <span>Độ Tin Cậy, TVD &amp; Bản Đồ Hội Tụ / Phân Kỳ (G3)</span>
+                                                <Tag
+                                                    color={
+                                                        report.reliability.classification === "DIVERGENT"
+                                                            ? "error"
+                                                            : report.reliability.classification === "CONVERGENT"
+                                                              ? "success"
+                                                              : "default"
+                                                    }
+                                                >
+                                                    {report.reliability.classification === "DIVERGENT"
+                                                        ? "PHÂN KỲ (NHIỀU NHÁNH TƯƠNG LAI)"
+                                                        : report.reliability.classification === "CONVERGENT"
+                                                          ? "HỘI TỤ (TIN CẬY CI 95%)"
+                                                          : report.reliability.classification}
+                                                </Tag>
+                                                {typeof report.reliability.tvd === "number" && (
+                                                    <Tag
+                                                        color={
+                                                            report.reliability.tvd_band === "STRONG"
+                                                                ? "green"
+                                                                : report.reliability.tvd_band === "MODERATE"
+                                                                  ? "orange"
+                                                                  : "red"
+                                                        }
+                                                    >
+                                                        TVD = {report.reliability.tvd.toFixed(3)} ({report.reliability.tvd_band})
+                                                    </Tag>
+                                                )}
+                                            </Space>
+                                        }
+                                    >
+                                        <Space direction="vertical" size="small" style={{ width: "100%" }}>
+                                            {report.reliability.single_run_warning && (
+                                                <Alert
+                                                    type="error"
+                                                    showIcon
+                                                    message="Cảnh báo Phân kỳ: Không dựa vào 1 phiên chạy đơn lẻ!"
+                                                    description={report.reliability.summary_vi}
+                                                />
+                                            )}
+                                            {!report.reliability.single_run_warning && (
+                                                <Text style={{ fontSize: 12 }}>{report.reliability.summary_vi}</Text>
+                                            )}
+                                            <Space wrap size={8}>
+                                                <Tag color="blue">
+                                                    Độ phân tán liên-run: {report.reliability.inter_run_dispersion.toFixed(3)}
+                                                </Tag>
+                                                <Tag color="purple">
+                                                    Silhouette: {report.reliability.silhouette_score.toFixed(3)}
+                                                </Tag>
+                                                {report.distortion_summary && (
+                                                    <Tag color={report.distortion_summary.total_critical_flags > 0 ? "red" : "green"}>
+                                                        Điểm Méo Mó TB: {report.distortion_summary.mean_distortion_score}/100 ({report.distortion_summary.total_critical_flags} cờ Đỏ)
+                                                    </Tag>
+                                                )}
+                                                {report.say_do_summary && (
+                                                    <Tag color="geekblue">
+                                                        Say–Do cặp: {report.say_do_summary.total_pairs}
+                                                        {typeof report.say_do_summary.mean_adherence_rate === "number"
+                                                            ? ` · Nhất quán ${Math.round(report.say_do_summary.mean_adherence_rate * 100)}%`
+                                                            : ""}
+                                                    </Tag>
+                                                )}
+                                                <Tag color="orange">
+                                                    {report.reliability.normalized_agreement?.normalized_agreement !== null &&
+                                                    report.reliability.normalized_agreement?.normalized_agreement !== undefined
+                                                        ? `So trần người thật: ${(report.reliability.normalized_agreement.normalized_agreement * 100).toFixed(1)}%`
+                                                        : "Trần người thật: Chưa gắn (G4)"}
+                                                </Tag>
+                                            </Space>
+                                            {(report.reliability.scenario_distribution_map || []).length > 0 && (
+                                                <Table
+                                                    size="small"
+                                                    pagination={false}
+                                                    rowKey="cluster_id"
+                                                    dataSource={report.reliability.scenario_distribution_map}
+                                                    columns={[
+                                                        {
+                                                            title: "Nhánh tương lai",
+                                                            dataIndex: "label_vi",
+                                                            key: "lbl",
+                                                        },
+                                                        {
+                                                            title: "Xác suất",
+                                                            dataIndex: "probability",
+                                                            key: "prob",
+                                                            width: 110,
+                                                            render: (p: number) => <Tag color="blue">{(p * 100).toFixed(1)}%</Tag>,
+                                                        },
+                                                        {
+                                                            title: "Số lượt",
+                                                            dataIndex: "run_count",
+                                                            key: "cnt",
+                                                            width: 90,
+                                                        },
+                                                    ]}
+                                                />
+                                            )}
+                                        </Space>
+                                    </Card>
+                                )}
 
                                 {report.comparisons.length > 0 && (
                                     <Card size="small" title="Đối chiếu A/B (Treatment vs Baseline)">

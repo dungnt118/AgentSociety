@@ -91,7 +91,10 @@ export interface UrbanSimProjectSummary {
     map_image_version?: number;
     map_image_updated_at?: string | null;
     llm_config_id?: string | null;
+    behavior_llm_config_id?: string | null;
+    enable_dual_model_behavior?: boolean;
     enable_sociological_debrief?: boolean;
+    enable_pre_shift_intention_survey?: boolean;
     enable_competency_prepost_quiz?: boolean;
     competency_rubric_json?: string | null;
     map_width_m?: number;
@@ -164,6 +167,480 @@ export interface PersonaSocialHouseholdConfig {
     relationships?: PersonaSocialRelationship[];
 }
 
+export interface IdentityContradiction {
+    stated: string;
+    actual_tendency: string;
+    trigger?: string;
+}
+
+export interface IdentityFrictionThresholds {
+    max_web_retries_before_help: number;
+    stress_abandon_threshold: number;
+    refusal_propensity: number;
+    fatigue_disruption_threshold: number;
+}
+
+export interface IdentityL0Innate {
+    core_traits: string[];
+    decision_biases: string[];
+    big_five_anchor: Record<string, number>;
+}
+
+export interface IdentityL1Learned {
+    life_texture: string;
+    quirks: string[];
+    contradictions: IdentityContradiction[];
+    friction_thresholds: IdentityFrictionThresholds;
+    grounding_mode: "interview_import" | "survey_anchored" | "exploratory_enriched";
+    calibration_label: string;
+    consent_id?: string | null;
+    anonymized?: boolean;
+}
+
+export interface IdentityL2State {
+    day_index: number;
+    sim_date: string;
+    currently: string;
+    daily_outlook: string;
+    active_concerns: string[];
+    recent_impressions: Record<string, string>;
+    evidence_step_refs: number[];
+    updated_at?: string;
+}
+
+export interface EpistemicKnowledgeEntry {
+    key: string;
+    label: string;
+    status: "unknown" | "learned" | "mastered";
+    confidence: number;
+    source: string;
+    learned_at_step?: number | null;
+    updated_at?: string;
+}
+
+export interface EpistemicSeedMap {
+    spatial_zones?: Record<string, Partial<EpistemicKnowledgeEntry>>;
+    web_routes?: Record<string, Partial<EpistemicKnowledgeEntry>>;
+    external_channels?: Record<string, Partial<EpistemicKnowledgeEntry>>;
+    procedures?: Record<string, Partial<EpistemicKnowledgeEntry>>;
+}
+
+export interface PersonIdentitySpec {
+    schema_version?: number;
+    l0: IdentityL0Innate;
+    l1: IdentityL1Learned;
+    l2: IdentityL2State;
+    initial_epistemic_seed?: EpistemicSeedMap | null;
+}
+
+export interface IdentityL2HistoryEntry {
+    day_index: number;
+    sim_date: string;
+    prev_currently: string;
+    currently: string;
+    daily_outlook: string;
+    active_concerns: string[];
+    recent_impressions?: Record<string, string>;
+    evidence_step_refs: number[];
+    grounding_events_summary: string;
+    hallucination_guard_passed: boolean;
+    hallucinated_refs_removed?: unknown[];
+    source: string;
+    updated_at: string;
+}
+
+export interface EpistemicHistoryEvent {
+    step: number;
+    sim_time: string;
+    category: string;
+    key: string;
+    label: string;
+    from_status: string;
+    to_status: string;
+    source: string;
+    summary_vi: string;
+}
+
+export interface EpistemicMapSnapshot {
+    schema_version?: number;
+    spatial_zones: Record<string, EpistemicKnowledgeEntry>;
+    web_routes: Record<string, EpistemicKnowledgeEntry>;
+    external_channels: Record<string, EpistemicKnowledgeEntry>;
+    procedures: Record<string, EpistemicKnowledgeEntry>;
+    history: EpistemicHistoryEvent[];
+}
+
+export interface RoutineDisruptionEntry {
+    step: number;
+    sim_time: string;
+    disrupted: boolean;
+    trigger: string;
+    original_activity: string;
+    suggested_activity: string;
+    reason_vi: string;
+}
+
+export interface GroundingSampleInterview {
+    id: string;
+    title: string;
+    suggested_role_hint: string;
+    raw_text: string;
+}
+
+export interface GroundingEnrichResponse {
+    success: boolean;
+    mode: string;
+    calibration_label: string;
+    updated_count?: number;
+    skipped_count?: number;
+    personas?: UrbanSimPersona[];
+    identity_spec?: PersonIdentitySpec;
+    audit?: {
+        mode: string;
+        consent_id?: string;
+        anonymized?: boolean;
+        redaction_counts?: Record<string, number>;
+        redacted_preview?: string;
+        calibration_label?: string;
+    };
+    applied?: boolean;
+    persona?: UrbanSimPersona | null;
+}
+
+export interface HumanityCharterComparisonItem {
+    key: string;
+    title: string;
+    before_label: string;
+    after_label: string;
+    target_label_vi: string;
+    passed: boolean | null;
+    summary_vi: string;
+}
+
+export interface HumanityCharterVoiceSample {
+    scenario_title: string;
+    g0_excerpt?: string;
+    samples: Array<{
+        agent_id: number;
+        full_name: string;
+        role_label: string;
+        archetype_label?: string;
+        response_text: string;
+    }>;
+}
+
+export interface HumanityCharterQueryExample {
+    query_id: string;
+    query_text: string;
+    expected_memory_text: string;
+    g0_hit: boolean;
+    g2_hit: boolean;
+    g2_rank?: number | null;
+    g2_score?: number | null;
+}
+
+export interface G3AblationRow {
+    variant_key: string;
+    pillar_name_vi: string;
+    suite: string;
+    primary_metric: string;
+    metric_label_vi?: string;
+    full_mean: number;
+    ablated_mean: number;
+    full_label?: string;
+    ablated_label?: string;
+    delta_full_minus_ablated: number;
+    cohens_d: number;
+    cliffs_delta: number;
+    primary_p_value: number;
+    inv_h04_verdict: string;
+    summary_vi?: string;
+}
+
+export interface G3ReliabilitySuiteSummary {
+    suite_id: string;
+    suite_name_vi: string;
+    runs_count: number;
+    tvd?: number | null;
+    tvd_band?: string | null;
+    classification: "CONVERGENT" | "DIVERGENT" | string;
+    single_run_warning?: boolean;
+    summary_vi: string;
+}
+
+export interface HumanityCharterScorecard {
+    success: boolean;
+    charter_version: string;
+    calibration_label: string;
+    gates: Record<
+        string,
+        {
+            status: "PASSED" | "PENDING" | "NEEDS_TUNING" | "UPCOMING" | string;
+            spent_usd?: number;
+            max_budget_usd?: number;
+            generated_at?: string | null;
+        }
+    >;
+    comparisons: HumanityCharterComparisonItem[];
+    g2_comparisons?: HumanityCharterComparisonItem[];
+    g3_comparisons?: HumanityCharterComparisonItem[];
+    g3_ablation_rows?: G3AblationRow[];
+    g3_synthetic_validation?: {
+        detected_count: number;
+        total_modes: number;
+        false_positive_rate_pct: number;
+        scipy_crosscheck_passed?: boolean;
+    } | null;
+    g3_reliability_suites?: G3ReliabilitySuiteSummary[];
+    g4_comparisons?: HumanityCharterComparisonItem[];
+    g4_cpu_gpu_summary?: Record<string, unknown> | null;
+    g4_whisper_demo?: Record<string, unknown> | null;
+    g4_interview_proof?: Record<string, unknown> | null;
+    g4_holdout_domains?: Array<Record<string, unknown>>;
+    g4_amendments?: Array<Record<string, unknown>>;
+    g4_lora_pipeline_status?: Record<string, unknown> | null;
+    g4_project_calibrations?: EmpiricalCalibrationResultItem[];
+    voice_samples: HumanityCharterVoiceSample[];
+    g2_query_examples?: HumanityCharterQueryExample[];
+    demo_run_id: string | null;
+    demo_run_number: number | null;
+    g2_demo_run_id?: string | null;
+    g2_demo_run_number?: number | null;
+    g3_demo_run_id?: string | null;
+    g3_demo_run_number?: number | null;
+    g4_demo_run_id?: string | null;
+    g4_demo_run_number?: number | null;
+    g3_demo_batch_id?: string | null;
+}
+
+export interface WhisperRecordItem {
+    whisper_id: string;
+    agent_id: number;
+    thought: string;
+    poignancy: number;
+    branch_label?: string | null;
+    sim_time: string;
+    step_count: number;
+    episode_id?: string | null;
+    created_at: string;
+}
+
+export interface AgentInterviewResponse {
+    success: boolean;
+    agent_id: number;
+    agent_name: string;
+    readonly: boolean;
+    top_k_memories: number;
+    llm_role_used: string;
+    llm_model_used: string;
+    recalled_count: number;
+    recalled_memories: Array<{
+        item_id: string;
+        source_kind: string;
+        step_index: number;
+        score: number;
+        text: string;
+    }>;
+    turns: Array<{
+        question: string;
+        answer: string;
+        cited_ids: string[];
+    }>;
+    workspace_sha256_before: string;
+    workspace_sha256_after: string;
+    zero_mutation_verified: boolean;
+    safety_notice_vi: string;
+}
+
+export interface EmpiricalPackSummary {
+    pack_id: string;
+    title_vi: string;
+    source: string;
+    domain_type: "survey" | "mobility" | "usability" | "economic_game" | string;
+    human_test_retest_ceiling: number;
+    sample_size: number;
+    consent_id?: string | null;
+}
+
+export interface EmpiricalCalibrationResultItem {
+    charter_id?: string;
+    run_id: string;
+    pack_id: string;
+    pack_title_vi: string;
+    domain_type: string;
+    promoted: boolean;
+    calibration_label: "CALIBRATED_EMPIRICAL" | "UNVERIFIED_EXPLORATORY" | string;
+    calibration_banner_vi: string;
+    holdout_tvd: number;
+    tvd_band: string;
+    holdout_wasserstein_1: number;
+    human_test_retest_ceiling: number;
+    normalized_accuracy_vs_ceiling: number;
+    variance_ratio: number;
+    median_distortion_score: number;
+    consent_audit_passed: boolean;
+    thresholds_passed: boolean;
+    denial_reasons_vi: string[];
+    notes_vi: string;
+    attestation_sha256: string;
+    evaluated_at?: string;
+}
+
+export interface DistortionModeItem {
+    mode_id: string;
+    order: number;
+    name_en: string;
+    name_vi: string;
+    value: number;
+    secondary_value?: number | null;
+    secondary_label?: string | null;
+    threshold_warn: number;
+    threshold_critical: number;
+    threshold_rule: string;
+    severity: "OK" | "WARN" | "CRITICAL" | string;
+    passed: boolean;
+    sample_size: number;
+    interpretation_vi: string;
+}
+
+export interface DistortionAuditPayload {
+    schema_version: number;
+    run_id: string;
+    reference_pack_id: string;
+    reference_source: string;
+    calibration_label: string;
+    calibration_banner_vi: string;
+    sample_size: number;
+    overall_status: "OK" | "WARN" | "CRITICAL" | string;
+    overall_distortion_score: number;
+    critical_count: number;
+    warn_count: number;
+    modes: DistortionModeItem[];
+    summary_vi: string;
+}
+
+export interface SayDoClaimActionPair {
+    pair_id: string;
+    agent_id: number;
+    agent_name: string;
+    domain: string;
+    claim_source: string;
+    stated_text: string;
+    stated_step: number;
+    stated_sim_time: string;
+    revealed_source: string;
+    revealed_summary: string;
+    revealed_step: number;
+    revealed_sim_time: string;
+    status: "ADHERED" | "CONTEXTUAL_FRICTION" | "EMPTY_PROMISE" | "UNOBSERVED_WINDOW" | string;
+    friction_reasons: string[];
+}
+
+export interface SayDoGapPayload {
+    schema_version: number;
+    run_id: string;
+    calibration_label: string;
+    total_claims_extracted: number;
+    total_actions_extracted: number;
+    total_pairs_evaluated: number;
+    observable_pairs_count: number;
+    extraction_coverage_pct: number;
+    adhered_count: number;
+    contextual_friction_count: number;
+    empty_promise_count: number;
+    unobserved_window_count: number;
+    behavioral_adherence_rate: number;
+    contextual_friction_rate: number;
+    empty_promise_rate: number;
+    agent_rows: Array<{
+        agent_id: number;
+        agent_name: string;
+        claims_count: number;
+        paired_count: number;
+        adhered_count: number;
+        contextual_friction_count: number;
+        empty_promise_count: number;
+        adherence_rate: number;
+    }>;
+    pairs: SayDoClaimActionPair[];
+    summary_vi: string;
+}
+
+export interface RunScientificAuditResponse {
+    success: boolean;
+    run_id: string;
+    calibration_label: string;
+    calibration_disclaimer?: string;
+    distortion_audit: DistortionAuditPayload;
+    say_do_gap: SayDoGapPayload;
+    dual_model_routing?: {
+        dual_model_active: boolean;
+        default_spans: number;
+        behavior_spans: number;
+        react_spans_total: number;
+        react_spans_on_default: number;
+        cpu_react_default_pct: number;
+        models_by_role: Record<string, Record<string, number>>;
+        task_types_by_role: Record<string, Record<string, number>>;
+    };
+    whispers_summary?: {
+        count: number;
+        items: WhisperRecordItem[];
+    };
+}
+
+export interface ReflectionNodeItem {
+    id: string;
+    kind: "focal_insight" | "post_chat_planning" | "post_chat_memo" | "post_tool_lesson" | string;
+    depth: number;
+    text: string;
+    importance: number;
+    evidence_refs: string[];
+    evidence_steps: number[];
+    target_entity?: string;
+    sim_time?: string;
+    step_index: number;
+    reinforcement_count: number;
+    superseded_by?: string | null;
+    hallucination_guard_passed?: boolean;
+}
+
+export interface AttentionNarrowingEvent {
+    step: number;
+    sim_time?: string;
+    attention_narrowed: boolean;
+    stress: number;
+    fatigue: number;
+    kept_count: number;
+    dropped_low_priority_count: number;
+    reason_vi: string;
+}
+
+export interface MemoryRecallScoredItem {
+    item_id: string;
+    source_kind: "episode" | "reflection" | string;
+    type: string;
+    step_index: number;
+    sim_time?: string;
+    text: string;
+    recency_score: number;
+    relevance_score: number;
+    importance_score: number;
+    final_score: number;
+    retrieval_mode: string;
+    depth: number;
+    evidence_steps: number[];
+}
+
+export interface MemoryRecallTestResponse {
+    success: boolean;
+    query: string;
+    candidates_count: number;
+    retrieval_mode: string;
+    hybrid_3d_results: MemoryRecallScoredItem[];
+    substring_results: MemoryRecallScoredItem[];
+}
+
 export type LifeState = "ACTIVE" | "SICK" | "INJURED" | "HOSPITALIZED" | "INCAPACITATED";
 
 export interface HumanStateSnapshot {
@@ -210,6 +687,7 @@ export interface UrbanSimPersona {
     profile_traits?: PersonaProfileTraits;
     persona_psych?: PersonaPsychConfig | null;
     social_household?: PersonaSocialHouseholdConfig | null;
+    identity_spec?: PersonIdentitySpec | null;
     portal_url: string | null;
     login_username: string | null;
     has_password: boolean;
@@ -605,6 +1083,64 @@ export interface SimClockInfo {
     total_sim_days?: number;
 }
 
+export interface AgentRecalledMemoryItem {
+    id: string;
+    type: string;
+    source?: string;
+    importance?: number | null;
+    score?: number | null;
+    text: string;
+}
+
+export interface AgentReflectionFlash {
+    id: string;
+    depth: number;
+    kind: string;
+    text: string;
+    evidence_refs?: string[];
+    step_index?: number | null;
+}
+
+export interface AgentWhisperFlash {
+    whisper_id: string;
+    thought: string;
+    branch_label?: string | null;
+    poignancy?: number;
+    step_count?: number;
+}
+
+export interface AgentSayDoFlag {
+    pair_id: string;
+    status: string;
+    stated_text: string;
+    revealed_summary: string;
+}
+
+export interface RunScientificTruthSummary {
+    calibration_label: string;
+    calibration_disclaimer: string;
+    dual_model_active: boolean;
+    cpu_models: string[];
+    gpu_models: string[];
+    default_spans: number;
+    behavior_spans: number;
+    distortion_score: number | null;
+    distortion_critical_count: number | null;
+    say_do_adherence_rate: number | null;
+    say_do_gap_count: number;
+    whispers_count: number;
+    reflections_deep_count?: number;
+}
+
+export interface LiveCommArcItem {
+    seq: number;
+    stream: string;
+    from_agent_id: number;
+    to_agent_id: number;
+    summary: string;
+    sim_time?: string | null;
+}
+
 export interface AgentStatusRow {
     agent_id: number;
     full_name: string;
@@ -650,6 +1186,21 @@ export interface AgentStatusRow {
     todos_total?: number;
     todos_completed?: number;
     notes_count?: number;
+    identity_l0_traits?: string[];
+    identity_l1_summary?: string;
+    inner_thought?: string | null;
+    thought_source?: "gpu_stance" | "whisper" | "reflection" | "react" | "episode" | null;
+    active_llm_role?: string | null;
+    active_llm_model?: string | null;
+    attention_narrowed?: boolean;
+    routine_disrupted?: boolean;
+    routine_disruption_reason?: string | null;
+    reflection_flash?: AgentReflectionFlash | null;
+    whisper_flash?: AgentWhisperFlash | null;
+    say_do_flag?: AgentSayDoFlag | null;
+    l2_currently?: string | null;
+    l2_concerns?: string[];
+    recalled_memories?: AgentRecalledMemoryItem[];
     last_action?: string | null;
     last_action_stream?: string | null;
     last_action_summary?: string | null;
@@ -840,6 +1391,34 @@ export interface MetricCi95Summary {
     ci95_high: number | null;
 }
 
+export interface ScenarioClusterItem {
+    cluster_id: number;
+    label_vi: string;
+    probability: number;
+    run_count: number;
+    run_ids: string[];
+    centroid_metrics: Record<string, number>;
+}
+
+export interface BatchReliabilityPayload {
+    classification: "CONVERGENT" | "DIVERGENT" | "INSUFFICIENT_RUNS" | string;
+    single_run_warning: boolean;
+    runs_count: number;
+    inter_run_dispersion: number;
+    silhouette_score: number;
+    tvd?: number | null;
+    tvd_band?: "STRONG" | "MODERATE" | "WEAK" | string | null;
+    normalized_agreement?: {
+        sim_accuracy: number;
+        human_test_retest_ceiling: number | null;
+        normalized_agreement: number | null;
+        ceiling_source: string;
+        calibration_label: string;
+    };
+    scenario_distribution_map: ScenarioClusterItem[];
+    summary_vi: string;
+}
+
 export interface BatchStatisticalReport {
     batch_id: string;
     project_id: string;
@@ -848,9 +1427,20 @@ export interface BatchStatisticalReport {
     reproducibility_mode: string;
     effective_parallel_k: number;
     admission_reason: string;
+    calibration_label?: string;
     calibration_disclaimer: string;
     is_calibrated_against_real_data: boolean;
     reproducibility_summary: Record<string, number>;
+    reliability?: BatchReliabilityPayload;
+    distortion_summary?: {
+        runs_audited: number;
+        mean_distortion_score: number;
+        total_critical_flags: number;
+    };
+    say_do_summary?: {
+        total_pairs: number;
+        mean_adherence_rate: number | null;
+    };
     variants: Array<{
         variant_key: string;
         label: string;
@@ -903,10 +1493,12 @@ export interface UrbanSimRunState {
         total_households: number;
         evacuating_households: number;
     };
+    scientific_truth?: RunScientificTruthSummary | null;
     world_events?: WorldEventsState;
     zones: ZoneTopologyCard[];
     checkpoints?: UrbanSimCheckpoint[];
     recent_movements?: RecentMovementEvent[];
+    recent_comm_arcs?: LiveCommArcItem[];
     incidents: UrbanIncident[];
     agent_statuses: AgentStatusRow[];
 }
@@ -1059,6 +1651,8 @@ export interface PersonaTimelineStep {
     technical_turns: PersonaTechnicalTurn[];
     technical_turn_count: number;
     technical_tool_count: number;
+    attention_narrowed?: boolean;
+    attention_event?: AttentionNarrowingEvent | null;
 }
 
 export interface PersonaNoteFile {
@@ -1100,13 +1694,30 @@ export interface PersonaTimelineResponse {
         related_incidents_count: number;
         notes_count: number;
         todos_count: number;
+        identity_revisions_count?: number;
+        epistemic_known_count?: number;
+        epistemic_learned_count?: number;
+        epistemic_unknown_count?: number;
+        routine_disruptions_count?: number;
+        reflections_count?: number;
+        max_reflection_depth?: number;
+        post_tool_lessons_count?: number;
+        attention_narrowed_count?: number;
     };
     steps: PersonaTimelineStep[];
     support_threads?: PersonaSupportThread[];
     memory_md: string;
+    episodes?: PersonaMemoryEpisode[];
+    reflections?: ReflectionNodeItem[];
+    attention_events?: AttentionNarrowingEvent[];
     todos: PersonaTodoItem[];
     notes: PersonaNoteFile[];
     all_related_incidents: UrbanIncident[];
+    identity_spec?: PersonIdentitySpec | null;
+    identity_l2_current?: IdentityL2State | null;
+    identity_l2_history?: IdentityL2HistoryEntry[];
+    epistemic_map?: EpistemicMapSnapshot | null;
+    routine_disruptions?: RoutineDisruptionEntry[];
 }
 
 export interface NullableMetric {
@@ -1522,6 +2133,8 @@ export interface PlaybackAgentMeta {
     home_zone: string;
     home_x_pct: number;
     home_y_pct: number;
+    identity_l0_traits?: string[];
+    identity_l1_summary?: string;
 }
 
 export interface PlaybackTickAgentState {
@@ -1538,6 +2151,19 @@ export interface PlaybackTickAgentState {
     fatigue: number | null;
     mood: number | null;
     life_state: LifeState | string;
+    inner_thought?: string | null;
+    thought_source?: "gpu_stance" | "whisper" | "reflection" | "react" | "episode" | null;
+    active_llm_role?: string | null;
+    active_llm_model?: string | null;
+    attention_narrowed?: boolean;
+    routine_disrupted?: boolean;
+    routine_disruption_reason?: string | null;
+    reflection_flash?: AgentReflectionFlash | null;
+    whisper_flash?: AgentWhisperFlash | null;
+    say_do_flag?: AgentSayDoFlag | null;
+    l2_currently?: string | null;
+    l2_concerns?: string[];
+    recalled_memories?: AgentRecalledMemoryItem[];
 }
 
 export interface PlaybackTickEnvMetrics {
@@ -1611,6 +2237,8 @@ export interface PlaybackHotspot {
     seq: number;
     kind: string;
     label: string;
+    agent_id?: number | null;
+    step_index?: number | null;
     sim_epoch_ms: number;
     paced_epoch_ms: number;
 }
@@ -1642,6 +2270,7 @@ export interface RunPlaybackMeta {
     end_ms: number;
     web_app_enabled: boolean;
     web_app_name: string;
+    scientific_truth?: RunScientificTruthSummary | null;
     stats: RunPlaybackStats;
 }
 
@@ -2520,6 +3149,128 @@ export const urbanSimApi = {
         return requestJson<RunPlaybackPayload>(
             `${API_BASE}/projects/${encodeURIComponent(projectId)}/runs/${encodeURIComponent(runId)}/playback${qs}`,
             options?.signal ? { signal: options.signal } : {}
+        );
+    },
+    getGroundingSamples: async (projectId: string): Promise<GroundingSampleInterview[]> => {
+        const res = await requestJson<{ items: GroundingSampleInterview[] }>(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/personas/grounding-samples`
+        );
+        return res.items || [];
+    },
+    groundingEnrichPersonas: async (
+        projectId: string,
+        payload: {
+            mode: "exploratory_enriched" | "survey_anchored" | "interview_import";
+            seed?: number;
+            overwrite_existing?: boolean;
+            persona_id?: string;
+            persona_ids?: string[];
+            raw_interview_text?: string;
+            consent_id?: string;
+            apply_immediately?: boolean;
+        }
+    ): Promise<GroundingEnrichResponse> => {
+        return requestJson<GroundingEnrichResponse>(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/personas/grounding-enrich`,
+            { method: "POST", body: JSON.stringify(payload) }
+        );
+    },
+    getHumanityCharterScorecard: async (projectId: string): Promise<HumanityCharterScorecard> => {
+        return requestJson<HumanityCharterScorecard>(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/humanity-charter/scorecard`
+        );
+    },
+    testAgentMemoryRecall: async (
+        projectId: string,
+        runId: string,
+        agentId: number,
+        payload: { query: string; mode?: "hybrid_3d" | "compare_both"; limit?: number }
+    ): Promise<MemoryRecallTestResponse> => {
+        return requestJson<MemoryRecallTestResponse>(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/runs/${encodeURIComponent(runId)}/agents/${agentId}/memory-recall-test`,
+            { method: "POST", body: JSON.stringify(payload) }
+        );
+    },
+    getRunScientificAudit: async (
+        projectId: string,
+        runId: string,
+        refresh = false
+    ): Promise<RunScientificAuditResponse> => {
+        const qs = refresh ? "?refresh=true" : "";
+        return requestJson<RunScientificAuditResponse>(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/runs/${encodeURIComponent(runId)}/scientific-audit${qs}`
+        );
+    },
+    getRunScientificAuditHtmlUrl: (projectId: string, runId: string): string =>
+        `${API_BASE}/projects/${encodeURIComponent(projectId)}/runs/${encodeURIComponent(runId)}/scientific-audit/report.html`,
+    getG3ReportHtmlUrl: (projectId: string): string =>
+        `${API_BASE}/projects/${encodeURIComponent(projectId)}/humanity-charter/g3-report.html`,
+    getG4ReportHtmlUrl: (projectId: string): string =>
+        `${API_BASE}/projects/${encodeURIComponent(projectId)}/humanity-charter/g4-report.html`,
+    sendRunWhisper: async (
+        projectId: string,
+        runId: string,
+        payload: {
+            thought: string;
+            target_agent_ids?: number[] | null;
+            poignancy?: number;
+            branch_label?: string | null;
+        }
+    ): Promise<{
+        success: boolean;
+        thought: string;
+        poignancy: number;
+        branch_label?: string | null;
+        target_agent_ids: number[];
+        records: WhisperRecordItem[];
+    }> => {
+        return requestJson(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/runs/${encodeURIComponent(runId)}/whisper`,
+            { method: "POST", body: JSON.stringify(payload) }
+        );
+    },
+    listRunWhispers: async (
+        projectId: string,
+        runId: string
+    ): Promise<WhisperRecordItem[]> => {
+        const res = await requestJson<{ whispers: WhisperRecordItem[] }>(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/runs/${encodeURIComponent(runId)}/whispers`
+        );
+        return res.whispers || [];
+    },
+    interviewRunAgent: async (
+        projectId: string,
+        runId: string,
+        agentId: number,
+        payload: { questions: string[]; top_k_memories?: number }
+    ): Promise<AgentInterviewResponse> => {
+        return requestJson<AgentInterviewResponse>(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/runs/${encodeURIComponent(runId)}/agents/${agentId}/interview`,
+            { method: "POST", body: JSON.stringify(payload) }
+        );
+    },
+    listEmpiricalPacks: async (
+        projectId: string
+    ): Promise<{
+        packs: EmpiricalPackSummary[];
+        history: EmpiricalCalibrationResultItem[];
+    }> => {
+        return requestJson(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/empirical-calibration/packs`
+        );
+    },
+    evaluateEmpiricalCalibration: async (
+        projectId: string,
+        payload: {
+            run_id?: string | null;
+            pack_id?: string | null;
+            custom_pack?: Record<string, unknown> | null;
+            sim_values?: number[] | null;
+        }
+    ): Promise<{ success: boolean; result: EmpiricalCalibrationResultItem }> => {
+        return requestJson(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/empirical-calibration/evaluate`,
+            { method: "POST", body: JSON.stringify(payload) }
         );
     },
 };

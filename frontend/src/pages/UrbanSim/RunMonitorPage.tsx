@@ -17,6 +17,7 @@ import {
     PauseOutlined,
     PictureOutlined,
     ReloadOutlined,
+    SafetyCertificateOutlined,
     SortAscendingOutlined,
     SortDescendingOutlined,
     SunOutlined,
@@ -64,11 +65,16 @@ import {
     UrbanIncident,
     UrbanSimEventTemplate,
     UrbanSimRunState,
+    WhisperRecordItem,
 } from "../../services/urbanSimApi";
 import { CompetencyEvaluationTab } from "./components/CompetencyEvaluationTab";
+import { DockedMindXRayPanel } from "./components/DockedMindXRayPanel";
 import { PersonaTimelineDrawer } from "./components/PersonaTimelineDrawer";
 import { RunCinemaReplayPlayer } from "./components/RunCinemaReplayPlayer";
+import { RunScientificAuditTab } from "./components/RunScientificAuditTab";
 import { UrbanZoneMap } from "./components/UrbanZoneMap";
+import type { CanvasSpeechBubble, ReplayCommArc } from "./utils/playbackEngine";
+import { sanitizeStageBubbleText } from "./utils/urbanWorldScene";
 
 const { Title, Text, Paragraph } = Typography;
 
@@ -90,6 +96,7 @@ interface ModelRowItem extends ModelCostBreakdown {
 interface ParsedSimClock {
     epochMs: number;
     offsetMinutes: number;
+    hour: number;
     time: string;
     timeWithSeconds: string;
     date: string;
@@ -100,7 +107,8 @@ interface ParsedSimClock {
 
 function formatEpochPreservingOffset(epochMs: number, offsetMinutes: number): ParsedSimClock {
     const d = new Date(epochMs + offsetMinutes * 60_000);
-    const hh = String(d.getUTCHours()).padStart(2, "0");
+    const hourNum = d.getUTCHours();
+    const hh = String(hourNum).padStart(2, "0");
     const mm = String(d.getUTCMinutes()).padStart(2, "0");
     const ss = String(d.getUTCSeconds()).padStart(2, "0");
     const dd = String(d.getUTCDate()).padStart(2, "0");
@@ -109,6 +117,7 @@ function formatEpochPreservingOffset(epochMs: number, offsetMinutes: number): Pa
     return {
         epochMs,
         offsetMinutes,
+        hour: hourNum,
         time: `${hh}:${mm}`,
         timeWithSeconds: `${hh}:${mm}:${ss}`,
         date: `${dd}/${mo}/${yyyy}`,
@@ -296,6 +305,7 @@ const ALLOWED_MONITOR_TABS = new Set([
     "social",
     "world",
     "competency",
+    "scientific_audit",
 ]);
 
 export default function RunMonitorPage() {
@@ -304,6 +314,7 @@ export default function RunMonitorPage() {
     const [searchParams, setSearchParams] = useSearchParams();
     const screens = Grid.useBreakpoint();
     const isMobile = screens.md === false;
+    const isDesktopDocked = Boolean(screens.lg);
 
     const [loading, setLoading] = useState(true);
     const [runState, setRunState] = useState<UrbanSimRunState | null>(null);
@@ -353,6 +364,15 @@ export default function RunMonitorPage() {
     const [injectSeverity, setInjectSeverity] = useState<number>(0.8);
     const [injectNote, setInjectNote] = useState<string>("");
     const [injectBusy, setInjectBusy] = useState(false);
+    const [whisperModalOpen, setWhisperModalOpen] = useState(false);
+    const [whisperAgents, setWhisperAgents] = useState<number[]>([]);
+    const [whisperThought, setWhisperThought] = useState("");
+    const [whisperPoignancy, setWhisperPoignancy] = useState<number>(0.85);
+    const [whisperBranch, setWhisperBranch] = useState("nhanh_g4_phan_thuc_te");
+    const [whisperBusy, setWhisperBusy] = useState(false);
+    const [whisperHistory, setWhisperHistory] = useState<WhisperRecordItem[]>([]);
+    const [liveSelectedAgentId, setLiveSelectedAgentId] = useState<number | null>(null);
+    const [replayRefreshNonce, setReplayRefreshNonce] = useState<number>(0);
 
     const latestSeqRef = useRef<number>(0);
     const stateDigestRef = useRef<string>("");
@@ -392,6 +412,7 @@ export default function RunMonitorPage() {
             cost: st.run.total_cost_usd,
             seq: st.latest_seq,
             inc: st.incidents.length,
+            whispers: st.scientific_truth?.whispers_count ?? 0,
             act: agentActivityDigest,
             pos: posDigest,
             map: mapDigest,
@@ -686,7 +707,7 @@ export default function RunMonitorPage() {
         );
     }
 
-    const { run, sim_clock, cost, project, digital_map, stream_counts, world_events, zones, checkpoints, recent_movements, incidents, agent_statuses } = runState;
+    const { run, sim_clock, cost, project, digital_map, stream_counts, world_events, zones, checkpoints, recent_movements, recent_comm_arcs, scientific_truth, incidents, agent_statuses } = runState;
     const webAppName = project.web_app_name || "Ứng dụng Web";
     const openIncidentsCount = incidents.filter((i) => i.status !== "RESOLVED").length;
     const budget = Number(project.max_cost_usd_per_run || 0);
@@ -734,6 +755,82 @@ export default function RunMonitorPage() {
     const openPersonaTimeline = (aid: number) => {
         setTimelineAgentId(aid);
     };
+
+    const handleQuickWhisperAgent = async (agent: AgentStatusRow) => {
+        if (!projectId || !runId) return;
+        setWhisperAgents([agent.agent_id]);
+        setWhisperModalOpen(true);
+        try {
+            const items = await urbanSimApi.listRunWhispers(projectId, runId);
+            setWhisperHistory(items);
+        } catch {
+            setWhisperHistory([]);
+        }
+    };
+
+    const agentByIdMap = new Map<number, AgentStatusRow>();
+    for (const ag of agent_statuses) {
+        agentByIdMap.set(ag.agent_id, ag);
+    }
+    const zoneCenterLookup = new Map<string, [number, number]>();
+    for (const z of zones) {
+        if (typeof z.center_x_pct === "number" && typeof z.center_y_pct === "number") {
+            zoneCenterLookup.set(z.zone_key, [z.center_x_pct, z.center_y_pct]);
+        }
+    }
+    const resolveLiveXY = (ag: AgentStatusRow): [number, number] => {
+        if (typeof ag.current_x_pct === "number" && typeof ag.current_y_pct === "number") {
+            return [ag.current_x_pct, ag.current_y_pct];
+        }
+        return zoneCenterLookup.get(ag.current_zone) || [50, 50];
+    };
+    const liveCommArcs: ReplayCommArc[] = [];
+    const liveSpeechBubbles: CanvasSpeechBubble[] = [];
+    const prioritizedArcs = [...(recent_comm_arcs || [])].sort((a, b) => {
+        const aFocus = liveSelectedAgentId !== null && (a.from_agent_id === liveSelectedAgentId || a.to_agent_id === liveSelectedAgentId) ? 0 : 1;
+        const bFocus = liveSelectedAgentId !== null && (b.from_agent_id === liveSelectedAgentId || b.to_agent_id === liveSelectedAgentId) ? 0 : 1;
+        return aFocus - bFocus || b.seq - a.seq;
+    });
+    for (const arc of prioritizedArcs.slice(0, 3)) {
+        const fromAg = agentByIdMap.get(arc.from_agent_id);
+        const toAg = agentByIdMap.get(arc.to_agent_id);
+        if (!fromAg || !toAg) continue;
+        const [fx, fy] = resolveLiveXY(fromAg);
+        const [tx, ty] = resolveLiveXY(toAg);
+        const st = (arc.stream || "").toUpperCase();
+        const color = st === "INCIDENT" ? "#fa541c" : st === "SOCIAL" ? "#eb2f96" : "#722ed1";
+        const cleanSummary = sanitizeStageBubbleText(arc.summary || "", "speech");
+        liveCommArcs.push({
+            seq: arc.seq,
+            stream: st,
+            fromAgentId: arc.from_agent_id,
+            toAgentId: arc.to_agent_id,
+            fromX: fx,
+            fromY: fy,
+            toX: tx,
+            toY: ty,
+            progress: 0.72,
+            label: cleanSummary,
+            color,
+        });
+        if (
+            liveSpeechBubbles.length < 1 &&
+            cleanSummary
+        ) {
+            liveSpeechBubbles.push({
+                id: `live-sp-${arc.seq}`,
+                agentId: arc.from_agent_id,
+                recipientId: arc.to_agent_id,
+                x: fx,
+                y: fy,
+                text: cleanSummary,
+                stream: st,
+                color,
+            });
+        }
+    }
+    const liveSelectedAgentObj =
+        liveSelectedAgentId !== null ? agentByIdMap.get(liveSelectedAgentId) || null : null;
 
     const incidentColumns: ColumnsType<UrbanIncident> = [
         { title: "Mã", dataIndex: "incident_id", key: "incident_id", width: 95 },
@@ -989,7 +1086,7 @@ export default function RunMonitorPage() {
     ];
 
     return (
-        <div style={{ padding: isMobile ? 12 : 16, maxWidth: 1400, margin: "0 auto", overflowX: "hidden" }}>
+        <div style={{ padding: isMobile ? 12 : 16, maxWidth: 1400, margin: "0 auto", overflowX: "clip" }}>
             <Space direction="vertical" size="middle" style={{ width: "100%" }}>
                 <Card size="small">
                     <Row gutter={[12, 12]} align="middle" justify="space-between">
@@ -1002,6 +1099,7 @@ export default function RunMonitorPage() {
                                     Giám sát Run #{run.run_number}
                                 </Title>
                                 <Tag color={STATUS_TAG_COLORS[run.status] || "default"}>{run.status}</Tag>
+                                {run.execution_phase === "PRE_INTENTION" && <Tag color="cyan">Đang khảo sát ý định đầu ca (Nói–Làm)</Tag>}
                                 {run.execution_phase === "PRE_QUIZ" && <Tag color="purple">Đang làm Pre-Quiz</Tag>}
                                 {run.execution_phase === "POST_DEBRIEF" && <Tag color="geekblue">Đang phỏng vấn cuối ca</Tag>}
                                 {run.execution_phase === "POST_QUIZ" && <Tag color="purple">Đang làm Post-Quiz</Tag>}
@@ -1053,6 +1151,25 @@ export default function RunMonitorPage() {
                                     }}
                                 >
                                     Hành trình Persona
+                                </Button>
+                                <Button
+                                    icon={<CommentOutlined />}
+                                    disabled={agent_statuses.length === 0}
+                                    onClick={async () => {
+                                        if (!projectId || !runId) return;
+                                        setWhisperModalOpen(true);
+                                        if (agentFilter !== "ALL") {
+                                            setWhisperAgents([agentFilter]);
+                                        }
+                                        try {
+                                            const items = await urbanSimApi.listRunWhispers(projectId, runId);
+                                            setWhisperHistory(items);
+                                        } catch {
+                                            setWhisperHistory([]);
+                                        }
+                                    }}
+                                >
+                                    Thì thầm (Whisper)
                                 </Button>
                                 {["CREATED", "STARTING", "RUNNING", "PAUSING", "PAUSED"].includes(run.status) && (
                                     <Button
@@ -1271,28 +1388,97 @@ export default function RunMonitorPage() {
                                 ),
                             },
                             {
+                                key: "scientific_audit",
+                                label: (
+                                    <Space size={6}>
+                                        <SafetyCertificateOutlined />
+                                        <span>Kiểm toán Khoa học (8 Méo mó &amp; Nói–Làm)</span>
+                                    </Space>
+                                ),
+                                children: (
+                                    <RunScientificAuditTab
+                                        active={activeTab === "scientific_audit"}
+                                        projectId={projectId}
+                                        runId={runId}
+                                        agentFilter={agentFilter}
+                                        onInspectAgent={openPersonaTimeline}
+                                        onClearAgentFilter={() => setAgentFilter("ALL")}
+                                    />
+                                ),
+                            },
+                            {
                                 key: "overview",
                                 label: "Tổng quan & Khu vực",
                                 children: (
                                     <Space direction="vertical" size="middle" style={{ width: "100%" }}>
-                                        <UrbanZoneMap
-                                            projectId={projectId}
-                                            runId={runId}
-                                            hasZoneMapImage={project.has_zone_map_image}
-                                            hasDigitalMap={project.has_digital_map}
-                                            digitalMap={digital_map}
-                                            topologyZones={zones}
-                                            checkpoints={checkpoints || []}
-                                            agentStatuses={agent_statuses}
-                                            recentMovements={recent_movements || []}
-                                            worldEvents={world_events}
-                                            visualSimEpochMs={
-                                                isRunningActive
-                                                    ? (liveClockOverride?.visualEpochMs ?? currentSimParsed?.epochMs ?? null)
-                                                    : (currentSimParsed?.epochMs ?? null)
-                                            }
-                                            onOpenAgentTimeline={openPersonaTimeline}
-                                        />
+                                        <Row gutter={[12, 12]} align="stretch">
+                                            <Col xs={24} lg={liveSelectedAgentObj ? 15 : 24} style={{ minWidth: 0 }}>
+                                                <div
+                                                    data-testid="live-map-sticky-container"
+                                                    style={{
+                                                        width: "100%",
+                                                        position:
+                                                            isDesktopDocked && liveSelectedAgentObj
+                                                                ? "sticky"
+                                                                : "relative",
+                                                        top:
+                                                            isDesktopDocked && liveSelectedAgentObj ? 12 : undefined,
+                                                        alignSelf: "flex-start",
+                                                    }}
+                                                >
+                                                    <UrbanZoneMap
+                                                        projectId={projectId}
+                                                        runId={runId}
+                                                        hasZoneMapImage={project.has_zone_map_image}
+                                                        hasDigitalMap={project.has_digital_map}
+                                                        digitalMap={digital_map}
+                                                        topologyZones={zones}
+                                                        checkpoints={checkpoints || []}
+                                                        agentStatuses={agent_statuses}
+                                                        recentMovements={recent_movements || []}
+                                                        worldEvents={world_events}
+                                                        replayCommArcs={liveCommArcs}
+                                                        speechBubbles={liveSpeechBubbles}
+                                                        selectedAgentId={liveSelectedAgentId}
+                                                        simClockHour={displayClock?.hour ?? null}
+                                                        scientificTruth={scientific_truth ?? null}
+                                                        visualSimEpochMs={
+                                                            isRunningActive
+                                                                ? (liveClockOverride?.visualEpochMs ?? currentSimParsed?.epochMs ?? null)
+                                                                : (currentSimParsed?.epochMs ?? null)
+                                                        }
+                                                        onSelectAgent={(aid) => setLiveSelectedAgentId(aid)}
+                                                        onQuickWhisperAgent={(ag) => void handleQuickWhisperAgent(ag)}
+                                                        onOpenAgentTimeline={openPersonaTimeline}
+                                                    />
+                                                </div>
+                                            </Col>
+                                            {liveSelectedAgentObj && (
+                                                <Col xs={24} lg={9} style={{ minWidth: 0 }}>
+                                                    <DockedMindXRayPanel
+                                                        projectId={projectId}
+                                                        runId={runId}
+                                                        mode="live"
+                                                        agent={liveSelectedAgentObj}
+                                                        allAgents={agent_statuses}
+                                                        currentStepIndex={run.step_count}
+                                                        currentClockLabel={displayClock?.time}
+                                                        webAppEnabled={project.web_app_enabled}
+                                                        webAppName={webAppName}
+                                                        onSelectAgent={(aid) => setLiveSelectedAgentId(aid)}
+                                                        onQuickWhisper={(ag) => void handleQuickWhisperAgent(ag)}
+                                                        onOpenFullTimeline={openPersonaTimeline}
+                                                        onOpenLightbox={openLightbox}
+                                                        onClose={() => setLiveSelectedAgentId(null)}
+                                                        scrollBodyMaxHeight={
+                                                            isDesktopDocked
+                                                                ? "clamp(340px, calc(100vh - 350px), 470px)"
+                                                                : undefined
+                                                        }
+                                                    />
+                                                </Col>
+                                            )}
+                                        </Row>
                                         <Card size="small" title={`Danh sách Sự vụ Cư dân ↔ BQL (${incidents.length})`}>
                                             <Table
                                                 rowKey="incident_id"
@@ -1384,8 +1570,10 @@ export default function RunMonitorPage() {
                                         runId={runId}
                                         runStatus={run.status}
                                         runStepCount={run.step_count}
+                                        externalRefreshNonce={replayRefreshNonce}
                                         onOpenAgentTimeline={openPersonaTimeline}
                                         onOpenLightbox={openLightbox}
+                                        onQuickWhisperAgent={(ag) => void handleQuickWhisperAgent(ag)}
                                     />
                                 ),
                             },
@@ -1977,6 +2165,108 @@ export default function RunMonitorPage() {
                     </Card>
                 </Space>
             </Drawer>
+
+            <Modal
+                open={whisperModalOpen}
+                title="Thì thầm Ý nghĩ Nội tâm (WhisperStep · Gate G4 INV-H07)"
+                onCancel={() => setWhisperModalOpen(false)}
+                okText="Gieo suy nghĩ vào ký ức"
+                confirmLoading={whisperBusy}
+                onOk={async () => {
+                    if (!projectId || !runId) return;
+                    if (!whisperThought.trim()) {
+                        message.warning("Vui lòng nhập nội dung suy nghĩ nội tâm.");
+                        return;
+                    }
+                    setWhisperBusy(true);
+                    try {
+                        const res = await urbanSimApi.sendRunWhisper(projectId, runId, {
+                            thought: whisperThought.trim(),
+                            target_agent_ids: whisperAgents.length > 0 ? whisperAgents : null,
+                            poignancy: whisperPoignancy,
+                            branch_label: whisperBranch.trim() || null,
+                        });
+                        message.success(`Đã gieo Whisper tới ${res.records.length} nhân vật.`);
+                        setWhisperThought("");
+                        const latest = await urbanSimApi.listRunWhispers(projectId, runId);
+                        setWhisperHistory(latest);
+                        setReplayRefreshNonce((n) => n + 1);
+                        void fetchIncremental(true);
+                    } catch (err) {
+                        message.error(err instanceof Error ? err.message : "Không thể gửi Whisper");
+                    } finally {
+                        setWhisperBusy(false);
+                    }
+                }}
+            >
+                <Space direction="vertical" size="middle" style={{ width: "100%" }}>
+                    <Alert
+                        type="info"
+                        showIcon
+                        message="Gieo suy nghĩ nội tâm (Không ép lệnh cứng)"
+                        description="Ý nghĩ được ghi vào memory/episodes.jsonl (source=whisper_intervention). Nhân vật vẫn tự quyết định hành động tiếp theo theo tính cách thật."
+                    />
+                    <div>
+                        <Text strong>Nhân vật nhận suy nghĩ (bỏ trống = toàn bộ):</Text>
+                        <Select
+                            mode="multiple"
+                            allowClear
+                            style={{ width: "100%", marginTop: 4 }}
+                            placeholder="Chọn 1 hoặc nhiều nhân vật"
+                            value={whisperAgents}
+                            onChange={(vals) => setWhisperAgents(vals)}
+                            options={agent_statuses.map((a) => ({
+                                value: a.agent_id,
+                                label: `#${a.agent_id} ${a.full_name}`,
+                            }))}
+                        />
+                    </div>
+                    <div>
+                        <Text strong>Nội dung suy nghĩ nội tâm (ngôi thứ nhất):</Text>
+                        <Input.TextArea
+                            rows={3}
+                            style={{ marginTop: 4 }}
+                            value={whisperThought}
+                            onChange={(e) => setWhisperThought(e.target.value)}
+                            placeholder="vd: Mình nhớ hôm qua nhiều người phàn nàn màn hình gửi đơn bị chậm, hay là mình kiểm tra lại hoặc gọi thẳng lễ tân?"
+                        />
+                    </div>
+                    <Row gutter={12}>
+                        <Col span={12}>
+                            <Text strong>Độ nổi bật (Poignancy):</Text>
+                            <InputNumber
+                                min={0.1}
+                                max={1.0}
+                                step={0.05}
+                                style={{ width: "100%", marginTop: 4 }}
+                                value={whisperPoignancy}
+                                onChange={(v) => setWhisperPoignancy(Number(v ?? 0.85))}
+                            />
+                        </Col>
+                        <Col span={12}>
+                            <Text strong>Nhãn nhánh phản thực tế:</Text>
+                            <Input
+                                style={{ marginTop: 4 }}
+                                value={whisperBranch}
+                                onChange={(e) => setWhisperBranch(e.target.value)}
+                            />
+                        </Col>
+                    </Row>
+                    {whisperHistory.length > 0 && (
+                        <Card size="small" title={`Lịch sử Whisper đã gieo (${whisperHistory.length})`}>
+                            <Space direction="vertical" size={4} style={{ width: "100%" }}>
+                                {whisperHistory.slice(0, 5).map((w) => (
+                                    <div key={w.whisper_id} style={{ fontSize: 12, borderBottom: "1px solid #f1f5f9", paddingBottom: 4 }}>
+                                        <Tag color="purple">Agent #{w.agent_id}</Tag>
+                                        {w.branch_label && <Tag>{w.branch_label}</Tag>}
+                                        <Text>{w.thought}</Text>
+                                    </div>
+                                ))}
+                            </Space>
+                        </Card>
+                    )}
+                </Space>
+            </Modal>
 
             <PersonaTimelineDrawer
                 open={timelineAgentId !== null}

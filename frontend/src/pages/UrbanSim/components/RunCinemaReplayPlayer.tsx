@@ -6,7 +6,6 @@ import {
     FastBackwardOutlined,
     FastForwardOutlined,
     FireOutlined,
-    GlobalOutlined,
     HistoryOutlined,
     MoonOutlined,
     PauseOutlined,
@@ -27,7 +26,6 @@ import {
     Row,
     Segmented,
     Select,
-    Slider,
     Space,
     Spin,
     Switch,
@@ -39,6 +37,7 @@ import {
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { fetchCustom, WITH_AUTH } from "../../../components/fetch";
 import {
+    AgentStatusRow,
     RunPlaybackPayload,
     urbanSimApi,
     UrbanSimZone,
@@ -60,8 +59,9 @@ import {
     triggerBlobDownload,
 } from "../utils/playbackVideoExporter";
 import { DigitalUrbanMapCanvas } from "./DigitalUrbanMapCanvas";
+import { DockedMindXRayPanel } from "./DockedMindXRayPanel";
 
-const { Text, Paragraph } = Typography;
+const { Text } = Typography;
 
 interface RunCinemaReplayPlayerProps {
     active: boolean;
@@ -69,8 +69,10 @@ interface RunCinemaReplayPlayerProps {
     runId: string;
     runStatus: string;
     runStepCount: number;
+    externalRefreshNonce?: number;
     onOpenAgentTimeline: (agentId: number) => void;
     onOpenLightbox: (filename: string, caption: string) => void;
+    onQuickWhisperAgent?: (agent: AgentStatusRow) => void;
 }
 
 interface LoadedPlaybackState {
@@ -84,7 +86,23 @@ const HOTSPOT_COLOR: Record<string, string> = {
     INCIDENT: "#f97316",
     WEB_ERROR: "#dc2626",
     ATLAS: "#06b6d4",
+    REFLECTION: "#9333ea",
+    SAY_DO_GAP: "#eab308",
+    DISRUPTION: "#f59e0b",
+    WHISPER: "#0891b2",
 };
+
+const HOTSPOT_LEGEND: Array<{ kind: string; label: string; color: string }> = [
+    { kind: "WHISPER", label: "Thì thầm G4", color: "#0891b2" },
+    { kind: "REFLECTION", label: "Phản tư G2", color: "#9333ea" },
+    { kind: "SAY_DO_GAP", label: "Nói–Làm G3", color: "#eab308" },
+    { kind: "DISRUPTION", label: "Gián đoạn G1", color: "#f59e0b" },
+    { kind: "WORLD", label: "Sự kiện", color: "#ef4444" },
+    { kind: "WEB_ERROR", label: "Lỗi Web", color: "#dc2626" },
+    { kind: "ATLAS", label: "CSKH Atlas", color: "#06b6d4" },
+];
+
+const EXPORT_SPEED_OPTIONS = [0.5, 1, 2, 3, 5, 10, 15, 30, 60] as const;
 
 const STREAM_BADGE_COLOR: Record<string, string> = {
     WORLD: "red",
@@ -95,6 +113,7 @@ const STREAM_BADGE_COLOR: Record<string, string> = {
     SOCIAL: "magenta",
     CHANNEL: "geekblue",
     HUMAN: "green",
+    WHISPER: "cyan",
 };
 
 function isEditableTarget(target: EventTarget | null): boolean {
@@ -109,13 +128,218 @@ function isEditableTarget(target: EventTarget | null): boolean {
     );
 }
 
-function extractFilenameFromUrl(url: string | null | undefined): string | null {
-    if (!url) return null;
-    const clean = url.split("?")[0];
-    const parts = clean.split("/").filter(Boolean);
-    const last = parts[parts.length - 1];
-    return last ? decodeURIComponent(last) : null;
+interface ReplayTimelineScrubberProps {
+    min: number;
+    max: number;
+    value: number;
+    playing: boolean;
+    tzOffset: number;
+    onSeek: (nextMs: number) => void;
 }
+
+const ReplayTimelineScrubber: React.FC<ReplayTimelineScrubberProps> = ({
+    min,
+    max,
+    value,
+    playing,
+    tzOffset,
+    onSeek,
+}) => {
+    const trackRef = useRef<HTMLDivElement | null>(null);
+    const draggingRef = useRef(false);
+    const onSeekRef = useRef(onSeek);
+    useEffect(() => {
+        onSeekRef.current = onSeek;
+    }, [onSeek]);
+
+    const [hoverInfo, setHoverInfo] = useState<{ pct: number; ms: number } | null>(null);
+
+    const safeMax = Math.max(min + 1, max);
+    const span = Math.max(1, safeMax - min);
+    const clampedValue = Math.min(safeMax, Math.max(min, value));
+    const pct = Math.max(0, Math.min(100, ((clampedValue - min) / span) * 100));
+
+    const computePositionFromClientX = useCallback(
+        (clientX: number): { pct: number; ms: number } => {
+            const el = trackRef.current;
+            if (!el) {
+                return { pct, ms: clampedValue };
+            }
+            const rect = el.getBoundingClientRect();
+            if (rect.width <= 0) {
+                return { pct, ms: clampedValue };
+            }
+            const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+            const rawMs = min + ratio * span;
+            const snapped = Math.round(rawMs / 1000) * 1000;
+            const nextMs = Math.min(safeMax, Math.max(min, snapped));
+            return { pct: ratio * 100, ms: nextMs };
+        },
+        [min, safeMax, span, pct, clampedValue]
+    );
+
+    useEffect(() => {
+        const handleWindowMouseMove = (e: MouseEvent) => {
+            if (!draggingRef.current) return;
+            const pos = computePositionFromClientX(e.clientX);
+            onSeekRef.current(pos.ms);
+        };
+        const handleWindowMouseUp = () => {
+            draggingRef.current = false;
+        };
+        const handleWindowTouchMove = (e: TouchEvent) => {
+            if (!draggingRef.current) return;
+            const touch = e.touches[0];
+            if (!touch) return;
+            const pos = computePositionFromClientX(touch.clientX);
+            onSeekRef.current(pos.ms);
+        };
+        const handleWindowTouchEnd = () => {
+            draggingRef.current = false;
+        };
+
+        window.addEventListener("mousemove", handleWindowMouseMove);
+        window.addEventListener("mouseup", handleWindowMouseUp);
+        window.addEventListener("touchmove", handleWindowTouchMove, { passive: true });
+        window.addEventListener("touchend", handleWindowTouchEnd);
+        return () => {
+            window.removeEventListener("mousemove", handleWindowMouseMove);
+            window.removeEventListener("mouseup", handleWindowMouseUp);
+            window.removeEventListener("touchmove", handleWindowTouchMove);
+            window.removeEventListener("touchend", handleWindowTouchEnd);
+        };
+    }, [computePositionFromClientX]);
+
+    const handleMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+        if (e.button !== 0) return;
+        e.preventDefault();
+        draggingRef.current = true;
+        const pos = computePositionFromClientX(e.clientX);
+        onSeekRef.current(pos.ms);
+    };
+
+    const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
+        const touch = e.touches[0];
+        if (!touch) return;
+        draggingRef.current = true;
+        const pos = computePositionFromClientX(touch.clientX);
+        onSeekRef.current(pos.ms);
+    };
+
+    const handleMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
+        if (playing) return;
+        const pos = computePositionFromClientX(e.clientX);
+        setHoverInfo(pos);
+    };
+
+    const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+        const deltaUnit = e.shiftKey ? 5000 : 1000;
+        if (e.key === "ArrowLeft") {
+            e.preventDefault();
+            e.stopPropagation();
+            onSeekRef.current(Math.max(min, clampedValue - deltaUnit));
+        } else if (e.key === "ArrowRight") {
+            e.preventDefault();
+            e.stopPropagation();
+            onSeekRef.current(Math.min(safeMax, clampedValue + deltaUnit));
+        } else if (e.key === "Home") {
+            e.preventDefault();
+            e.stopPropagation();
+            onSeekRef.current(min);
+        } else if (e.key === "End") {
+            e.preventDefault();
+            e.stopPropagation();
+            onSeekRef.current(safeMax);
+        }
+    };
+
+    return (
+        <div
+            ref={trackRef}
+            role="slider"
+            tabIndex={0}
+            className="ant-slider replay-custom-slider"
+            aria-label="Thanh tua thời gian Cinema Replay"
+            aria-valuemin={min}
+            aria-valuemax={safeMax}
+            aria-valuenow={clampedValue}
+            onMouseDown={handleMouseDown}
+            onTouchStart={handleTouchStart}
+            onMouseMove={handleMouseMove}
+            onMouseLeave={() => setHoverInfo(null)}
+            onKeyDown={handleKeyDown}
+            style={{
+                position: "relative",
+                width: "100%",
+                height: 22,
+                display: "flex",
+                alignItems: "center",
+                cursor: "pointer",
+                userSelect: "none",
+                touchAction: "none",
+                margin: "4px 0 2px",
+                outline: "none",
+            }}
+        >
+            <div
+                style={{
+                    position: "absolute",
+                    left: 0,
+                    right: 0,
+                    height: 4,
+                    borderRadius: 999,
+                    background: "#e2e8f0",
+                }}
+            />
+            <div
+                style={{
+                    position: "absolute",
+                    left: 0,
+                    width: `${pct}%`,
+                    height: 4,
+                    borderRadius: 999,
+                    background: "#1677ff",
+                }}
+            />
+            <div
+                style={{
+                    position: "absolute",
+                    left: `${pct}%`,
+                    top: "50%",
+                    width: 14,
+                    height: 14,
+                    borderRadius: "50%",
+                    background: "#ffffff",
+                    border: "2px solid #1677ff",
+                    boxShadow: "0 1px 4px rgba(22,119,255,0.35)",
+                    transform: "translate(-50%, -50%)",
+                }}
+            />
+            {!playing && hoverInfo !== null && (
+                <div
+                    data-testid="replay-scrubber-hover-pill"
+                    style={{
+                        position: "absolute",
+                        bottom: 22,
+                        left: `${hoverInfo.pct}%`,
+                        transform: "translateX(-50%)",
+                        padding: "2px 6px",
+                        borderRadius: 4,
+                        background: "rgba(15, 23, 42, 0.88)",
+                        color: "#ffffff",
+                        fontSize: 11,
+                        lineHeight: "16px",
+                        whiteSpace: "nowrap",
+                        pointerEvents: "none",
+                        zIndex: 5,
+                    }}
+                >
+                    {formatReplayClock(hoverInfo.ms, tzOffset).timeWithSeconds}
+                </div>
+            )}
+        </div>
+    );
+};
 
 export const RunCinemaReplayPlayer: React.FC<RunCinemaReplayPlayerProps> = ({
     active,
@@ -123,11 +347,14 @@ export const RunCinemaReplayPlayer: React.FC<RunCinemaReplayPlayerProps> = ({
     runId,
     runStatus,
     runStepCount,
+    externalRefreshNonce = 0,
     onOpenAgentTimeline,
     onOpenLightbox,
+    onQuickWhisperAgent,
 }) => {
     const screens = Grid.useBreakpoint();
     const isMobile = screens.md === false;
+    const isDesktopDocked = Boolean(screens.lg);
     const currentKey = `${projectId}:${runId}`;
 
     const [loadedState, setLoadedState] = useState<LoadedPlaybackState | null>(null);
@@ -136,23 +363,32 @@ export const RunCinemaReplayPlayer: React.FC<RunCinemaReplayPlayerProps> = ({
 
     const [playing, setPlaying] = useState(false);
     const [playheadMs, setPlayheadMs] = useState<number>(0);
+    const playheadMsRef = useRef<number>(0);
+    const setPlayheadSync = useCallback((nextMs: number) => {
+        playheadMsRef.current = nextMs;
+        setPlayheadMs(nextMs);
+    }, []);
     const [speed, setSpeed] = useState<number>(10);
     const [pacingMode, setPacingMode] = useState<ReplayPacingMode>("paced");
     const [skipIdle, setSkipIdle] = useState<boolean>(true);
     const [followAgentId, setFollowAgentId] = useState<number | null>(null);
+    const [inspectedAgentId, setInspectedAgentId] = useState<number | null>(null);
+    const [hotspotFilter, setHotspotFilter] = useState<"ALL" | "G1_G4" | "OPS">("ALL");
 
     const [showCommArcs, setShowCommArcs] = useState<boolean>(true);
-    const [showTrails, setShowTrails] = useState<boolean>(true);
+    const [showTrails, setShowTrails] = useState<boolean>(false);
     const [showCheckpoints, setShowCheckpoints] = useState<boolean>(true);
     const [showZoneLabels, setShowZoneLabels] = useState<boolean>(true);
     const [showAgentNames, setShowAgentNames] = useState<boolean>(true);
+    const [showBubbles, setShowBubbles] = useState<boolean>(true);
+    const [showAmbience, setShowAmbience] = useState<boolean>(true);
     const [showPip, setShowPip] = useState<boolean>(true);
 
     const [pipAuthBlob, setPipAuthBlob] = useState<{ srcUrl: string; objectUrl: string } | null>(null);
 
     const [exportModalOpen, setExportModalOpen] = useState(false);
     const [exportRes, setExportRes] = useState<ExportResolution>("720p");
-    const [exportSpeed, setExportSpeed] = useState<number>(15);
+    const [exportSpeed, setExportSpeed] = useState<number>(2);
     const [exportPacing, setExportPacing] = useState<ReplayPacingMode>("paced");
     const [exportSkipIdle, setExportSkipIdle] = useState<boolean>(true);
     const [exportShowPip, setExportShowPip] = useState<boolean>(true);
@@ -184,11 +420,13 @@ export const RunCinemaReplayPlayer: React.FC<RunCinemaReplayPlayerProps> = ({
         stepsSnapshotRef.current = runStepCount;
     }, [runStepCount]);
 
-    // Lazy fetch only when tab Replay becomes active, run changes, or user clicks manual refresh
+    const combinedRefreshNonce = refreshNonce + externalRefreshNonce;
+
+    // Lazy fetch only when tab Replay becomes active, run changes, or user clicks manual refresh / sends Whisper
     useEffect(() => {
         if (!active || !projectId || !runId) return;
         const alreadyHaveCurrent = loadedRef.current?.key === currentKey;
-        if (alreadyHaveCurrent && refreshNonce === 0) return;
+        if (alreadyHaveCurrent && combinedRefreshNonce === 0) return;
 
         const ctrl = new AbortController();
         const snapshotSteps = stepsSnapshotRef.current;
@@ -203,14 +441,12 @@ export const RunCinemaReplayPlayer: React.FC<RunCinemaReplayPlayerProps> = ({
                     payload: res,
                     loadedStepCount: Math.max(snapshotSteps, res.meta.step_count),
                 });
-                setPlayheadMs((prev) => {
-                    const s = Number(res.meta.start_ms || 0);
-                    const e = Math.max(s, Number(res.meta.end_ms || s));
-                    if (!alreadyHaveCurrent || prev < s || prev > e) {
-                        return s;
-                    }
-                    return prev;
-                });
+                const s = Number(res.meta.start_ms || 0);
+                const e = Math.max(s, Number(res.meta.end_ms || s));
+                const cur = playheadMsRef.current;
+                if (!alreadyHaveCurrent || cur < s || cur > e) {
+                    setPlayheadSync(s);
+                }
             })
             .catch((err) => {
                 if (ctrl.signal.aborted) return;
@@ -218,7 +454,7 @@ export const RunCinemaReplayPlayer: React.FC<RunCinemaReplayPlayerProps> = ({
             });
 
         return () => ctrl.abort();
-    }, [active, projectId, runId, currentKey, refreshNonce]);
+    }, [active, projectId, runId, currentKey, combinedRefreshNonce, setPlayheadSync]);
 
     const index = useMemo(() => (payload ? buildPlaybackIndex(payload) : null), [payload]);
     const minPlayheadMs = index ? index.minPlayheadMs : 0;
@@ -231,25 +467,27 @@ export const RunCinemaReplayPlayer: React.FC<RunCinemaReplayPlayerProps> = ({
         return playheadMs;
     }, [payload, playheadMs, minPlayheadMs, maxPlayheadMs]);
 
-    // 60 FPS playback loop
+    // 30 FPS playback loop (ref-backed playhead + ~32ms frame pacing avoids React 19 nested update cascades)
     useEffect(() => {
         if (!playing || !active || !payload) return;
+        const MIN_FRAME_COMMIT_MS = 32;
         let rafId = 0;
-        let lastTs = performance.now();
+        let cancelled = false;
+        let lastCommitTs = performance.now();
 
         const step = (now: number) => {
-            const deltaWallMs = Math.min(120, Math.max(4, now - lastTs));
-            lastTs = now;
-            let stopPlaying = false;
-            setPlayheadMs((cur) => {
-                const startVal = cur < minPlayheadMs ? minPlayheadMs : cur;
-                const res = advancePlayhead(payload, startVal, deltaWallMs, speed, pacingMode, skipIdle);
-                if (res.reachedEnd) {
-                    stopPlaying = true;
-                }
-                return res.nextMs;
-            });
-            if (stopPlaying) {
+            if (cancelled) return;
+            const elapsed = now - lastCommitTs;
+            if (elapsed < MIN_FRAME_COMMIT_MS) {
+                rafId = window.requestAnimationFrame(step);
+                return;
+            }
+            const deltaWallMs = Math.min(120, Math.max(4, elapsed));
+            lastCommitTs = now;
+            const startVal = playheadMsRef.current < minPlayheadMs ? minPlayheadMs : playheadMsRef.current;
+            const res = advancePlayhead(payload, startVal, deltaWallMs, speed, pacingMode, skipIdle);
+            setPlayheadSync(res.nextMs);
+            if (res.reachedEnd) {
                 setPlaying(false);
                 return;
             }
@@ -257,8 +495,11 @@ export const RunCinemaReplayPlayer: React.FC<RunCinemaReplayPlayerProps> = ({
         };
 
         rafId = window.requestAnimationFrame(step);
-        return () => window.cancelAnimationFrame(rafId);
-    }, [playing, active, payload, speed, pacingMode, skipIdle, minPlayheadMs]);
+        return () => {
+            cancelled = true;
+            window.cancelAnimationFrame(rafId);
+        };
+    }, [playing, active, payload, speed, pacingMode, skipIdle, minPlayheadMs, setPlayheadSync]);
 
     const frame = useMemo(() => {
         if (!payload || !index) return null;
@@ -302,13 +543,15 @@ export const RunCinemaReplayPlayer: React.FC<RunCinemaReplayPlayerProps> = ({
 
     const togglePlayPause = useCallback(() => {
         if (!payload || payload.ticks.length === 0) return;
-        setPlaying((prev) => {
-            if (!prev && clampedPlayheadMs >= maxPlayheadMs - 500) {
-                setPlayheadMs(minPlayheadMs);
-            }
-            return !prev;
-        });
-    }, [payload, clampedPlayheadMs, maxPlayheadMs, minPlayheadMs]);
+        if (playing) {
+            setPlaying(false);
+            return;
+        }
+        if (playheadMsRef.current >= maxPlayheadMs - 500) {
+            setPlayheadSync(minPlayheadMs);
+        }
+        setPlaying(true);
+    }, [payload, playing, maxPlayheadMs, minPlayheadMs, setPlayheadSync]);
 
     const jumpTick = useCallback(
         (delta: -1 | 1) => {
@@ -316,9 +559,9 @@ export const RunCinemaReplayPlayer: React.FC<RunCinemaReplayPlayerProps> = ({
             setPlaying(false);
             const curIdx = Math.max(0, (frame?.metrics.stepIndex || 1) - 1);
             const nextIdx = Math.max(0, Math.min(payload.ticks.length - 1, curIdx + delta));
-            setPlayheadMs(payload.ticks[nextIdx].t_ms);
+            setPlayheadSync(payload.ticks[nextIdx].t_ms);
         },
-        [payload, frame?.metrics.stepIndex]
+        [payload, frame?.metrics.stepIndex, setPlayheadSync]
     );
 
     // Scoped keyboard shortcuts (only active when player tab visible & no modal/input focused) (FND-09)
@@ -370,15 +613,32 @@ export const RunCinemaReplayPlayer: React.FC<RunCinemaReplayPlayerProps> = ({
 
     const sampledHotspots = useMemo(() => {
         if (!payload || !payload.hotspots) return [];
-        const all = payload.hotspots;
-        if (all.length <= 42) return all;
-        const step = all.length / 42;
-        const out = [];
-        for (let i = 0; i < 42; i += 1) {
-            out.push(all[Math.min(all.length - 1, Math.floor(i * step))]);
+        const g1g4Kinds = new Set(["REFLECTION", "SAY_DO_GAP", "DISRUPTION", "WHISPER"]);
+        const filtered = payload.hotspots.filter((h) => {
+            if (hotspotFilter === "G1_G4") return g1g4Kinds.has(h.kind);
+            if (hotspotFilter === "OPS") return !g1g4Kinds.has(h.kind);
+            return true;
+        });
+        if (filtered.length <= 48) return filtered;
+        const priority = filtered.filter((h) =>
+            h.kind === "WHISPER" || h.kind === "SAY_DO_GAP" || h.kind === "WORLD" || h.kind === "REFLECTION"
+        );
+        const out = priority.slice(0, 28);
+        const seenSeq = new Set(out.map((h) => h.seq));
+        const rem = filtered.filter((h) => !seenSeq.has(h.seq));
+        const slots = Math.max(0, 48 - out.length);
+        if (slots > 0 && rem.length > 0) {
+            const step = rem.length / slots;
+            for (let i = 0; i < slots; i += 1) {
+                const idx = Math.min(rem.length - 1, Math.floor(i * step));
+                if (rem[idx] && !seenSeq.has(rem[idx].seq)) {
+                    seenSeq.add(rem[idx].seq);
+                    out.push(rem[idx]);
+                }
+            }
         }
-        return out;
-    }, [payload]);
+        return out.sort((a, b) => a.sim_epoch_ms - b.sim_epoch_ms);
+    }, [payload, hotspotFilter]);
 
     const exportEstimate = useMemo(() => {
         if (!payload) return null;
@@ -443,6 +703,16 @@ export const RunCinemaReplayPlayer: React.FC<RunCinemaReplayPlayerProps> = ({
         setExportStatusText("");
     };
 
+    const activeInspectedAgentId = inspectedAgentId ?? followAgentId ?? null;
+    const inspectedAgentObj = useMemo(() => {
+        if (!frame) return null;
+        if (activeInspectedAgentId !== null) {
+            const found = frame.positionedAgents.find((p) => p.agent.agent_id === activeInspectedAgentId);
+            if (found) return found.agent;
+        }
+        return frame.followedAgent?.agent || frame.positionedAgents[0]?.agent || null;
+    }, [frame, activeInspectedAgentId]);
+
     if (isInitialLoading) {
         return (
             <div style={{ padding: 48, textAlign: "center" }} data-testid="replay-loading">
@@ -480,15 +750,15 @@ export const RunCinemaReplayPlayer: React.FC<RunCinemaReplayPlayerProps> = ({
 
     const tzOffset = Number(payload.meta.tz_offset_minutes ?? 420);
     const totalSpanMs = Math.max(1, maxPlayheadMs - minPlayheadMs);
+
     const pipCue = frame.activePipCue;
-    const pipFilename = extractFilenameFromUrl(pipCue?.screenshot_url);
     const followedAgentMeta =
         followAgentId !== null ? payload.agents.find((a) => a.agent_id === followAgentId) || null : null;
 
     return (
         <div
             data-testid="run-cinema-replay-player"
-            style={{ width: "100%", maxWidth: "100%", overflowX: "hidden" }}
+            style={{ width: "100%", maxWidth: "100%", overflowX: "clip" }}
         >
             <Space direction="vertical" size="small" style={{ width: "100%" }}>
                 {hasNewStepsAvailable && (
@@ -593,7 +863,11 @@ export const RunCinemaReplayPlayer: React.FC<RunCinemaReplayPlayerProps> = ({
                                         data-testid="replay-follow-select"
                                         value={followAgentId ?? undefined}
                                         style={{ width: isMobile ? 210 : 230, maxWidth: "100%" }}
-                                        onChange={(val) => setFollowAgentId(val ?? null)}
+                                        onChange={(val) => {
+                                            const next = val ?? null;
+                                            setFollowAgentId(next);
+                                            if (next !== null) setInspectedAgentId(next);
+                                        }}
                                         options={payload.agents.map((ag) => ({
                                             value: ag.agent_id,
                                             label: `#${ag.agent_id} ${ag.full_name}`,
@@ -616,6 +890,10 @@ export const RunCinemaReplayPlayer: React.FC<RunCinemaReplayPlayerProps> = ({
                                         onClick={() => {
                                             setPlaying(false);
                                             setExportError(null);
+                                            const spanMin = totalSpanMs / 60_000;
+                                            const suggestedSpeed =
+                                                spanMin <= 35 ? 1 : spanMin <= 90 ? 3 : spanMin <= 240 ? 10 : 15;
+                                            setExportSpeed(suggestedSpeed);
                                             setExportModalOpen(true);
                                         }}
                                     >
@@ -686,8 +964,16 @@ export const RunCinemaReplayPlayer: React.FC<RunCinemaReplayPlayerProps> = ({
                                         <Text style={{ fontSize: 12 }}>Tên Agent</Text>
                                     </Space>
                                     <Space size={4}>
+                                        <Switch size="small" checked={showBubbles} onChange={setShowBubbles} />
+                                        <Text style={{ fontSize: 12 }}>Bong bóng</Text>
+                                    </Space>
+                                    <Space size={4}>
+                                        <Switch size="small" checked={showAmbience} onChange={setShowAmbience} />
+                                        <Text style={{ fontSize: 12 }}>Ngày/Đêm</Text>
+                                    </Space>
+                                    <Space size={4}>
                                         <Switch size="small" checked={showPip} onChange={setShowPip} />
-                                        <Text style={{ fontSize: 12 }}>PiP</Text>
+                                        <Text style={{ fontSize: 12 }}>X-Quang &amp; PiP</Text>
                                     </Space>
                                 </Space>
                             </Col>
@@ -695,20 +981,16 @@ export const RunCinemaReplayPlayer: React.FC<RunCinemaReplayPlayerProps> = ({
 
                         {/* Scrubber Slider & Event Markers */}
                         <div data-testid="replay-scrubber" style={{ padding: "0 4px" }}>
-                            <Slider
+                            <ReplayTimelineScrubber
                                 min={minPlayheadMs}
                                 max={Math.max(minPlayheadMs + 1, maxPlayheadMs)}
-                                step={1000}
                                 value={clampedPlayheadMs}
-                                onChange={(val) => {
+                                playing={playing}
+                                tzOffset={tzOffset}
+                                onSeek={(nextMs) => {
                                     setPlaying(false);
-                                    setPlayheadMs(Number(val));
+                                    setPlayheadSync(nextMs);
                                 }}
-                                tooltip={{
-                                    formatter: (val) =>
-                                        formatReplayClock(Number(val ?? minPlayheadMs), tzOffset).timeWithSeconds,
-                                }}
-                                styles={{ root: { margin: "4px 0 2px" } }}
                             />
                             <div
                                 style={{
@@ -735,7 +1017,10 @@ export const RunCinemaReplayPlayer: React.FC<RunCinemaReplayPlayerProps> = ({
                                                 aria-label={`${hs.kind} ${tStr}: ${hs.label}`}
                                                 onClick={() => {
                                                     setPlaying(false);
-                                                    setPlayheadMs(targetMs);
+                                                    setPlayheadSync(targetMs);
+                                                    if (hs.agent_id !== null && hs.agent_id !== undefined) {
+                                                        setInspectedAgentId(hs.agent_id);
+                                                    }
                                                 }}
                                                 style={{
                                                     position: "absolute",
@@ -759,12 +1044,45 @@ export const RunCinemaReplayPlayer: React.FC<RunCinemaReplayPlayerProps> = ({
                                 style={{
                                     display: "flex",
                                     justifyContent: "space-between",
+                                    alignItems: "center",
+                                    flexWrap: "wrap",
+                                    gap: 6,
                                     fontSize: 11,
                                     color: "#64748b",
-                                    marginTop: 3,
+                                    marginTop: 4,
                                 }}
                             >
                                 <span>{formatReplayClock(minPlayheadMs, tzOffset).time}</span>
+                                <Space wrap size={[6, 4]}>
+                                    <Segmented
+                                        size="small"
+                                        data-testid="replay-hotspot-filter"
+                                        value={hotspotFilter}
+                                        onChange={(v) => setHotspotFilter(v as "ALL" | "G1_G4" | "OPS")}
+                                        options={[
+                                            { label: "Tất cả mốc", value: "ALL" },
+                                            { label: "Khoa học G1–G4", value: "G1_G4" },
+                                            { label: "Vận hành", value: "OPS" },
+                                        ]}
+                                    />
+                                    {HOTSPOT_LEGEND.map((item) => (
+                                        <span
+                                            key={item.kind}
+                                            style={{ display: "inline-flex", alignItems: "center", gap: 3, fontSize: 10.5 }}
+                                        >
+                                            <span
+                                                style={{
+                                                    width: 7,
+                                                    height: 7,
+                                                    borderRadius: "50%",
+                                                    background: item.color,
+                                                    display: "inline-block",
+                                                }}
+                                            />
+                                            {item.label}
+                                        </span>
+                                    ))}
+                                </Space>
                                 <span>
                                     {payload.meta.stats.total_events_count} sự kiện · {payload.meta.stats.total_movements} lượt di chuyển · {payload.meta.stats.total_screenshots} ảnh Web
                                 </span>
@@ -774,10 +1092,19 @@ export const RunCinemaReplayPlayer: React.FC<RunCinemaReplayPlayerProps> = ({
                     </Space>
                 </Card>
 
-                {/* Main Map + Side / Docked PiP Panel (390px Mobile stacks PiP cleanly below Map) */}
+                {/* Main Map + Side / Docked X-Ray Mind Inspector Panel (390px Mobile stacks cleanly below Map) */}
                 <Row gutter={[12, 12]} align="stretch">
-                    <Col xs={24} lg={showPip ? 16 : 24} style={{ minWidth: 0 }}>
-                        <div data-testid="replay-map-container" style={{ width: "100%", maxWidth: "100%" }}>
+                    <Col xs={24} lg={showPip ? 15 : 24} style={{ minWidth: 0 }}>
+                        <div
+                            data-testid="replay-map-container"
+                            style={{
+                                width: "100%",
+                                maxWidth: "100%",
+                                position: isDesktopDocked ? "sticky" : "relative",
+                                top: isDesktopDocked ? 12 : undefined,
+                                alignSelf: "flex-start",
+                            }}
+                        >
                             <DigitalUrbanMapCanvas
                                 mode="live"
                                 replayMode
@@ -802,157 +1129,49 @@ export const RunCinemaReplayPlayer: React.FC<RunCinemaReplayPlayerProps> = ({
                                 replayCommArcs={frame.activeCommArcs}
                                 replayEventBadges={frame.activeEventBadges}
                                 followAgentId={followAgentId}
+                                selectedAgentId={activeInspectedAgentId}
+                                simClockHour={frame.clock.hour}
+                                scientificTruth={payload.meta.scientific_truth}
                                 showCommArcs={showCommArcs}
                                 showTrailsOverride={showTrails}
                                 showCheckpointsOverride={showCheckpoints}
                                 showZoneLabelsOverride={showZoneLabels}
                                 showAgentNamesOverride={showAgentNames}
+                                showBubblesOverride={showBubbles}
+                                showAmbienceOverride={showAmbience}
+                                speechBubbles={frame.activeSpeechBubbles}
+                                thoughtBubbles={frame.activeThoughtBubbles}
                                 worldEvents={frame.worldEvents}
+                                onSelectAgent={(aid) => setInspectedAgentId(aid)}
+                                onQuickWhisperAgent={onQuickWhisperAgent}
                                 onOpenAgentTimeline={onOpenAgentTimeline}
                             />
                         </div>
                     </Col>
 
                     {showPip && (
-                        <Col xs={24} lg={8} style={{ minWidth: 0 }}>
+                        <Col xs={24} lg={9} style={{ minWidth: 0 }}>
                             <Space direction="vertical" size="small" style={{ width: "100%" }}>
-                                {/* PiP Web App / Psych-Physiology Panel */}
-                                <Card
-                                    size="small"
-                                    data-testid="replay-pip-panel"
-                                    title={
-                                        <Space size={6}>
-                                            <GlobalOutlined />
-                                            <span>
-                                                {payload.meta.web_app_enabled
-                                                    ? `PiP Web App · ${payload.meta.web_app_name}`
-                                                    : "Tâm-Sinh lý & Trạng thái Persona"}
-                                            </span>
-                                        </Space>
+                                <DockedMindXRayPanel
+                                    projectId={projectId}
+                                    runId={runId}
+                                    mode="replay"
+                                    agent={inspectedAgentObj}
+                                    allAgents={frame.positionedAgents.map((p) => p.agent)}
+                                    currentStepIndex={frame.metrics.stepIndex}
+                                    currentClockLabel={frame.clock.timeWithSeconds}
+                                    pipCue={pipCue}
+                                    pipImgUrl={resolvedPipImgUrl}
+                                    webAppEnabled={payload.meta.web_app_enabled}
+                                    webAppName={payload.meta.web_app_name}
+                                    onSelectAgent={(aid) => setInspectedAgentId(aid)}
+                                    onQuickWhisper={onQuickWhisperAgent}
+                                    onOpenFullTimeline={onOpenAgentTimeline}
+                                    onOpenLightbox={onOpenLightbox}
+                                    scrollBodyMaxHeight={
+                                        isDesktopDocked ? "clamp(340px, calc(100vh - 350px), 470px)" : undefined
                                     }
-                                    extra={
-                                        pipCue?.agent_id != null ? (
-                                            <Button
-                                                size="small"
-                                                type="link"
-                                                style={{ padding: 0 }}
-                                                onClick={() => onOpenAgentTimeline(pipCue.agent_id!)}
-                                            >
-                                                Timeline
-                                            </Button>
-                                        ) : undefined
-                                    }
-                                >
-                                    {!payload.meta.web_app_enabled ? (
-                                        (() => {
-                                            const targetAg =
-                                                frame.followedAgent?.agent || frame.positionedAgents[0]?.agent;
-                                            if (!targetAg) {
-                                                return <Empty description="Chưa có dữ liệu tác nhân" />;
-                                            }
-                                            const hs = targetAg.human_state;
-                                            return (
-                                                <Space direction="vertical" size={6} style={{ width: "100%" }}>
-                                                    <Space wrap>
-                                                        <Text strong>#{targetAg.agent_id} {targetAg.full_name}</Text>
-                                                        <Tag>{targetAg.role_title || targetAg.current_zone}</Tag>
-                                                    </Space>
-                                                    {hs ? (
-                                                        <>
-                                                            <div>
-                                                                <Text style={{ fontSize: 12 }}>Sức khỏe ({Math.round(hs.health * 100)}%)</Text>
-                                                                <Progress percent={Math.round(hs.health * 100)} size="small" strokeColor="#10b981" />
-                                                            </div>
-                                                            <div>
-                                                                <Text style={{ fontSize: 12 }}>Năng lượng ({Math.round(hs.energy * 100)}%)</Text>
-                                                                <Progress percent={Math.round(hs.energy * 100)} size="small" strokeColor="#3b82f6" />
-                                                            </div>
-                                                            <div>
-                                                                <Text style={{ fontSize: 12 }}>Stress ({Math.round(hs.stress * 100)}%)</Text>
-                                                                <Progress percent={Math.round(hs.stress * 100)} size="small" strokeColor="#f97316" />
-                                                            </div>
-                                                        </>
-                                                    ) : (
-                                                        <Text type="secondary">Run này không bật mô-đun tâm-sinh lý.</Text>
-                                                    )}
-                                                </Space>
-                                            );
-                                        })()
-                                    ) : !pipCue ? (
-                                        <Empty
-                                            image={Empty.PRESENTED_IMAGE_SIMPLE}
-                                            description="Chưa có ảnh chụp màn hình Web App trước mốc thời gian này (hãy phát tiếp hoặc bấm dấu chấm sự kiện trên thanh tua)."
-                                        />
-                                    ) : (
-                                        <Space direction="vertical" size={6} style={{ width: "100%" }}>
-                                            {followAgentId !== null && frame.agentScreenshotCuesCount === 0 && (
-                                                <Alert
-                                                    type="info"
-                                                    showIcon
-                                                    message={`Persona #${followAgentId} chưa có ảnh Web tới mốc này — đang hiển thị ảnh Web toàn khu gần nhất.`}
-                                                />
-                                            )}
-                                            <Space wrap size={4}>
-                                                <Tag color={pipCue.ok ? "blue" : "red"} style={{ marginInlineEnd: 0 }}>
-                                                    #{pipCue.seq} {pipCue.action}
-                                                </Tag>
-                                                <Text strong style={{ fontSize: 12 }}>
-                                                    {pipCue.agent_name}
-                                                </Text>
-                                                <Text type="secondary" style={{ fontSize: 11 }}>
-                                                    {formatReplayClock(getCueEpochMs(pipCue, pacingMode), tzOffset).timeWithSeconds}
-                                                </Text>
-                                            </Space>
-                                            {pipCue.screenshot_status && pipCue.screenshot_status !== "READY" && (
-                                                <Tag color="orange" style={{ marginInlineEnd: 0 }}>
-                                                    Cảnh báo ảnh: {pipCue.screenshot_status}
-                                                </Tag>
-                                            )}
-                                            {pipCue.url && (
-                                                <Text
-                                                    type="secondary"
-                                                    ellipsis
-                                                    style={{
-                                                        display: "block",
-                                                        fontSize: 11,
-                                                        background: "#f8fafc",
-                                                        padding: "2px 6px",
-                                                        borderRadius: 4,
-                                                        border: "1px solid #e2e8f0",
-                                                    }}
-                                                >
-                                                    {pipCue.url}
-                                                </Text>
-                                            )}
-                                            {resolvedPipImgUrl ? (
-                                                <img
-                                                    data-testid="replay-pip-image"
-                                                    src={resolvedPipImgUrl}
-                                                    alt={pipCue.summary}
-                                                    onClick={() => {
-                                                        if (pipFilename) {
-                                                            onOpenLightbox(pipFilename, `${pipCue.agent_name} — ${pipCue.summary}`);
-                                                        }
-                                                    }}
-                                                    style={{
-                                                        width: "100%",
-                                                        maxHeight: 220,
-                                                        objectFit: "contain",
-                                                        backgroundColor: "#0f172a",
-                                                        borderRadius: 6,
-                                                        border: "1px solid #cbd5e1",
-                                                        cursor: pipFilename ? "pointer" : "default",
-                                                    }}
-                                                />
-                                            ) : (
-                                                <div style={{ padding: 20, textAlign: "center", background: "#f8fafc", borderRadius: 6 }}>
-                                                    <Spin size="small" />
-                                                </div>
-                                            )}
-                                            <Paragraph style={{ margin: 0, fontSize: 12 }}>{pipCue.summary}</Paragraph>
-                                        </Space>
-                                    )}
-                                </Card>
+                                />
 
                                 {/* Live Ticker at Playhead */}
                                 <Card
@@ -970,7 +1189,7 @@ export const RunCinemaReplayPlayer: React.FC<RunCinemaReplayPlayerProps> = ({
                                             Chưa có sự kiện nào trước mốc hiện tại.
                                         </Text>
                                     ) : (
-                                        <div style={{ maxHeight: 260, overflowY: "auto" }}>
+                                        <div style={{ maxHeight: 260, overflowY: "auto", overscrollBehavior: "contain" }}>
                                             {frame.recentCues.map((c) => (
                                                 <div
                                                     key={`ticker-${c.seq}`}
@@ -1076,9 +1295,12 @@ export const RunCinemaReplayPlayer: React.FC<RunCinemaReplayPlayerProps> = ({
                                 disabled={exporting}
                                 style={{ width: "100%" }}
                                 onChange={(v) => setExportSpeed(Number(v))}
-                                options={[5, 10, 15, 30, 60].map((sp) => ({
+                                options={EXPORT_SPEED_OPTIONS.map((sp) => ({
                                     value: sp,
-                                    label: `${sp}x (${sp} phút mô phỏng / giây)`,
+                                    label:
+                                        sp < 1
+                                            ? `${sp}x (${Math.round(sp * 60)} giây mô phỏng / giây)`
+                                            : `${sp}x (${sp} phút mô phỏng / giây)`,
                                 }))}
                             />
                         </Col>

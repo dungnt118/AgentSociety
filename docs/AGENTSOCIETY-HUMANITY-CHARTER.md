@@ -1,8 +1,8 @@
 # BẢN HIẾN PHÁP PHÁT TRIỂN NÂNG CẤP TÍNH "CON NGƯỜI" CHO AGENTSOCIETY
-## Đề Cương Kiến Trúc · Hợp Đồng Đầu Vào / Đầu Ra · Cổng Nghiệm Thu Khoa Học (`AGENTSOCIETY-HUMANITY-CHARTER-V1`)
+## Đề Cương Kiến Trúc · Hợp Đồng Đầu Vào / Đầu Ra · Cổng Nghiệm Thu Khoa Học & Nghiệm Thu Web UI (`AGENTSOCIETY-HUMANITY-CHARTER-V1.1`)
 
-> **Vai trò tài liệu:** Bản Hiến pháp Kỹ thuật & Nghiệm thu cho lộ trình tích hợp chiều sâu nhận thức con người (*Smallville's Cognitive Architecture* + *Post-Smallville Scientific Rigor*) vào nền tảng thành phố mở có công cụ/API thực tế của **AgentSociety (`packages/agentsociety2/`)**.
-> **Nguyên tắc thực thi:** Mọi giai đoạn đều vận hành theo cơ chế **Cổng Kiểm Soát Cứng (*Hard Stage-Gate*)**. Không một giai đoạn nào được phép chuyển tiếp nếu chưa đạt đủ 100% đầu ra, chưa vượt qua toàn bộ bộ kiểm chứng định lượng, và chưa có hồ sơ bằng chứng có thể tái lập.
+> **Vai trò tài liệu:** Bản Hiến pháp Sản phẩm, Kỹ thuật & Nghiệm thu cho lộ trình tích hợp chiều sâu nhận thức con người (*Smallville's Cognitive Architecture* + *Post-Smallville Scientific Rigor*) vào nền tảng thành phố mở có công cụ/API thực tế của **AgentSociety (`packages/agentsociety2/`)**.
+> **Nguyên tắc thực thi (Cập nhật V1.1):** Mọi giai đoạn đều vận hành theo cơ chế **Cổng Kiểm Soát Cứng Hai Tầng (*Dual-Layer Hard Stage-Gate*)**: (1) **Tầng Kỹ thuật Hậu trường** (kiểm thử định lượng, tái lập, build & triển khai lên Docker Desktop local) phải đạt 100% trước; và (2) **Tầng Nghiệm thu Thực tế trên Web UI (`http://localhost:5173`)** để Product Owner (PO) trực tiếp trải nghiệm, đối chiếu Trước ↔ Sau bằng mắt và ra quyết định duyệt mà không cần đọc mã nguồn.
 
 ---
 
@@ -22,9 +22,9 @@ Bản Hiến pháp dưới đây biến tầm nhìn đó thành **5 giai đoạn
 
 ---
 
-## PHẦN I — 7 ĐIỀU KHOẢN BẤT BIẾN CỦA HIẾN PHÁP (`INV-H01` .. `INV-H07`)
+## PHẦN I — 8 ĐIỀU KHOẢN BẤT BIẾN CỦA HIẾN PHÁP (`INV-H01` .. `INV-H08`)
 
-Mọi Pull Request, bản thiết kế chi tiết và đợt nghiệm thu giai đoạn bắt buộc phải tuân thủ tuyệt đối 7 điều khoản sau. Vi phạm bất kỳ điều khoản nào đều dẫn đến **TỪ CHỐI NGHIỆM THU NGAY LẬP TỨC (`HARD FAIL`)**:
+Mọi Pull Request, bản thiết kế chi tiết và đợt nghiệm thu giai đoạn bắt buộc phải tuân thủ tuyệt đối 8 điều khoản sau. Vi phạm bất kỳ điều khoản nào đều dẫn đến **TỪ CHỐI NGHIỆM THU NGAY LẬP TỨC (`HARD FAIL`)**:
 
 | Mã | Điều khoản Bất biến | Quy định Kỹ thuật Cứng | Bằng chứng Kiểm tra Tự động |
 |----|---------------------|------------------------|-----------------------------|
@@ -35,6 +35,7 @@ Mọi Pull Request, bản thiết kế chi tiết và đợt nghiệm thu giai �
 | **`INV-H05`** | **Trung Thực Hiệu Chỉnh (*Calibration Honesty*)** | Mọi mô phỏng chỉ dùng persona tổng hợp hoặc chưa đối chiếu dữ liệu con người thật bắt buộc phải giữ nhãn `UNVERIFIED_EXPLORATORY` (nhất quán với `persona_psych.py` và `experiments_lab.py`). Chỉ được nâng lên `CALIBRATED_EMPIRICAL` khi vượt qua ngưỡng TVD / Human Test-Retest ở Giai đoạn 4. | Kiểm tra tự động trong `analysis/harness` và metadata report bundle. |
 | **`INV-H06`** | **Phân Tách Vai Trò CPU Điều Phối ↔ GPU Hành Vi** | Không bắt mô hình hành vi phi lý trí phải sinh cú pháp tool-calling / Playwright selector phức tạp; không bắt mô hình kỹ thuật siêu lý trí phải tự diễn cảm xúc hay sự chần chừ của con người mà không có cơ chế hiệu chỉnh. | Trace span trong `trace/` ghi rõ `llm_role` (`default` / `coder` / `behavior` / `embedding`) cho 100% lệnh gọi. |
 | **`INV-H07`** | **Rào Chắn Đạo Đức & Chống Nhân Hóa** | Mọi dữ liệu phỏng vấn/khảo sát người thật nhập vào hệ thống phải qua bước phi danh hóa (`anonymization`) và gắn cờ đồng thuận (`consent_id`). Chế độ phỏng vấn nội tâm tác tử (*Analysis Interview*) bắt buộc giữ chế độ `readonly=True` và kích hoạt cảnh báo ranh giới mô phỏng khi có dấu hiệu nhân hóa quá mức. | Unit/integration test kiểm tra `readonly` bất biến trên `episodes.jsonl` và audit log đồng thuận dữ liệu. |
+| **`INV-H08`** | **Nghiệm Thu Thực Nghiệm Qua Web UI (*PO-First Verifiability*)** | Mọi giai đoạn `G1 → G4` chỉ được bàn giao nghiệm thu khi đã hoàn tất cả hai tầng: (1) tầng kỹ thuật hậu trường (`pytest`, tái lập, build & triển khai sống trên Docker Desktop local `http://localhost:5173`), và (2) giao diện Web UI kèm kịch bản PO tự bấm kiểm chứng trong 5–10 phút bằng ngôn ngữ sản phẩm (không yêu cầu PO đọc code/JSON/log thô). Mọi báo cáo gửi PO trên chat bắt buộc tuân theo khung 3 câu hỏi: *(i) Hôm nay nhân vật "người" hơn ở điểm nào? (ii) PO bấm màn hình nào trên Web UI để tự kiểm chứng? (iii) Giới hạn nào còn tồn tại & cần PO chốt gì?* | Stack local `http://localhost:5173` chạy xanh (`healthy`), Frontend build 0 lỗi TypeScript, có sẵn dữ liệu/phiên chạy đối chiếu Trước ↔ Sau hiển thị trực quan trên Web UI cho PO UAT. |
 
 ---
 
@@ -460,13 +461,13 @@ flowchart LR
     style DONE fill:#6c5ce7,color:#fff
 ```
 
-| Cổng | Đầu vào Chính | Đầu ra Cốt lõi | Phương pháp Kiểm chứng | Ngưỡng PASS Bắt buộc (Hard DoD) |
-|---|---|---|---|---|
-| **G0** *(2–3 tuần)* | Codebase sạch + 3 kịch bản chọn lọc + 1 model mốc | 3 Golden Suites khóa SHA-256 + `baseline_report.json` + Cognitive Telemetry | Replay Tape parity + `pytest` + đối soát 10 trace mẫu | 100% canonical hash parity; đủ 6 nhóm chỉ số baseline |
-| **G1** *(6–8 tuần)* | Gate G0 PASS + ≥10 hồ sơ grounding mẫu | `identity.py` (ISS L0/L1/L2 + `revise_identity`), `epistemic_map.py`, `persona_grounding.py` | A/B Novice vs. Experienced trên WebApp/CSKH + Entropy Suite B + Cache check | Entropy ↑≥25%, Variance ↑≥30%, Novice hỏi trợ giúp cao hơn ($p<0,05$), Cache sụt ≤5%, Hallucination L2 <5% |
-| **G2** *(6–8 tuần)* | Gate G1 PASS + 50 Golden Queries (25 đồng nghĩa) | `memory_retrieval.py` (3D R×V×I + embed), `reflection.py` (Focal + Post-Chat + Post-Tool) | IR eval (Recall@5, MRR) + Closed-loop học CSKH Ngày 1→Ngày 2 + Cost guard | Recall@5 đồng nghĩa ≥0,80, 0 lỗi đảo recency, 100% valid `evidence_refs`, hỏi lặp CSKH ↓≥60%, chi phí tăng ≤20% |
-| **G3** *(6–8 tuần)* | Gate G2 PASS + 8 bộ synthetic lỗi + reference distributions | `agentsociety2/evaluation/` (8-Distortion, Say–Do, TVD/Bootstrap, Ablation CLI) + tích hợp Harness | 8-fault synthetic injection + Full Ablation trên 3 Suites ($K\ge5..10$) | Bắt trúng 8/8 lỗi giả lập; ≥4/4 trụ cột G1–G2 vượt Ablation ($p<0,05$); 100% ghép cặp Say–Do Suite A |
-| **G4** *(8–12 tuần)* | Gate G3 PASS + Tập đối chứng người thật (phi danh hóa + test–retest) | `LLMClients.behavior`, `dual_model_router.py`, `whisper.py`, `interview.py`, `empirical_calibration.py`, `training/behavior_lora/` | Trace audit CPU/GPU + UX friction stress test + Holdout validation vs. người thật + 0-byte mutation check | WebApp success sụt ≤3%; Méo mó ↓≥40%; Refusal ≥15%; Holdout TVD <0,20 (≥80% trần người thật); `interview()` 0-byte mutation |
+| Cổng | Đầu vào Chính | Đầu ra Cốt lõi | Phương pháp Kiểm chứng | Ngưỡng PASS Bắt buộc (Hard DoD) | Trải Nghiệm PO Tự Bấm Kiểm Chứng Trên Web UI (`INV-H08`) |
+|---|---|---|---|---|---|
+| **G0** *(2–3 tuần)* | Codebase sạch + 3 kịch bản chọn lọc + 1 model mốc | 3 Golden Suites khóa SHA-256 + `baseline_report.json` + Cognitive Telemetry | Replay Tape parity + `pytest` + đối soát 10 trace mẫu | 100% canonical hash parity; đủ 6 nhóm chỉ số baseline | Xem **Mốc Đường Cơ Sở G0** hiển thị trực tiếp trên `Phòng Thí Nghiệm` làm cột chuẩn đối chiếu Trước ↔ Sau. |
+| **G1** *(6–8 tuần)* | Gate G0 PASS + ≥10 hồ sơ grounding mẫu | `identity.py` (ISS L0/L1/L2 + `revise_identity`), `epistemic_map.py`, `persona_grounding.py` + 3 khu vực Web UI + deploy local | A/B Novice vs. Experienced trên WebApp/CSKH + Entropy Suite B + Cache check + PO UAT trên Web UI | Entropy ↑≥25%, Variance ↑≥30%, Novice hỏi trợ giúp cao hơn ($p<0,05$), Cache sụt ≤5%, Hallucination L2 <5% | (1) Tab **Bản sắc 3 lớp** & nút **Nạp Phỏng vấn / Làm giàu** ở `Nhân sự & Cư dân`; (2) Tab **Bản sắc & Bản đồ Tri thức** (tiến hóa Ngày 1→2→3 + Chưa biết/Vừa học/Đã biết) trong Ngăn kéo nhân vật ở `Theo dõi Mô phỏng`; (3) **Bảng điểm G0 ↔ G1** kèm trích dẫn đối chiếu giọng nói thật ở `Phòng Thí Nghiệm`. |
+| **G2** *(6–8 tuần)* | Gate G1 PASS + 50 Golden Queries (25 đồng nghĩa) | `memory_retrieval.py` (3D R×V×I + embed), `reflection.py` (Focal + Post-Chat + Post-Tool) + nâng cấp UI Trí nhớ | IR eval (Recall@5, MRR) + Closed-loop học CSKH Ngày 1→Ngày 2 + Cost guard + PO UAT trên Web UI | Recall@5 đồng nghĩa ≥0,80, 0 lỗi đảo recency, 100% valid `evidence_refs`, hỏi lặp CSKH ↓≥60%, chi phí tăng ≤20% | Tab **Trí nhớ** nâng cấp thành **Cây Suy Ngẫm & Bài học từ CSKH/Phần mềm** (bấm vào đúc kết thấy ngay ký ức gốc dẫn ra nó) + thẻ đối chiếu **tỷ lệ giảm hỏi lặp CSKH** trên `Phòng Thí Nghiệm`. |
+| **G3** *(6–8 tuần)* | Gate G2 PASS + 8 bộ synthetic lỗi + reference distributions | `agentsociety2/evaluation/` (8-Distortion, Say–Do, TVD/Bootstrap, Ablation CLI) + tích hợp Harness & UI | 8-fault synthetic injection + Full Ablation trên 3 Suites ($K\ge5..10$) + PO UAT trên Web UI | Bắt trúng 8/8 lỗi giả lập; ≥4/4 trụ cột G1–G2 vượt Ablation ($p<0,05$); 100% ghép cặp Say–Do Suite A | Bảng **8 Dạng Méo Mó Hành Vi** (đèn Xanh/Vàng/Đỏ) + **Ma trận Nói ↔ Làm (*Say–Do Gap*)** + thẻ **Kiểm chứng Cắt bỏ** trên `Phòng Thí Nghiệm`. |
+| **G4** *(8–12 tuần)* | Gate G3 PASS + Tập đối chứng người thật (phi danh hóa + test–retest) | `LLMClients.behavior`, `dual_model_router.py`, `whisper.py`, `interview.py`, `empirical_calibration.py`, `training/behavior_lora/` + UI phòng lab | Trace audit CPU/GPU + UX friction stress test + Holdout validation vs. người thật + 0-byte mutation check + PO UAT | WebApp success sụt ≤3%; Méo mó ↓≥40%; Refusal ≥15%; Holdout TVD <0,20 (≥80% trần người thật); `interview()` 0-byte mutation | Nút **"Thì thầm ý nghĩ (*Whisper*)"** kiểm chứng kịch bản phản thực tế, khung **"Phỏng vấn nhanh nội tâm nhân vật"** (không làm bẩn ký ức), công tắc **GPU Hành vi** và huy hiệu **`CALIBRATED_EMPIRICAL` (Đã hiệu chỉnh người thật)** trên Web UI. |
 
 ---
 
@@ -476,6 +477,10 @@ flowchart LR
 1. **Cấm hạ chuẩn im lặng:** Không ai (kể cả AI Agent thực thi lẫn kỹ sư) được phép tự ý sửa giảm ngưỡng PASS của bất kỳ Cổng `G0–G4` nào trong lúc chạy test cho dễ qua.
 2. **Cơ chế Tu chính án có bằng chứng:** Nếu thực nghiệm cho thấy một ngưỡng (ví dụ TVD trên một domain hoàn toàn mới) bất khả thi về mặt khoa học ở công nghệ LLM hiện tại, phải mở một bản ghi **Amendment Record** gồm: (a) dữ liệu thực nghiệm gốc chứng minh giới hạn, (b) phân tích nguyên nhân gốc rễ, (c) sự phê duyệt tường minh của Chủ dự án (*Project Owner*).
 3. **Nguyên tắc Cổng G3 có quyền Phủ quyết G1 & G2:** Nếu tại G3, `AblationRunner` chứng minh một tính năng đã nghiệm thu ở G1 hoặc G2 không còn tạo ra giá trị thống kê khi vận hành cùng hệ thống đầy đủ, Hiến pháp yêu cầu **đơn giản hóa hoặc thiết kế lại** tính năng đó — giữ mã nguồn tinh gọn, chống phình kiến trúc (*bloat*).
+
+#### Bản ghi Tu chính án `AMENDMENT-V1.1` *(Phê chuẩn theo yêu cầu PO)*
+- **Nội dung sửa đổi:** Khóa cứng Điều khoản bất biến **`INV-H08: Nghiệm Thu Thực Nghiệm Qua Web UI (PO-First Verifiability)`** và bổ sung cột **Trải Nghiệm PO Tự Bấm Kiểm Chứng Trên Web UI** cho toàn bộ các chặng `G0 → G4`.
+- **Chuẩn giao tiếp PO bắt buộc:** Từ Giai đoạn 1 trở đi, mọi bản kế hoạch, bản tin tiến độ và báo cáo bàn giao gửi PO trên khung chat đều tách bạch ngôn ngữ sản phẩm khỏi phụ lục kỹ thuật, tuân thủ cấu trúc 3 câu hỏi *(Hôm nay nhân vật "người" hơn ở điểm nào? PO bấm màn hình nào trên Web UI để tự kiểm chứng? Giới hạn nào còn tồn tại & cần PO chốt gì?)*, và chỉ mời PO nghiệm thu sau khi hệ thống đã chạy xanh trên Docker Desktop local (`http://localhost:5173`).
 
 ### 5.2. Bốn Vùng Mù Tôi Phải Nói Thẳng Ngay Từ Đầu
 
@@ -507,6 +512,7 @@ Khi AgentSociety trả lời được 4 câu hỏi ấy một cách tự động
 
 | Hạng mục | Quyết định đã phê duyệt | Ngày chốt |
 |---|---|---|
-| **Trạng thái Hiến pháp** | Phê duyệt chính thức (`APPROVED — V1.0`) và lưu hành tại `docs/AGENTSOCIETY-HUMANITY-CHARTER.md` trên nhánh `feature/world`. | 2026-11-29 |
+| **Trạng thái Hiến pháp** | Phê duyệt chính thức (`APPROVED — V1.1`, bổ sung `INV-H08`) và lưu hành tại `docs/AGENTSOCIETY-HUMANITY-CHARTER.md` trên nhánh `feature/world`. | 2026-11-29 |
 | **Kịch bản Chuẩn Vàng Suite A (Thành phố Mở)** | Khóa trên bộ dự án **MulberryLane QLTN (`WebAppBrowserEnv`) + EvidenceAtlas / `ExternalChannelGatewayEnv` + `SocialFabricEnv` + `HumanStateEnv`** (khởi tạo từ `seed_mulberrylane.py`). | 2026-11-29 |
 | **Mô hình mốc & Trần ngân sách Giai đoạn 0 (`Gate G0`)** | Sử dụng cấu hình LLM mặc định hiện có trong `.env` local; áp trần ngân sách cứng **`max_cost_usd = 5.00 USD / đợt chạy G0`** (bắt buộc chạy kiểm tra `--mode dry-run` trước khi tiêu phí live). | 2026-11-29 |
+| **Phê duyệt Giai đoạn 1 (`Gate G1`)** | PO phê duyệt triển khai trọn gói Lõi 3 lớp + 3 khu vực Web UI (`INV-H08`) + Deploy local; nâng trần ngân sách kiểm chứng sống lên **`max_cost_usd = 5.00 USD`** và dựng bộ hồ sơ sâu mẫu `UNVERIFIED_EXPLORATORY`. | 2026-11-29 |

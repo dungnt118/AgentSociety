@@ -453,12 +453,18 @@ class UrbanSimLifecycleManager:
                 )
 
                 from agentsociety2.backend.services.platform_resources import (
+                    resolve_behavior_llm_env_override,
                     resolve_llm_env_override,
                 )
 
                 llm_env_overrides = resolve_llm_env_override(
                     session, project.llm_config_id, ws
                 )
+                beh_overrides = resolve_behavior_llm_env_override(
+                    session, getattr(project, "behavior_llm_config_id", None), ws
+                )
+                if beh_overrides:
+                    llm_env_overrides = {**llm_env_overrides, **beh_overrides}
 
                 personas = session.exec(
                     select(UrbanSimPersona).where(UrbanSimPersona.project_id == project_id)
@@ -630,6 +636,7 @@ class UrbanSimLifecycleManager:
                     raise HTTPException(status_code=409, detail="Thiếu file init_config.json / steps.yaml của Run")
                 (run_dir / STOP_REQUESTED_FILE).unlink(missing_ok=True)
                 from agentsociety2.backend.services.platform_resources import (
+                    resolve_behavior_llm_env_override,
                     resolve_llm_env_override,
                 )
 
@@ -637,6 +644,12 @@ class UrbanSimLifecycleManager:
                 llm_env_overrides = resolve_llm_env_override(
                     session, proj.llm_config_id if proj else None, ws
                 )
+                if proj is not None:
+                    beh_overrides = resolve_behavior_llm_env_override(
+                        session, getattr(proj, "behavior_llm_config_id", None), ws
+                    )
+                    if beh_overrides:
+                        llm_env_overrides = {**llm_env_overrides, **beh_overrides}
 
                 run.status = "RESUMING"
                 run.pause_reason = None
@@ -857,7 +870,7 @@ def _count_expected_top_level_steps(run_dir: Path) -> int:
 def derive_execution_phase(
     run_dir: Path, run_status: str, step_count: int, total_steps: int
 ) -> str:
-    """Suy ra giai đoạn thực thi hiện tại của Run: PRE_QUIZ | SIMULATING | POST_DEBRIEF | POST_QUIZ | DONE."""
+    """Suy ra giai đoạn thực thi hiện tại của Run: PRE_INTENTION | PRE_QUIZ | SIMULATING | POST_DEBRIEF | POST_QUIZ | DONE."""
     import yaml
 
     if str(run_status or "").upper() in {"COMPLETED", "COMPLETED_WITH_ERRORS", "FAILED"}:
@@ -886,5 +899,7 @@ def derive_execution_phase(
             return "POST_DEBRIEF"
         if qid == "bql_competency_post" or "post" in qid:
             return "POST_QUIZ"
+        if qid == "g3_say_do_pre_shift_intention" or "pre_shift" in qid or "intention" in qid:
+            return "PRE_INTENTION"
         return "PRE_QUIZ"
     return "SIMULATING"

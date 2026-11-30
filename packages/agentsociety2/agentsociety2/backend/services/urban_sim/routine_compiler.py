@@ -194,3 +194,107 @@ def resolve_active_routine_slot(
         if int(sl.get("start_min", -1)) <= cur_min < int(sl.get("end_min", -1)):
             return sl
     return routine[-1] if routine else None
+
+
+def evaluate_soft_routine_disruption(
+    active_slot: dict[str, Any] | None,
+    human_state: dict[str, Any] | None = None,
+    *,
+    stress_threshold: float = 0.72,
+    fatigue_threshold: float = 0.75,
+    active_concerns: list[str] | None = None,
+    external_event: dict[str, Any] | None = None,
+    seed: int = 0,
+    agent_id: int = 0,
+) -> dict[str, Any]:
+    """Đánh giá phá vỡ lịch trình mềm dựa trên thể trạng, mối bận tâm L2 và sự cố ngoài ý muốn.
+
+    Không đụng đoạn ngủ tĩnh ``idle_skip`` trừ khi có sự cố khẩn cấp bên ngoài;
+    mọi quyết định ngẫu nhiên đều xác định theo ``seed`` + ``agent_id`` (INV-H03).
+    """
+    hs = human_state if isinstance(human_state, dict) else {}
+    stress = float(hs.get("stress") or 0.0)
+    fatigue = float(hs.get("fatigue") or 0.0)
+    hunger = float(hs.get("hunger") or 0.0)
+    life_state = str(hs.get("life_state") or "ACTIVE").upper()
+
+    is_idle = bool(active_slot and active_slot.get("idle_skip"))
+    slot_activity = str((active_slot or {}).get("activity") or "routine")
+
+    # Sự cố khẩn cấp bên ngoài có thể làm gián đoạn cả lúc nghỉ
+    if isinstance(external_event, dict) and external_event.get("urgent"):
+        title = str(external_event.get("title") or "sự vụ khẩn cấp")
+        return {
+            "disrupted": True,
+            "trigger": "external_urgent_event",
+            "original_activity": slot_activity,
+            "suggested_activity": "handle_urgent_issue",
+            "reason_vi": f"Tạm gác lịch '{slot_activity}' để ưu tiên xử lý {title}.",
+        }
+
+    if is_idle:
+        return {
+            "disrupted": False,
+            "trigger": "none",
+            "original_activity": slot_activity,
+            "suggested_activity": slot_activity,
+            "reason_vi": "",
+        }
+
+    if life_state != "ACTIVE" or fatigue >= fatigue_threshold:
+        return {
+            "disrupted": True,
+            "trigger": "high_fatigue",
+            "original_activity": slot_activity,
+            "suggested_activity": "short_rest_and_light_check",
+            "reason_vi": (
+                f"Mức mệt mỏi đang cao ({fatigue:.2f} >= {fatigue_threshold:.2f}), "
+                f"nhân vật chủ động giảm nhịp lịch '{slot_activity}' để nghỉ ngắn và tránh sai sót."
+            ),
+        }
+
+    if stress >= stress_threshold:
+        return {
+            "disrupted": True,
+            "trigger": "high_stress",
+            "original_activity": slot_activity,
+            "suggested_activity": "cautious_triage_or_seek_support",
+            "reason_vi": (
+                f"Áp lực căng thẳng cao ({stress:.2f} >= {stress_threshold:.2f}), "
+                f"nhân vật tạm chững lại khỏi lịch '{slot_activity}', ưu tiên kiểm tra kỹ hoặc hỏi hỗ trợ."
+            ),
+        }
+
+    if hunger >= 0.85:
+        return {
+            "disrupted": True,
+            "trigger": "high_hunger",
+            "original_activity": slot_activity,
+            "suggested_activity": "meal_break",
+            "reason_vi": (
+                f"Mức đói cao ({hunger:.2f}), nhân vật tạm rời lịch '{slot_activity}' để ăn uống trước."
+            ),
+        }
+
+    concerns = [str(c).strip() for c in (active_concerns or []) if str(c).strip()]
+    if concerns:
+        raw = f"{seed}:{agent_id}:{slot_activity}:{concerns[0]}".encode("utf-8")
+        roll = (int.from_bytes(hashlib.blake2b(raw, digest_size=4).digest(), "big") % 100) / 100.0
+        if roll < 0.35:
+            return {
+                "disrupted": True,
+                "trigger": "l2_active_concern",
+                "original_activity": slot_activity,
+                "suggested_activity": "address_l2_concern",
+                "reason_vi": (
+                    f"Đang bận tâm '{concerns[0][:100]}', nhân vật linh hoạt điều chỉnh lịch '{slot_activity}'."
+                ),
+            }
+
+    return {
+        "disrupted": False,
+        "trigger": "none",
+        "original_activity": slot_activity,
+        "suggested_activity": slot_activity,
+        "reason_vi": "",
+    }

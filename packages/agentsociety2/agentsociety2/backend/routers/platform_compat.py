@@ -60,6 +60,7 @@ from agentsociety2.config.llm_catalog import (
     get_llm_catalog_payload,
     get_model_pricing_per_1m,
     is_obsolete_model_id,
+    recommend_models_by_role,
     resolve_provider_api_type,
     resolve_provider_base_url,
 )
@@ -318,6 +319,9 @@ async def fetch_remote_llm_models(payload: LLMProbeRequest):
             "resolved_base_url": safe_base,
             "total_remote": len(raw_list),
             "models": models_out,
+            "role_recommendations": recommend_models_by_role(
+                [str(m["model_id"]) for m in models_out]
+            ),
         }
     }
 

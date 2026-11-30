@@ -15,6 +15,7 @@ from typing import Any
 
 __all__ = [
     "AI_PROVIDER_PRESETS",
+    "DEFAULT_BEHAVIOR_LLM_MODEL",
     "DEFAULT_LLM_MODEL",
     "DEFAULT_LLM_PROVIDER",
     "DEFAULT_LLM_THINKING",
@@ -26,6 +27,7 @@ __all__ = [
     "get_llm_catalog_payload",
     "is_obsolete_model_id",
     "normalize_thinking_config",
+    "recommend_models_by_role",
     "resolve_model_rates_usd",
     "resolve_provider_api_type",
     "resolve_provider_base_url",
@@ -33,6 +35,7 @@ __all__ = [
 
 DEFAULT_LLM_PROVIDER = "openai"
 DEFAULT_LLM_MODEL = "gpt-6-luna"
+DEFAULT_BEHAVIOR_LLM_MODEL = "gpt-6.1-terra"
 DEFAULT_LLM_THINKING = "off"
 DEFAULT_REASONING_EFFORT_WHEN_ON = "low"
 
@@ -228,6 +231,28 @@ VERIFIED_MODEL_CATALOG: list[dict[str, Any]] = [
         0.05,
         5.00,
         notes_vi="Tốc độ cao, cân bằng chất lượng đa phương thức & tác vụ Agentic 1.05M context.",
+    ),
+    _model(
+        "openai",
+        "gpt-6.2-sol",
+        "OpenAI GPT-6.2 Sol (Mới nhất · Hành vi Sắc sảo & Lập trình)",
+        1_050_000,
+        128_000,
+        2.00,
+        0.10,
+        10.00,
+        notes_vi="Thế hệ 6.2 mới nhất cân bằng cao cho phân tích chiều sâu & nhập vai sắc sảo.",
+    ),
+    _model(
+        "openai",
+        "gpt-6.2-astra",
+        "OpenAI GPT-6.2 Astra (Frontier Flagship Mới nhất)",
+        1_050_000,
+        128_000,
+        10.00,
+        1.00,
+        50.00,
+        notes_vi="Flagship thế hệ 6.2 cho các bài toán suy luận kiến trúc đặc biệt nặng.",
     ),
     _model(
         "openai",
@@ -1238,17 +1263,103 @@ def find_catalog_model(model_id: str | None, provider: str | None = None) -> dic
     return None
 
 
+def recommend_models_by_role(
+    available_models: list[str] | None = None,
+) -> dict[str, Any]:
+    """Tự động xếp hạng & gợi ý mô hình thế hệ mới tối ưu cân bằng Chi phí ↔ Chất lượng theo từng vai trò.
+
+    Ưu tiên thế hệ 6.x mới nhất trên cùng endpoint, tránh đề xuất bản cũ 5.x khi đã có 6.x
+    và tránh chọn nhánh flagship đắt đỏ (``astra`` $10/$50) cho cấu hình mặc định.
+    """
+    if available_models:
+        raw_pool = [str(m).strip() for m in available_models if str(m).strip() and not is_obsolete_model_id(m)]
+    else:
+        raw_pool = [
+            str(entry["model_id"]).strip()
+            for entry in VERIFIED_MODEL_CATALOG
+            if str(entry.get("provider") or "") in {"openai", "openai_compatible"}
+        ]
+    # Chuẩn hóa bỏ trùng nhưng vẫn giữ danh sách ứng viên khả dụng
+    seen: set[str] = set()
+    pool: list[str] = []
+    for mid in raw_pool:
+        low = mid.lower()
+        if low in seen:
+            continue
+        seen.add(low)
+        pool.append(mid)
+
+    def _pick(priority_list: tuple[str, ...], *, exclude: set[str] | None = None) -> str:
+        excl = exclude or set()
+        low_map = {m.lower(): m for m in pool}
+        for target in priority_list:
+            t_low = target.lower()
+            if t_low in excl:
+                continue
+            if t_low in low_map:
+                return low_map[t_low]
+            # Khớp hậu tố dạng openai/<model>
+            for m_low, orig in low_map.items():
+                if m_low not in excl and m_low.endswith(f"/{t_low}"):
+                    return orig
+        for m in pool:
+            m_low = m.lower()
+            if m_low not in excl and "astra" not in m_low and "thinking" not in m_low:
+                return m
+        return pool[0] if pool else DEFAULT_LLM_MODEL
+
+    cpu_model = _pick(
+        ("gpt-6-luna", "gpt-6.1-luna", "gpt-5.4-nano", "gpt-5.4-mini", "gpt-5.6-luna")
+    )
+    gpu_balanced = _pick(
+        ("gpt-6.1-terra", "gpt-6.2-terra", "gpt-6-terra", "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6-luna"),
+        exclude={"gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.6-sol"},
+    )
+    gpu_deep = _pick(
+        ("gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-sol", "gpt-6.1-terra"),
+        exclude={"gpt-5.6-sol", "gpt-5.6-terra"},
+    )
+
+    def _entry(model_id: str, *, tier: str, reason_vi: str) -> dict[str, Any]:
+        return {
+            "model_id": model_id,
+            "tier": tier,
+            "pricing": get_model_pricing_per_1m(model_id),
+            "reason_vi": reason_vi,
+        }
+
+    return {
+        "cpu_execution": _entry(
+            cpu_model,
+            tier="ECO_HIGH_VOLUME",
+            reason_vi="Tối ưu cho ~98% lưu lượng ReAct, DOM Playwright & công cụ với chi phí siêu thấp ($0.10/$0.50 per 1M) và prompt cache cao.",
+        ),
+        "gpu_behavior": _entry(
+            gpu_balanced,
+            tier="BALANCED_RECOMMENDED",
+            reason_vi="Mặc định cân bằng tốt nhất thế hệ 6.1 mới: nhanh (~2.6s), nhập vai tự nhiên, rẻ hơn 60% so với 5.6 ($1.00/$5.00 vs $2.50/$10.00).",
+        ),
+        "gpu_behavior_high_fidelity": _entry(
+            gpu_deep,
+            tier="HIGH_FIDELITY_OPTIONAL",
+            reason_vi="Tùy chọn thế hệ 6.2 mới nhất cho phân tích tâm lý & phản tư chiều sâu ($2.00/$10.00), vẫn rẻ hơn 80% so với dòng Astra flagship.",
+        ),
+    }
+
+
 def get_llm_catalog_payload() -> dict[str, Any]:
     """Xuất payload danh mục nhà cung cấp, mô hình và mặc định cho API ``/api/llm-catalog``."""
     return {
         "defaults": {
             "provider": DEFAULT_LLM_PROVIDER,
             "model": DEFAULT_LLM_MODEL,
+            "behavior_model": DEFAULT_BEHAVIOR_LLM_MODEL,
             "thinking": DEFAULT_LLM_THINKING,
             "reasoning_effort": "none",
             "reasoning_effort_when_on": DEFAULT_REASONING_EFFORT_WHEN_ON,
         },
         "providers": list(AI_PROVIDER_PRESETS.values()),
         "models": list(VERIFIED_MODEL_CATALOG),
+        "role_recommendations": recommend_models_by_role(),
         "reasoning_efforts": ["minimal", "low", "medium", "high", "xhigh"],
     }

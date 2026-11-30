@@ -808,7 +808,14 @@ def ensure_mulberrylane_seed(workspace_root: Path | None = None) -> UrbanSimProj
             select(UrbanSimProject).where(UrbanSimProject.slug == "mulberrylane")
         ).first()
         if existing is not None:
-            if backfill_mulberrylane_digital_map(session, existing):
+            from agentsociety2.backend.services.urban_sim.seed_g1_mulberrylane_identities import (
+                backfill_mulberrylane_identity_specs,
+            )
+
+            changed = backfill_mulberrylane_digital_map(session, existing)
+            if backfill_mulberrylane_identity_specs(session, existing.id) > 0:
+                changed = True
+            if changed:
                 session.commit()
                 session.refresh(existing)
             return existing
@@ -912,6 +919,12 @@ def ensure_mulberrylane_seed(workspace_root: Path | None = None) -> UrbanSimProj
                 record_prefix="[SIM-BQL]",
             )
         )
+        session.flush()
+        from agentsociety2.backend.services.urban_sim.seed_g1_mulberrylane_identities import (
+            backfill_mulberrylane_identity_specs,
+        )
+
+        backfill_mulberrylane_identity_specs(session, project.id)
         session.commit()
         session.refresh(project)
         return project

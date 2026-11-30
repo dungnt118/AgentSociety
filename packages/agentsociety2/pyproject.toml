@@ -95,6 +95,7 @@ dependencies = [
 
 [project.scripts]
 agentsociety = "agentsociety2.society.cli:main"
+agentsociety2 = "agentsociety2.society.cli:main"
 agentsociety-workspace = "agentsociety2.society.workspace:main"
 
 [project.urls]

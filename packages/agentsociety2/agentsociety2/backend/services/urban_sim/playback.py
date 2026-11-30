@@ -234,32 +234,35 @@ def _parse_polygon_json(raw: Any) -> list[list[float]] | None:
     return out if len(out) >= 3 else None
 
 
+def _file_sig(path: Path) -> tuple[int, int]:
+    try:
+        if path.is_file():
+            st = path.stat()
+            return st.st_mtime_ns, st.st_size
+    except OSError:
+        pass
+    return 0, 0
+
+
 def _build_signature(
     run_dir: Path,
     run_step_count: int,
     run_status: str,
     map_sig: tuple[Any, ...],
 ) -> tuple[Any, ...]:
-    ev_p = run_dir / "urban_events.jsonl"
-    step_p = run_dir / "SOCIETY_STEP.json"
-    ev_mtime, ev_size = 0, 0
-    step_mtime = 0
-    try:
-        if ev_p.is_file():
-            st = ev_p.stat()
-            ev_mtime, ev_size = st.st_mtime_ns, st.st_size
-    except OSError:
-        pass
-    try:
-        if step_p.is_file():
-            step_mtime = step_p.stat().st_mtime_ns
-    except OSError:
-        pass
+    ev_mtime, ev_size = _file_sig(run_dir / "urban_events.jsonl")
+    step_mtime, _ = _file_sig(run_dir / "SOCIETY_STEP.json")
+    wsp_mtime, wsp_size = _file_sig(run_dir / "artifacts" / "whisper_events.jsonl")
+    aud_mtime, aud_size = _file_sig(run_dir / "scientific_audit_g3.json")
     rep_mtime, rep_count = _replay_dir_signature(run_dir)
     return (
         ev_mtime,
         ev_size,
         step_mtime,
+        wsp_mtime,
+        wsp_size,
+        aud_mtime,
+        aud_size,
         int(run_step_count),
         str(run_status or ""),
         rep_mtime,
@@ -270,7 +273,7 @@ def _build_signature(
 
 def _event_priority(cue: dict[str, Any]) -> int:
     stream = str(cue.get("stream") or "").upper()
-    if stream == "WORLD":
+    if stream in {"WORLD", "WHISPER"}:
         return 0
     if stream == "INCIDENT":
         return 1
@@ -598,6 +601,561 @@ def _merge_active_intervals(
         else:
             merged.append([s, e])
     return [{"start_ms": s, "end_ms": e} for s, e in merged]
+
+
+def _safe_read_bounded_lines(path: Path, max_bytes: int) -> list[str]:
+    if not path.is_file() or path.is_symlink():
+        return []
+    try:
+        raw = path.read_bytes()[:max_bytes].decode("utf-8", errors="replace")
+        return raw.splitlines()
+    except OSError:
+        return []
+
+
+def _clean_human_snippet(raw: Any, limit: int = 180) -> str:
+    txt = " ".join(str(raw or "").strip().split())
+    if not txt:
+        return ""
+    # Strip raw inline JSON tool blobs when preceded by readable Vietnamese narrative
+    for marker in ('({"status"', '{"status"', '{"observe_'):
+        idx = txt.find(marker)
+        if idx >= 18:
+            txt = txt[:idx].rstrip(" :(,-")
+            break
+    return _truncate_text(txt, limit)
+
+
+def _extract_identity_l0_l1(agent_dir: Path) -> tuple[list[str], str]:
+    aj = _safe_read_json(agent_dir / "AGENT.json")
+    if not isinstance(aj, dict):
+        return [], ""
+    prof = aj.get("profile") if isinstance(aj.get("profile"), dict) else {}
+    spec = prof.get("identity_spec") if isinstance(prof.get("identity_spec"), dict) else {}
+    l0 = spec.get("l0") if isinstance(spec.get("l0"), dict) else {}
+    raw_traits = l0.get("core_traits") or spec.get("innate_traits") or spec.get("innate") or []
+    if isinstance(raw_traits, str):
+        traits = [x.strip() for x in raw_traits.split(",") if x.strip()][:5]
+    elif isinstance(raw_traits, list):
+        traits = [str(x).strip() for x in raw_traits if str(x).strip()][:5]
+    else:
+        traits = []
+    l1 = spec.get("l1") if isinstance(spec.get("l1"), dict) else {}
+    l1_txt = str(
+        l1.get("life_texture")
+        or spec.get("learned_background")
+        or prof.get("description")
+        or ""
+    ).strip()
+    return traits, _truncate_text(l1_txt, 220)
+
+
+def _collect_g1_g4_mind_telemetry(
+    *,
+    run_dir: Path,
+    agents_by_id: dict[int, dict[str, Any]],
+    ticks: list[dict[str, Any]],
+    start_ms: int,
+    end_ms: int,
+    next_seq_start: int,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+    """Thu thập tín hiệu G1-G4 (ISS, Memory, Reflection, Say-Do, CPU/GPU, Whisper) từ workspace của Run."""
+    tick_by_step: dict[int, dict[str, Any]] = {
+        int(tk.get("step_index") or 0): tk for tk in ticks if int(tk.get("step_index") or 0) > 0
+    }
+    max_step_no = max(tick_by_step.keys(), default=1)
+
+    def _clamp_step(raw_step: Any) -> int:
+        try:
+            st = int(raw_step or 1)
+        except (TypeError, ValueError):
+            st = 1
+        return max(1, min(max_step_no, st)) if tick_by_step else max(1, st)
+
+    def _resolve_sim_ms_in_range(raw_sim_time: Any, step_idx: Any) -> tuple[int, int]:
+        clamped = _clamp_step(step_idx)
+        target_tk = tick_by_step.get(clamped) or (ticks[0] if ticks else None)
+        ms, _ = _parse_iso_ms(raw_sim_time)
+        if ms is not None and start_ms <= ms <= end_ms:
+            return ms, clamped
+        if target_tk is not None:
+            return int(target_tk["t_ms"]), clamped
+        return int(start_ms), clamped
+
+    # 1. Scan trace/trace_*.jsonl once (bounded) for CPU/GPU roles, models & fallback react.thought
+    trace_role_by_step: dict[tuple[int, int], tuple[str, str]] = {}
+    trace_thought_by_step: dict[tuple[int, int], str] = {}
+    default_spans = 0
+    behavior_spans = 0
+    cpu_models_set: set[str] = set()
+    gpu_models_set: set[str] = set()
+
+    trace_dir = run_dir / "trace"
+    if trace_dir.is_dir():
+        trace_to_step: dict[str, tuple[int, int]] = {}
+        raw_llm_spans: list[tuple[str, int | None, str, str]] = []
+        raw_react_thoughts: list[tuple[str, int | None, str]] = []
+        for tf in sorted(trace_dir.glob("trace_*.jsonl"))[:120]:
+            for ln in _safe_read_bounded_lines(tf, 2 * 1024 * 1024):
+                if '"agent.step"' not in ln and '"llm.role"' not in ln and '"llm_role"' not in ln and '"react.thought"' not in ln:
+                    continue
+                try:
+                    obj = json.loads(ln)
+                except ValueError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                nm = str(obj.get("name") or "")
+                attrs = obj.get("attributes") if isinstance(obj.get("attributes"), dict) else {}
+                res = obj.get("resource") if isinstance(obj.get("resource"), dict) else {}
+                tid = str(obj.get("trace_id") or "")
+                aid_raw = res.get("agent.id") if res.get("agent.id") is not None else attrs.get("agent.id")
+                aid_val: int | None = None
+                try:
+                    if aid_raw is not None:
+                        aid_val = int(aid_raw)
+                except (TypeError, ValueError):
+                    aid_val = None
+
+                if nm == "agent.step" and tid and aid_val is not None:
+                    st_cnt = int(attrs.get("step.count") or 0)
+                    if st_cnt > 0:
+                        trace_to_step[tid] = (aid_val, st_cnt)
+                elif nm == "react.turn":
+                    th = str(attrs.get("react.thought") or "").strip()
+                    if th and tid:
+                        raw_react_thoughts.append((tid, aid_val, th))
+                raw_role = attrs.get("llm.role") or attrs.get("llm_role") or obj.get("llm_role")
+                if nm == "llm.completion" or raw_role is not None:
+                    role_s = str(raw_role or "default").strip().lower()
+                    if role_s not in {"default", "behavior"}:
+                        role_s = "default"
+                    model_s = str(attrs.get("llm.model") or attrs.get("model") or obj.get("model") or "").strip()
+                    if role_s == "behavior":
+                        behavior_spans += 1
+                        if model_s:
+                            gpu_models_set.add(model_s)
+                    else:
+                        default_spans += 1
+                        if model_s:
+                            cpu_models_set.add(model_s)
+                    if tid:
+                        raw_llm_spans.append((tid, aid_val, role_s, model_s))
+
+        for tid, aid_val, role_s, model_s in raw_llm_spans:
+            key_pair = trace_to_step.get(tid)
+            if not key_pair:
+                continue
+            prev = trace_role_by_step.get(key_pair)
+            if prev is None or (prev[0] != "behavior" and role_s == "behavior"):
+                trace_role_by_step[key_pair] = (role_s, model_s)
+        for tid, _aid_val, th in raw_react_thoughts:
+            key_pair = trace_to_step.get(tid)
+            if key_pair and key_pair not in trace_thought_by_step:
+                trace_thought_by_step[key_pair] = _clean_human_snippet(th, 220)
+
+    # 2. Per-agent workspace files
+    g1_g4_cues: list[dict[str, Any]] = []
+    g1_g4_hotspots: list[dict[str, Any]] = []
+    seen_reflection_hs: set[tuple[int, int]] = set()
+    seen_disruption_hs: set[tuple[int, int]] = set()
+    deep_reflections_total = 0
+
+    pulses_by_agent_step: dict[tuple[int, int], dict[str, Any]] = {}
+    l2_by_agent_step: dict[tuple[int, int], dict[str, Any]] = {}
+    l2_latest_by_agent: dict[int, dict[str, Any]] = {}
+    episodes_by_agent_step: dict[tuple[int, int], list[dict[str, Any]]] = {}
+    reflections_by_agent_step: dict[tuple[int, int], dict[str, Any]] = {}
+    attention_by_agent_step: dict[tuple[int, int], bool] = {}
+    disruption_by_agent_step: dict[tuple[int, int], str] = {}
+
+    for aid in sorted(agents_by_id):
+        ag_dir = run_dir / "agents" / f"agent_{aid:04d}"
+        if not ag_dir.is_dir():
+            continue
+        traits, l1_sum = _extract_identity_l0_l1(ag_dir)
+        agents_by_id[aid]["identity_l0_traits"] = traits
+        agents_by_id[aid]["identity_l1_summary"] = l1_sum
+
+        l2_cur = _safe_read_json(ag_dir / "state" / "identity_l2.json")
+        if isinstance(l2_cur, dict) and l2_cur:
+            l2_latest_by_agent[aid] = {
+                "currently": _truncate_text(l2_cur.get("currently"), 200),
+                "concerns": [
+                    _truncate_text(c, 120)
+                    for c in (l2_cur.get("active_concerns") or [])[:3]
+                    if str(c).strip()
+                ],
+            }
+        for ln in _safe_read_bounded_lines(ag_dir / "state" / "identity_l2_history.jsonl", 256 * 1024):
+            try:
+                rec = json.loads(ln)
+            except ValueError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            st_l2 = _clamp_step(rec.get("step") or rec.get("step_index") or 1)
+            l2_by_agent_step[(aid, st_l2)] = {
+                "currently": _truncate_text(rec.get("currently"), 200),
+                "concerns": [
+                    _truncate_text(c, 120)
+                    for c in (rec.get("active_concerns") or [])[:3]
+                    if str(c).strip()
+                ],
+            }
+
+        for ln in _safe_read_bounded_lines(ag_dir / "state" / "mind_pulses.jsonl", 512 * 1024):
+            try:
+                rec = json.loads(ln)
+            except ValueError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            st_p = _clamp_step(rec.get("step") or 1)
+            pulses_by_agent_step[(aid, st_p)] = rec
+
+        for ln in _safe_read_bounded_lines(ag_dir / "memory" / "episodes.jsonl", 1024 * 1024):
+            try:
+                ep = json.loads(ln)
+            except ValueError:
+                continue
+            if not isinstance(ep, dict):
+                continue
+            st_e = _clamp_step(ep.get("step_index") or ep.get("step_count") or 1)
+            bkt = episodes_by_agent_step.setdefault((aid, st_e), [])
+            if len(bkt) < 4:
+                bkt.append(
+                    {
+                        "id": str(ep.get("id") or ""),
+                        "type": str(ep.get("type") or "observation"),
+                        "source": str(ep.get("source") or ""),
+                        "importance": ep.get("importance"),
+                        "text": _clean_human_snippet(ep.get("text"), 180),
+                    }
+                )
+
+        for ln in _safe_read_bounded_lines(ag_dir / "memory" / "reflections.jsonl", 512 * 1024):
+            try:
+                rf = json.loads(ln)
+            except ValueError:
+                continue
+            if not isinstance(rf, dict):
+                continue
+            depth = int(rf.get("depth") or 1)
+            kind = str(rf.get("kind") or "")
+            st_r = _clamp_step(
+                rf.get("step_index")
+                or ((rf.get("evidence_steps") or [1])[-1] if isinstance(rf.get("evidence_steps"), list) and rf.get("evidence_steps") else 1)
+            )
+            flash_obj = {
+                "id": str(rf.get("id") or ""),
+                "depth": depth,
+                "kind": kind,
+                "text": _clean_human_snippet(rf.get("text"), 220),
+                "evidence_refs": [str(x) for x in (rf.get("evidence_refs") or [])[:4]],
+                "step_index": st_r,
+            }
+            prev_r = reflections_by_agent_step.get((aid, st_r))
+            if prev_r is None or depth >= int(prev_r.get("depth") or 1):
+                reflections_by_agent_step[(aid, st_r)] = flash_obj
+            if depth >= 2 or kind == "focal_insight":
+                deep_reflections_total += 1
+                if len(seen_reflection_hs) < 40 and (aid, st_r) not in seen_reflection_hs:
+                    seen_reflection_hs.add((aid, st_r))
+                    r_ms, clamped_r = _resolve_sim_ms_in_range(rf.get("sim_time"), st_r)
+                    ag_name = agents_by_id[aid].get("full_name") or f"Agent #{aid}"
+                    g1_g4_hotspots.append(
+                        {
+                            "seq": -10_000 - len(g1_g4_hotspots),
+                            "kind": "REFLECTION",
+                            "label": f"Phản tư #{aid} {ag_name}: {flash_obj['text'][:64]}",
+                            "agent_id": aid,
+                            "step_index": clamped_r,
+                            "sim_epoch_ms": r_ms,
+                        }
+                    )
+
+        for ln in _safe_read_bounded_lines(ag_dir / "state" / "attention_events.jsonl", 256 * 1024):
+            try:
+                att = json.loads(ln)
+            except ValueError:
+                continue
+            if not isinstance(att, dict) or not att.get("attention_narrowed"):
+                continue
+            st_a = _clamp_step(att.get("step") or 1)
+            attention_by_agent_step[(aid, st_a)] = True
+            if len(seen_disruption_hs) < 40 and (aid, st_a) not in seen_disruption_hs:
+                seen_disruption_hs.add((aid, st_a))
+                a_ms, clamped_a = _resolve_sim_ms_in_range(att.get("sim_time"), st_a)
+                g1_g4_hotspots.append(
+                    {
+                        "seq": -20_000 - len(g1_g4_hotspots),
+                        "kind": "DISRUPTION",
+                        "label": f"Co hẹp chú ý #{aid}: lược bỏ {int(att.get('dropped_low_priority_count') or 0)} tín hiệu phụ",
+                        "agent_id": aid,
+                        "step_index": clamped_a,
+                        "sim_epoch_ms": a_ms,
+                    }
+                )
+
+        for ln in _safe_read_bounded_lines(ag_dir / "state" / "routine_disruptions.jsonl", 256 * 1024):
+            try:
+                dis = json.loads(ln)
+            except ValueError:
+                continue
+            if not isinstance(dis, dict) or not dis.get("disrupted"):
+                continue
+            st_d = _clamp_step(dis.get("step") or 1)
+            reason = _truncate_text(dis.get("reason_vi") or dis.get("trigger") or "Gián đoạn lịch trình", 180)
+            disruption_by_agent_step[(aid, st_d)] = reason
+            if len(seen_disruption_hs) < 40 and (aid, st_d) not in seen_disruption_hs:
+                seen_disruption_hs.add((aid, st_d))
+                d_ms, clamped_d = _resolve_sim_ms_in_range(dis.get("sim_time"), st_d)
+                g1_g4_hotspots.append(
+                    {
+                        "seq": -20_000 - len(g1_g4_hotspots),
+                        "kind": "DISRUPTION",
+                        "label": f"Gián đoạn lịch trình #{aid}: {reason[:64]}",
+                        "agent_id": aid,
+                        "step_index": clamped_d,
+                        "sim_epoch_ms": d_ms,
+                    }
+                )
+
+    # 3. Whisper interventions (clamp to sim time range!)
+    whispers_raw: list[dict[str, Any]] = []
+    try:
+        from agentsociety2.society.whisper import list_whisper_events
+
+        whispers_raw = list_whisper_events(run_dir)
+    except Exception:
+        whispers_raw = []
+
+    whisper_by_agent_step: dict[tuple[int, int], dict[str, Any]] = {}
+    synthetic_seq = max(1000, int(next_seq_start))
+    for w in whispers_raw:
+        if not isinstance(w, dict) or w.get("agent_id") is None:
+            continue
+        aid = int(w["agent_id"])
+        w_ms, w_step = _resolve_sim_ms_in_range(w.get("sim_time"), w.get("step_count") or 1)
+        thought_clean = _truncate_text(w.get("thought"), 240)
+        w_obj = {
+            "whisper_id": str(w.get("whisper_id") or ""),
+            "thought": thought_clean,
+            "branch_label": str(w.get("branch_label") or "") or None,
+            "poignancy": float(w.get("poignancy") or 0.85),
+            "step_count": w_step,
+        }
+        whisper_by_agent_step[(aid, w_step)] = w_obj
+        if w_step + 1 <= max_step_no and (aid, w_step + 1) not in whisper_by_agent_step:
+            whisper_by_agent_step[(aid, w_step + 1)] = w_obj
+
+        synthetic_seq += 1
+        ag_meta = agents_by_id.get(aid, {})
+        ag_name = str(ag_meta.get("full_name") or f"Agent #{aid}")
+        g1_g4_cues.append(
+            {
+                "seq": synthetic_seq,
+                "stream": "WHISPER",
+                "action": "whisper_intervention",
+                "agent_id": aid,
+                "agent_name": ag_name,
+                "recipient_id": None,
+                "recipient_name": None,
+                "zone_key": ag_meta.get("home_zone"),
+                "ok": True,
+                "summary": f"Thì thầm nội tâm: {thought_clean[:160]}",
+                "url": None,
+                "error_code": None,
+                "ticket_id": None,
+                "incident_id": None,
+                "screenshot_url": None,
+                "screenshot_status": None,
+                "sim_epoch_ms": w_ms,
+            }
+        )
+        g1_g4_hotspots.append(
+            {
+                "seq": synthetic_seq,
+                "kind": "WHISPER",
+                "label": f"Thì thầm (#{aid} {ag_name}): {thought_clean[:64]}",
+                "agent_id": aid,
+                "step_index": w_step,
+                "sim_epoch_ms": w_ms,
+            }
+        )
+
+    # 4. Pre-computed scientific_audit_g3.json (ONLY read if already exists; never compute lazily here)
+    audit_obj = _safe_read_json(run_dir / "scientific_audit_g3.json")
+    say_do_by_agent_step: dict[tuple[int, int], dict[str, Any]] = {}
+    say_do_gap_count = 0
+    distortion_score: float | None = None
+    distortion_critical_count: int | None = None
+    say_do_adherence_rate: float | None = None
+    calibration_label = "UNVERIFIED_EXPLORATORY"
+    calibration_disclaimer = "Khám phá kịch bản – chưa hiệu chỉnh dữ liệu thật"
+
+    if isinstance(audit_obj, dict) and audit_obj:
+        calibration_label = str(audit_obj.get("calibration_label") or calibration_label)
+        calibration_disclaimer = str(audit_obj.get("calibration_disclaimer") or calibration_disclaimer)
+        da = audit_obj.get("distortion_audit") if isinstance(audit_obj.get("distortion_audit"), dict) else {}
+        if da:
+            if da.get("overall_distortion_score") is not None:
+                distortion_score = float(da["overall_distortion_score"])
+            if da.get("critical_count") is not None:
+                distortion_critical_count = int(da["critical_count"])
+        dmr = audit_obj.get("dual_model_routing") if isinstance(audit_obj.get("dual_model_routing"), dict) else {}
+        if dmr:
+            if default_spans == 0 and dmr.get("default_spans") is not None:
+                default_spans = int(dmr["default_spans"])
+            if behavior_spans == 0 and dmr.get("behavior_spans") is not None:
+                behavior_spans = int(dmr["behavior_spans"])
+            m_by_role = dmr.get("models_by_role") if isinstance(dmr.get("models_by_role"), dict) else {}
+            if not cpu_models_set and isinstance(m_by_role.get("default"), dict):
+                cpu_models_set.update(str(k) for k in m_by_role["default"].keys() if k)
+            if not gpu_models_set and isinstance(m_by_role.get("behavior"), dict):
+                gpu_models_set.update(str(k) for k in m_by_role["behavior"].keys() if k)
+
+        sd = audit_obj.get("say_do_gap") if isinstance(audit_obj.get("say_do_gap"), dict) else {}
+        if sd:
+            if sd.get("behavioral_adherence_rate") is not None:
+                say_do_adherence_rate = float(sd["behavioral_adherence_rate"])
+            for pair in (sd.get("pairs") or []):
+                if not isinstance(pair, dict) or pair.get("agent_id") is None:
+                    continue
+                status_val = str(pair.get("status") or "").upper()
+                if status_val not in {"CONTEXTUAL_FRICTION", "EMPTY_PROMISE"}:
+                    continue
+                say_do_gap_count += 1
+                aid_p = int(pair["agent_id"])
+                sd_raw_step = int(pair.get("revealed_step") or pair.get("stated_step") or 1)
+                sd_ms, sd_step = _resolve_sim_ms_in_range(
+                    pair.get("revealed_sim_time") or pair.get("stated_sim_time"),
+                    sd_raw_step,
+                )
+                flag_obj = {
+                    "pair_id": str(pair.get("pair_id") or ""),
+                    "status": status_val,
+                    "stated_text": _clean_human_snippet(pair.get("stated_text"), 180),
+                    "revealed_summary": _clean_human_snippet(pair.get("revealed_summary"), 180),
+                }
+                say_do_by_agent_step[(aid_p, sd_step)] = flag_obj
+                if say_do_gap_count <= 40:
+                    g1_g4_hotspots.append(
+                        {
+                            "seq": -30_000 - len(g1_g4_hotspots),
+                            "kind": "SAY_DO_GAP",
+                            "label": f"Lệch Nói–Làm ({status_val}) #{aid_p}: {flag_obj['stated_text'][:60]}",
+                            "agent_id": aid_p,
+                            "step_index": sd_step,
+                            "sim_epoch_ms": sd_ms,
+                        }
+                    )
+
+    # Also read LLM_STATS.json to ensure CPU/GPU models appear even if trace spans are minimal
+    llm_stats = _safe_read_json(run_dir / "LLM_STATS.json")
+    if isinstance(llm_stats, dict) and not cpu_models_set and not gpu_models_set:
+        by_model = llm_stats.get("by_model") if isinstance(llm_stats.get("by_model"), dict) else {}
+        for m_name in by_model:
+            if m_name:
+                cpu_models_set.add(str(m_name))
+
+    # 5. Enrich every tick's agent snapshots with G1-G4 fields
+    for tk in ticks:
+        st_idx = int(tk.get("step_index") or 1)
+        tk_agents = tk.get("agents") if isinstance(tk.get("agents"), dict) else {}
+        for aid_str, st_dict in tk_agents.items():
+            try:
+                aid = int(aid_str)
+            except ValueError:
+                continue
+            pulse = pulses_by_agent_step.get((aid, st_idx))
+            l2_snap = l2_by_agent_step.get((aid, st_idx)) or l2_latest_by_agent.get(aid) or {}
+            eps_list = episodes_by_agent_step.get((aid, st_idx)) or []
+            ref_flash = reflections_by_agent_step.get((aid, st_idx))
+            wsp_flash = whisper_by_agent_step.get((aid, st_idx))
+            sd_flag = say_do_by_agent_step.get((aid, st_idx))
+            tr_role, tr_model = trace_role_by_step.get((aid, st_idx), (None, ""))
+            tr_thought = trace_thought_by_step.get((aid, st_idx), "")
+
+            recalled = (
+                pulse.get("recalled_memories")
+                if isinstance(pulse, dict) and isinstance(pulse.get("recalled_memories"), list) and pulse.get("recalled_memories")
+                else eps_list
+            )
+            att_narrowed = bool(
+                (pulse.get("attention_narrowed") if isinstance(pulse, dict) else False)
+                or attention_by_agent_step.get((aid, st_idx), False)
+            )
+            dis_reason = str(
+                (pulse.get("routine_disruption_reason") if isinstance(pulse, dict) else "")
+                or disruption_by_agent_step.get((aid, st_idx), "")
+            )
+            routine_disrupted = bool(
+                (pulse.get("routine_disrupted") if isinstance(pulse, dict) else False)
+                or dis_reason
+            )
+
+            stance_txt = _clean_human_snippet(pulse.get("behavioral_stance"), 220) if isinstance(pulse, dict) else ""
+            inner_thought = ""
+            thought_source: str | None = None
+            if stance_txt:
+                inner_thought = stance_txt
+                thought_source = "gpu_stance"
+            elif wsp_flash and wsp_flash.get("thought"):
+                inner_thought = str(wsp_flash["thought"])
+                thought_source = "whisper"
+            elif ref_flash and ref_flash.get("text"):
+                inner_thought = str(ref_flash["text"])
+                thought_source = "reflection"
+            elif tr_thought:
+                inner_thought = tr_thought
+                thought_source = "react"
+            elif eps_list and eps_list[0].get("text"):
+                inner_thought = str(eps_list[0]["text"])
+                thought_source = "episode"
+
+            active_role = (
+                str(pulse.get("llm_role") or "")
+                if isinstance(pulse, dict) and pulse.get("llm_role")
+                else (tr_role or None)
+            )
+            active_model = (
+                str(pulse.get("llm_model") or "")
+                if isinstance(pulse, dict) and pulse.get("llm_model")
+                else (tr_model or None)
+            )
+
+            st_dict["inner_thought"] = inner_thought or None
+            st_dict["thought_source"] = thought_source
+            st_dict["active_llm_role"] = active_role or None
+            st_dict["active_llm_model"] = active_model or None
+            st_dict["attention_narrowed"] = att_narrowed
+            st_dict["routine_disrupted"] = routine_disrupted
+            st_dict["routine_disruption_reason"] = dis_reason or None
+            st_dict["reflection_flash"] = ref_flash
+            st_dict["whisper_flash"] = wsp_flash
+            st_dict["say_do_flag"] = sd_flag
+            st_dict["l2_currently"] = l2_snap.get("currently") or None
+            st_dict["l2_concerns"] = l2_snap.get("concerns") or []
+            st_dict["recalled_memories"] = recalled or []
+
+    scientific_truth: dict[str, Any] = {
+        "calibration_label": calibration_label,
+        "calibration_disclaimer": calibration_disclaimer,
+        "dual_model_active": bool(behavior_spans > 0 or gpu_models_set),
+        "cpu_models": sorted(cpu_models_set),
+        "gpu_models": sorted(gpu_models_set),
+        "default_spans": default_spans,
+        "behavior_spans": behavior_spans,
+        "distortion_score": distortion_score,
+        "distortion_critical_count": distortion_critical_count,
+        "say_do_adherence_rate": say_do_adherence_rate,
+        "say_do_gap_count": say_do_gap_count,
+        "whispers_count": len(whispers_raw),
+        "reflections_deep_count": deep_reflections_total,
+    }
+    return g1_g4_cues, g1_g4_hotspots, scientific_truth
 
 
 def build_run_playback(
@@ -1120,16 +1678,41 @@ def build_run_playback(
                         "seq": seq,
                         "kind": "WEB_ERROR" if (stream == "WEB" and not cue["ok"]) else stream,
                         "label": cue["summary"][:80],
+                        "agent_id": aid,
+                        "step_index": None,
                         "sim_epoch_ms": sim_ms,
                     }
                 )
 
+        max_raw_seq = max((int(c.get("seq") or 0) for c in all_cues), default=0)
+        g1_g4_cues, g1_g4_hotspots, scientific_truth = _collect_g1_g4_mind_telemetry(
+            run_dir=resolved_dir,
+            agents_by_id=agents_by_id,
+            ticks=ticks,
+            start_ms=start_ms,
+            end_ms=end_ms,
+            next_seq_start=max_raw_seq + 1000,
+        )
+        all_cues.extend(g1_g4_cues)
+        hotspots.extend(g1_g4_hotspots)
+
         # Smart Pacing (FND-09)
         _assign_smart_pacing(ticks=ticks, movements=movement_segments, cues=all_cues)
-        for idx, h in enumerate(hotspots):
-            # Match hotspot paced time from all_cues by seq
-            matching = next((c for c in all_cues if c["seq"] == h["seq"]), None)
-            h["paced_epoch_ms"] = matching["paced_epoch_ms"] if matching else h["sim_epoch_ms"]
+        cues_by_seq = {int(c["seq"]): c for c in all_cues if c.get("seq") is not None}
+        ticks_by_idx = {int(tk.get("step_index") or 0): tk for tk in ticks}
+        for h in hotspots:
+            matching = cues_by_seq.get(int(h["seq"])) if h.get("seq") is not None else None
+            if matching and matching.get("paced_epoch_ms") is not None:
+                h["paced_epoch_ms"] = int(matching["paced_epoch_ms"])
+            elif h.get("step_index") and int(h["step_index"]) in ticks_by_idx:
+                tk_h = ticks_by_idx[int(h["step_index"])]
+                h["paced_epoch_ms"] = int(tk_h["t_ms"]) + min(
+                    max(0, int(tk_h["duration_ms"] * 0.25)),
+                    max(0, int(tk_h["duration_ms"] - 1_000)),
+                )
+            else:
+                h["paced_epoch_ms"] = max(start_ms, min(end_ms, int(h["sim_epoch_ms"])))
+        hotspots.sort(key=lambda h: (int(h.get("sim_epoch_ms") or 0), str(h.get("kind") or "")))
 
         raw_active = _merge_active_intervals(movement_segments, all_cues, use_paced=False)
         paced_active = _merge_active_intervals(movement_segments, all_cues, use_paced=True)
@@ -1154,6 +1737,7 @@ def build_run_playback(
                 "end_ms": end_ms,
                 "web_app_enabled": web_app_enabled,
                 "web_app_name": web_app_name,
+                "scientific_truth": scientific_truth,
                 "stats": {
                     "total_ticks": len(ticks),
                     "total_movements": len(movement_segments),

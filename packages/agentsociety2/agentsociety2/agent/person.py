@@ -16,6 +16,14 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from agentsociety2.agent.base import AgentBase, ReactToolResult
+from agentsociety2.agent.epistemic_map import PersonalEpistemicMap
+from agentsociety2.agent.identity import (
+    ensure_identity_workspace_state,
+    load_identity_l2,
+    parse_identity_spec,
+    render_iss_block,
+    revise_identity,
+)
 from agentsociety2.agent.memory_runtime import (
     MemoryRuntimeConfig,
     PersonMemoryRuntime,
@@ -62,15 +70,33 @@ _WEB_ACTION_TOKENS = (
     "press_web_key",
     "dismiss_web_overlay",
     "go_back_web",
+    "webappbrowserenv",
+    "screen_digest",
+    "text_not_found",
+    "still_overlay",
+    "error-404",
+    "không tìm thấy mục",
+    "https://",
+    "http://",
 )
-_EXTERNAL_CHANNEL_TOKENS = (
+_EXTERNAL_CHANNEL_TOOL_TOKENS = (
     "ask_atlas_support",
     "call_external_channel",
     "list_external_channels",
     "read_external_feed",
+    "observe_atlas_support",
+    "rate_support_answer",
+    "get_recent_support_qa",
+    "call_channel",
+)
+_EXTERNAL_CHANNEL_PROSE_TOKENS = (
     "evidence_atlas",
     "cskh thần nông",
     "cskh than nong",
+    "cskh",
+    "ask_support",
+    "hỗ trợ kỹ thuật",
+    "kênh hỗ trợ",
 )
 _SOCIAL_CHAT_TOKENS = (
     "talk_to_nearby",
@@ -129,19 +155,26 @@ def classify_cognitive_action(
 
     haystack = act
     if isinstance(args, dict):
-        instr = str(
-            args.get("instruction")
-            or args.get("tool")
-            or args.get("action")
-            or args.get("query")
-            or ""
-        ).lower()
-        if instr:
-            haystack = f"{act} {instr}"
+        parts = [
+            str(args.get(key) or "")
+            for key in ("instruction", "module_name", "tool", "action", "query", "observation")
+            if args.get(key)
+        ]
+        ctx_val = args.get("ctx")
+        if ctx_val:
+            try:
+                parts.append(json.dumps(ctx_val, ensure_ascii=False))
+            except TypeError:
+                parts.append(str(ctx_val))
+        joined = " ".join(p for p in parts if p).lower()
+        if joined:
+            haystack = f"{act} {joined}"
 
+    if any(tok in haystack for tok in _EXTERNAL_CHANNEL_TOOL_TOKENS):
+        return "external_channel"
     if any(tok in haystack for tok in _WEB_ACTION_TOKENS):
         return "web_action"
-    if any(tok in haystack for tok in _EXTERNAL_CHANNEL_TOKENS):
+    if any(tok in haystack for tok in _EXTERNAL_CHANNEL_PROSE_TOKENS):
         return "external_channel"
     if any(tok in haystack for tok in _SOCIAL_CHAT_TOKENS):
         return "social_chat"
@@ -242,6 +275,31 @@ Minimal config example:
         self._require_pre_action_thought = bool(
             cfg.get("require_pre_action_thought", False)
         )
+        self._enable_g2_memory = bool(cfg.get("enable_g2_memory", True))
+        self._enable_iss_l2 = bool(cfg.get("enable_iss_l2", True))
+        self._enable_epistemic_map = bool(cfg.get("enable_epistemic_map", True))
+        self._enable_3d_retrieval = bool(cfg.get("enable_3d_retrieval", True)) and self._enable_g2_memory
+        self._enable_reflection = bool(cfg.get("enable_reflection", True)) and self._enable_g2_memory
+        self._enable_contradiction_supersession = (
+            bool(cfg.get("enable_contradiction_supersession", True)) and self._enable_reflection
+        )
+        self._enable_dual_model_behavior = bool(
+            cfg.get("enable_dual_model_behavior", True)
+        )
+        if getattr(self, "_dual_model_router", None) is not None:
+            self._dual_model_router.enable_dual_model_behavior = (
+                self._enable_dual_model_behavior
+            )
+        self._reflection_importance_threshold = max(
+            0.8, float(cfg.get("reflection_importance_threshold", 2.4) or 2.4)
+        )
+        self._step_recalled_memories: list[dict[str, Any]] = []
+        self._step_active_reflections: list[dict[str, Any]] = []
+        self._step_retrieval_mode: str = "substring"
+        self._step_tool_outcomes: list[dict[str, Any]] = []
+        self._step_behavioral_stance: str = ""
+        self._step_behavioral_role: str | None = None
+        self._step_behavioral_model: str | None = None
 
     # ==================== restore override ====================
 
@@ -282,6 +340,46 @@ Minimal config example:
                 except OSError:
                     pass
         self._build_memory_runtime()
+        self._ensure_g1_workspace_state()
+
+    def _get_identity_spec(self):
+        if not getattr(self, "_enable_iss_l2", True):
+            return None
+        prof = getattr(self, "_profile", None)
+        if not isinstance(prof, dict):
+            return None
+        return parse_identity_spec(prof.get("identity_spec"))
+
+    def _ensure_g1_workspace_state(self, *, sim_date: str = "") -> None:
+        """Khởi tạo state G1 (``identity_l2.json`` & ``epistemic_map.json``) nếu profile có cấu hình."""
+        ws_root = getattr(self, "_workspace_root", None)
+        if ws_root is None:
+            return
+        prof = getattr(self, "_profile", None)
+        if not isinstance(prof, dict):
+            return
+        spec = self._get_identity_spec()
+        if spec is not None:
+            try:
+                ensure_identity_workspace_state(ws_root, spec, sim_date=sim_date)
+            except Exception:
+                logger.debug("Agent %s: ensure_identity_workspace_state failed", self.id, exc_info=True)
+        if not getattr(self, "_enable_epistemic_map", True):
+            return
+        raw_spec = parse_identity_spec(prof.get("identity_spec"))
+        seed_ep = prof.get("initial_epistemic_map") or (
+            raw_spec.initial_epistemic_seed if raw_spec is not None else None
+        )
+        if isinstance(seed_ep, dict) or raw_spec is not None:
+            try:
+                if PersonalEpistemicMap.load(ws_root) is None:
+                    emap = PersonalEpistemicMap.from_seed(
+                        seed_ep if isinstance(seed_ep, dict) else None,
+                        home_zone=str(prof.get("home_zone") or ""),
+                    )
+                    emap.save(ws_root)
+            except Exception:
+                logger.debug("Agent %s: ensure epistemic_map failed", self.id, exc_info=True)
 
     def _build_memory_runtime(self) -> None:
         """构建绑定到本 agent 的 ``PersonMemoryRuntime`` 。"""
@@ -318,6 +416,15 @@ Minimal config example:
                         ),
                     ),
                     max_memory_chars=self._memory_context_max_chars,
+                ),
+                enable_g2_memory=getattr(self, "_enable_g2_memory", True),
+                enable_3d_retrieval=getattr(self, "_enable_3d_retrieval", True),
+                enable_reflection=getattr(self, "_enable_reflection", True),
+                enable_contradiction_supersession=getattr(
+                    self, "_enable_contradiction_supersession", True
+                ),
+                reflection_importance_threshold=float(
+                    getattr(self, "_reflection_importance_threshold", 2.4) or 2.4
                 ),
             ),
             get_model_name=lambda: self._model_name,
@@ -374,12 +481,58 @@ Minimal config example:
         self,
         *,
         tick: int | None,
-        t: datetime | None,
+        t: Any | None,
     ) -> dict[str, Any]:
         """Prompt 的 ``<agent>`` 视图;世界文本留在单独的 ``<world>`` 块中。"""
         data = super().build_prompt_agent_view(tick=tick, t=t)
         data.pop("world_description", None)
+        ws_root = getattr(self, "_workspace_root", None)
+        spec = self._get_identity_spec()
+        if isinstance(data.get("profile"), dict):
+            prof_copy = dict(data["profile"])
+            prof_copy.pop("identity_spec", None)
+            prof_copy.pop("initial_epistemic_map", None)
+            data["profile"] = prof_copy
+        if spec is not None:
+            l2_live = load_identity_l2(ws_root) if ws_root is not None else None
+            data["identity_iss"] = render_iss_block(spec, l2_override=l2_live)
+        if ws_root is not None and getattr(self, "_enable_epistemic_map", True):
+            emap = PersonalEpistemicMap.load(ws_root)
+            if emap is not None:
+                data["epistemic_map"] = emap.render_epistemic_summary()
         return data
+
+    def _record_epistemic_experience(
+        self,
+        action: str,
+        args: dict[str, Any],
+        obs_text: str,
+        *,
+        ok: bool,
+    ) -> None:
+        if not getattr(self, "_enable_epistemic_map", True):
+            return
+        ws_root = getattr(self, "_workspace_root", None)
+        if ws_root is None or action != "ask_env":
+            return
+        emap = PersonalEpistemicMap.load(ws_root)
+        if emap is None:
+            return
+        sim_time_str = (
+            self._current_time.isoformat()
+            if isinstance(getattr(self, "_current_time", None), datetime)
+            else ""
+        )
+        changed = emap.record_experience_from_tool_outcome(
+            action,
+            args,
+            obs_text,
+            ok=ok,
+            step_count=int(getattr(self, "_step_count", 0) or 0),
+            sim_time=sim_time_str,
+        )
+        if changed:
+            emap.save(ws_root)
 
     # ==================== TODO helpers ====================
     # The generic TODO helpers (_todo_store, _ensure_todo_state,
@@ -403,7 +556,237 @@ Minimal config example:
         store = self._ensure_memory_store()
         if store is None:
             return {}
-        return self._memory_runtime.build_context()
+        return self._memory_runtime.build_context(
+            recalled_memories=getattr(self, "_step_recalled_memories", None) or None,
+            active_reflections=getattr(self, "_step_active_reflections", None) or None,
+        )
+
+    def _build_step_query_hint(
+        self,
+        initial_obs: list[dict[str, Any]],
+        t: datetime | None,
+    ) -> str:
+        parts: list[str] = []
+        for item in initial_obs:
+            if not isinstance(item, dict):
+                continue
+            raw_obs = str(item.get("observation") or "").strip()
+            if not raw_obs:
+                continue
+            if raw_obs.startswith("{"):
+                try:
+                    parsed = json.loads(raw_obs)
+                except ValueError:
+                    parsed = None
+                if isinstance(parsed, dict):
+                    inbox = parsed.get("observe_urban_inbox")
+                    if isinstance(inbox, dict):
+                        msgs = inbox.get("unread_messages") or []
+                        for m in msgs[:3]:
+                            if isinstance(m, dict):
+                                parts.append(str(m.get("content") or m.get("title") or "")[:140])
+                        bc = inbox.get("building_context")
+                        if isinstance(bc, dict) and bc.get("scenario_brief"):
+                            parts.append(str(bc["scenario_brief"])[:160])
+                        incs = inbox.get("open_incidents") or []
+                        for inc in incs[:2]:
+                            if isinstance(inc, dict) and inc.get("title"):
+                                parts.append(str(inc["title"])[:120])
+            else:
+                parts.append(raw_obs[:160])
+        ws_root = getattr(self, "_workspace_root", None)
+        if ws_root is not None and getattr(self, "_enable_iss_l2", True):
+            l2 = load_identity_l2(ws_root)
+            if l2 is not None and l2.active_concerns:
+                parts.extend(str(c)[:100] for c in l2.active_concerns[:2])
+        if self._enable_todo_list:
+            t_ctx = self._build_todo_context(t) or {}
+            for td in (t_ctx.get("due_now") or [])[:2]:
+                if isinstance(td, dict) and td.get("title"):
+                    parts.append(str(td["title"])[:100])
+        return " | ".join(p.strip() for p in parts if p and p.strip())[:600]
+
+    async def _prepare_step_memory_recall(
+        self,
+        *,
+        query_hint: str,
+        sim_time: datetime | None,
+        readonly: bool,
+    ) -> None:
+        self._step_recalled_memories = []
+        self._step_active_reflections = []
+        if not self._enable_memory or not getattr(self, "_enable_g2_memory", True):
+            self._step_retrieval_mode = "substring"
+            return
+        self._ensure_memory_store()
+        recalled, active_refs, mode = await self._memory_runtime.retrieve_for_context(
+            query_hint,
+            sim_time=sim_time,
+            readonly=readonly,
+        )
+        # Gate G4 (INV-H07): Surface recent whisper_intervention inner thoughts organically
+        store = self._ensure_memory_store()
+        if store is not None:
+            try:
+                all_eps = store.iter_episodes()
+                existing_ids = {str(m.get("id") or "") for m in recalled if isinstance(m, dict)}
+                whispers = [
+                    ep
+                    for ep in reversed(all_eps)
+                    if isinstance(ep, dict) and str(ep.get("source") or "") == "whisper_intervention"
+                ][:2]
+                for wp in whispers:
+                    wid = str(wp.get("id") or "")
+                    if wid not in existing_ids:
+                        recalled.insert(0, wp)
+                        existing_ids.add(wid)
+            except Exception:
+                pass
+        self._step_recalled_memories = recalled
+        self._step_active_reflections = active_refs
+        self._step_retrieval_mode = mode
+
+    async def _synthesize_behavioral_stance(
+        self,
+        initial_obs: list[dict[str, Any]],
+        t: datetime,
+    ) -> str:
+        """Tuyến GPU Hành vi (``behavior``) tổng hợp thế đứng chủ quan trước khi CPU gọi tool."""
+        router = getattr(self, "_dual_model_router", None)
+        if (
+            not getattr(self, "_enable_dual_model_behavior", True)
+            or router is None
+            or not router.is_behavior_active
+        ):
+            return ""
+        from agentsociety2.agent.dual_model_router import (
+            build_behavioral_realism_system_directive,
+        )
+
+        prof = self.get_profile()
+        spec_raw = prof.get("identity_spec") if isinstance(prof, dict) else None
+        hs = self._read_human_state_dict()
+        directive = build_behavioral_realism_system_directive(prof, spec_raw, hs)
+
+        obs_snippets: list[str] = []
+        for o in initial_obs[:4]:
+            if isinstance(o, dict) and o.get("observation"):
+                obs_snippets.append(
+                    f"[{o.get('action') or 'obs'}] {str(o.get('observation'))[:240]}"
+                )
+        mem_snippets = [
+            f"- {str(m.get('text') or '')[:180]}"
+            for m in (self._step_recalled_memories or [])[:4]
+            if isinstance(m, dict) and m.get("text")
+        ]
+        user_msg = (
+            f"Thời điểm: {t.isoformat()}\n"
+            f"Bối cảnh quan sát:\n{chr(10).join(obs_snippets) or '(Chưa có quan sát mới)'}\n"
+            f"Ký ức / Ý nghĩ gần đây:\n{chr(10).join(mem_snippets) or '(Không có)'}\n\n"
+            "Hãy viết 1-2 câu tự nhủ ở ngôi thứ nhất (giọng điệu thật của nhân vật): "
+            "cảm xúc hiện tại, mức kiên nhẫn, và ý định hành động hoặc từ chối/phản biện ngay bước này. "
+            "Không dùng JSON hay tên công cụ."
+        )
+        try:
+            resp, _target = await router.acompletion(
+                task_type="subjective_stance",
+                messages=[
+                    {"role": "system", "content": directive},
+                    {"role": "user", "content": user_msg},
+                ],
+                trace_span_fn=self.trace_span,
+                record_usage_fn=self._record_llm_usage,
+                max_tokens=160,
+                stream=False,
+            )
+            self._step_behavioral_role = "behavior"
+            self._step_behavioral_model = str(
+                getattr(_target, "model_name", None)
+                or getattr(_target, "model", None)
+                or ""
+            ).strip() or None
+            choices = getattr(resp, "choices", None) or []
+            msg = getattr(choices[0], "message", None) if choices else None
+            stance = " ".join(str(getattr(msg, "content", "") or "").strip().split())
+            return stance[:500]
+        except Exception as exc:
+            logger.debug("Agent %s: GPU subjective stance synthesis skipped: %s", self.id, exc)
+            return ""
+
+    def _append_mind_pulse(
+        self,
+        *,
+        t: datetime,
+        attention_narrowed: bool,
+        routine_disrupted: bool,
+        routine_disruption_reason: str,
+    ) -> None:
+        """Ghi nhẹ nhật ký xung nhịp nhận thức theo bước ra ``state/mind_pulses.jsonl`` (0 extra tokens)."""
+        ws_root = getattr(self, "_workspace_root", None)
+        if ws_root is None:
+            return
+        try:
+            pulse_path = Path(ws_root) / "state" / "mind_pulses.jsonl"
+            pulse_path.parent.mkdir(parents=True, exist_ok=True)
+            router = getattr(self, "_dual_model_router", None)
+            default_model = getattr(self, "_model_name", None) or ""
+            llm_role = self._step_behavioral_role or (
+                "behavior"
+                if (
+                    self._step_behavioral_stance
+                    and router is not None
+                    and getattr(router, "is_behavior_active", False)
+                )
+                else "default"
+            )
+            llm_model = self._step_behavioral_model or (
+                str(getattr(router, "behavior_model", "") or "")
+                if llm_role == "behavior" and router is not None
+                else str(default_model)
+            )
+            recalled_compact: list[dict[str, Any]] = []
+            for m in (self._step_recalled_memories or [])[:4]:
+                if not isinstance(m, dict):
+                    continue
+                recalled_compact.append(
+                    {
+                        "id": str(m.get("id") or ""),
+                        "type": str(m.get("type") or "observation"),
+                        "source": str(m.get("source") or ""),
+                        "importance": m.get("importance"),
+                        "score": m.get("retrieval_score") or m.get("score"),
+                        "text": str(m.get("text") or "")[:180],
+                    }
+                )
+            ref_compact: list[dict[str, Any]] = []
+            for rf in (self._step_active_reflections or [])[:3]:
+                if not isinstance(rf, dict):
+                    continue
+                ref_compact.append(
+                    {
+                        "id": str(rf.get("id") or ""),
+                        "depth": int(rf.get("depth") or 1),
+                        "kind": str(rf.get("kind") or ""),
+                        "text": str(rf.get("text") or "")[:180],
+                    }
+                )
+            rec = {
+                "step": int(self._step_count),
+                "sim_time": t.isoformat(),
+                "behavioral_stance": str(self._step_behavioral_stance or "")[:400],
+                "llm_role": llm_role,
+                "llm_model": llm_model,
+                "retrieval_mode": str(self._step_retrieval_mode or "substring"),
+                "attention_narrowed": bool(attention_narrowed),
+                "routine_disrupted": bool(routine_disrupted),
+                "routine_disruption_reason": str(routine_disruption_reason or "")[:200],
+                "recalled_memories": recalled_compact,
+                "recalled_reflections": ref_compact,
+            }
+            with pulse_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        except Exception as exc:
+            logger.debug("Agent %s: _append_mind_pulse skipped: %s", self.id, exc)
 
     # ==================== Person-specific react tool dispatch ====================
 
@@ -415,17 +798,7 @@ Minimal config example:
         readonly: bool = False,
         allow_env_tools: bool = True,
     ) -> ReactToolResult:
-        """分发 person 专属前缀,其余动作委托给基类。
-
-        这里处理的 person 专属前缀:
-
-        - ``memory_*`` → ``_dispatch_memory_tool`` (person 记忆运行时)。
-        - ``todo_*`` → :meth:`dispatch_todo_tool` (继承自
-          :class:`AgentBase`;通用 TODO 存储 + 参数归一化)。
-
-        其余所有动作(workspace / skill / ``ask_env``)委托给
-        ``await super().dispatch_react_tool(action, args, readonly=readonly)`` 。
-        """
+        """分发 person 专属前缀,其余动作委托给基类。"""
         with self.trace_span(
             "cognitive.action",
             attributes={
@@ -444,13 +817,67 @@ Minimal config example:
                         {"action": action, "readonly": True},
                     )
                 elif action.startswith("memory_"):
-                    res = self._dispatch_memory_tool(action, args)
+                    ok, observation, data = await self._memory_runtime.dispatch_tool_async(
+                        action, args, sim_time=getattr(self, "_current_time", None)
+                    )
+                    res = ReactToolResult(ok, observation, data)
                 elif action.startswith("todo_"):
                     res = self.dispatch_todo_tool(action, args)
                 else:
                     res = await super().dispatch_react_tool(
                         action, args, readonly=readonly, allow_env_tools=allow_env_tools
                     )
+                    if action == "ask_env":
+                        obs_str = str(res.observation or "")
+                        if hasattr(self, "_step_tool_outcomes"):
+                            from agentsociety2.agent.epistemic_map import _extract_web_routes
+
+                            parsed_obs: dict[str, Any] | None = None
+                            raw_obs_strip = obs_str.strip()
+                            if raw_obs_strip.startswith("{"):
+                                try:
+                                    cand_obs = json.loads(raw_obs_strip)
+                                    if isinstance(cand_obs, dict):
+                                        parsed_obs = cand_obs
+                                except ValueError:
+                                    parsed_obs = None
+                            instr_txt = str(args.get("instruction") or "") if isinstance(args, dict) else ""
+                            extracted_routes = _extract_web_routes(
+                                f"{instr_txt}\n{obs_str}" if instr_txt else obs_str,
+                                parsed_obs,
+                            )
+                            obs_preview = (
+                                (obs_str[:2000] + "\n...\n" + obs_str[-2000:])
+                                if len(obs_str) > 4000
+                                else obs_str
+                            )
+                            fam = classify_cognitive_action(action, args)
+                            if fam == "finish_or_other":
+                                fam = classify_cognitive_action(
+                                    action,
+                                    {
+                                        **(args if isinstance(args, dict) else {}),
+                                        "observation": (obs_str[:800] + "\n" + obs_str[-800:]) if len(obs_str) > 1600 else obs_str,
+                                    },
+                                )
+                            if fam != "finish_or_other":
+                                cog_span.attributes["cognitive.action_family"] = fam
+                            self._step_tool_outcomes.append(
+                                {
+                                    "action": action,
+                                    "action_family": fam,
+                                    "args": dict(args) if isinstance(args, dict) else {},
+                                    "observation": obs_preview,
+                                    "extracted_routes": extracted_routes,
+                                    "ok": bool(res.ok),
+                                }
+                            )
+                        try:
+                            self._record_epistemic_experience(
+                                action, args, obs_str, ok=bool(res.ok)
+                            )
+                        except Exception:
+                            logger.debug("Agent %s: epistemic update failed", self.id, exc_info=True)
             except Exception as exc:
                 res = ReactToolResult(False, str(exc), {"error": str(exc)})
             cog_span.attributes["cognitive.ok"] = bool(res.ok)
@@ -653,6 +1080,11 @@ Minimal config example:
         ) as span:
             self._ensure_todo_state()
             self._ensure_memory_store()
+            self._ensure_g1_workspace_state(
+                sim_date=self._current_time.date().isoformat()
+                if isinstance(getattr(self, "_current_time", None), datetime)
+                else ""
+            )
             discovered = (
                 self.discover_skill_sources(self._env) if self._env is not None else {}
             )
@@ -757,8 +1189,7 @@ Minimal config example:
             return {**data, "life_state": norm_ls}
         return None
 
-    def _read_human_state_observation(self) -> str | None:
-        """Read dynamic engine-rendered ``state/human_state.json`` placed after base_rules (INV-V3-03)."""
+    def _read_human_state_dict(self) -> dict[str, Any] | None:
         if self._workspace_root is None:
             return None
         hs_path = self._workspace_root / "state" / "human_state.json"
@@ -766,18 +1197,124 @@ Minimal config example:
             return None
         try:
             data = json.loads(hs_path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else None
         except Exception:
             return None
+
+    def _read_human_state_observation(self) -> str | None:
+        """Read dynamic engine-rendered ``state/human_state.json`` placed after base_rules (INV-V3-03)."""
+        data = self._read_human_state_dict()
         if isinstance(data, dict):
             txt = str(data.get("rendered_text") or "").strip()
             return txt or None
         return None
+
+    def _evaluate_and_record_soft_disruption(self, t: datetime) -> str | None:
+        ws_root = getattr(self, "_workspace_root", None)
+        if ws_root is None:
+            return None
+        spec = self._get_identity_spec()
+        if spec is None:
+            return None
+        routine_path = ws_root / "state" / "routine.json"
+        routine_data: Any = None
+        if routine_path.is_file():
+            try:
+                routine_data = json.loads(routine_path.read_text(encoding="utf-8"))
+            except Exception:
+                routine_data = None
+        if not isinstance(routine_data, list) or not routine_data:
+            routine_data = self._profile.get("compiled_routine") if isinstance(self._profile, dict) else None
+        if not isinstance(routine_data, list) or not routine_data:
+            return None
+        try:
+            from agentsociety2.backend.services.urban_sim.routine_compiler import (
+                evaluate_soft_routine_disruption,
+                resolve_active_routine_slot,
+            )
+
+            slot = resolve_active_routine_slot(routine_data, t)
+            hs = self._read_human_state_dict()
+            l2 = load_identity_l2(ws_root) or spec.l2
+            res = evaluate_soft_routine_disruption(
+                slot,
+                hs,
+                stress_threshold=spec.l1.friction_thresholds.stress_abandon_threshold,
+                fatigue_threshold=spec.l1.friction_thresholds.fatigue_disruption_threshold,
+                active_concerns=l2.active_concerns,
+                seed=int(self._config.get("run_seed") or 0),
+                agent_id=int(self.id),
+            )
+            if not res.get("disrupted"):
+                return None
+            disruption_rec = {
+                "step": int(self._step_count),
+                "sim_time": t.isoformat(),
+                **res,
+            }
+            disrupt_path = ws_root / "state" / "routine_disruptions.jsonl"
+            disrupt_path.parent.mkdir(parents=True, exist_ok=True)
+            with disrupt_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(disruption_rec, ensure_ascii=False) + "\n")
+            return str(res.get("reason_vi") or "")
+        except Exception:
+            logger.debug("Agent %s: soft routine disruption check failed", self.id, exc_info=True)
+            return None
+
+    async def _maybe_revise_identity_on_day_rollover(self, t: datetime) -> dict[str, Any] | None:
+        ws_root = getattr(self, "_workspace_root", None)
+        if ws_root is None or not isinstance(t, datetime):
+            return None
+        spec = self._get_identity_spec()
+        if spec is None:
+            return None
+        new_sim_date = t.date().isoformat()
+        cur_l2 = ensure_identity_workspace_state(ws_root, spec, sim_date=new_sim_date)
+        if not cur_l2.sim_date or cur_l2.sim_date == new_sim_date:
+            return None
+        store = self._ensure_memory_store()
+        episodes = store.iter_episodes() if store is not None else []
+        if not episodes:
+            return None
+        memory_md = store.read_memory_md(max_chars=1600) if store is not None else ""
+        hs = self._read_human_state_dict()
+        with self.trace_span(
+            "cognitive.identity_revise",
+            attributes={
+                "operation.type": "cognitive",
+                "agent.id": self.id,
+                "identity.prev_sim_date": cur_l2.sim_date,
+                "identity.new_sim_date": new_sim_date,
+            },
+        ) as rev_span:
+            entry = await revise_identity(
+                workspace_root=ws_root,
+                spec=spec,
+                new_sim_date=new_sim_date,
+                episodes=episodes,
+                memory_md=memory_md,
+                human_state=hs,
+                dispatch_llm=(lambda **kw: self._dispatcher.call(**kw)) if self._dispatcher else None,
+                model_name=self._model_name,
+            )
+            if entry is not None:
+                rev_span.attributes.update(
+                    {
+                        "identity.day_index": int(entry.get("day_index") or 1),
+                        "identity.hallucination_guard_passed": bool(
+                            entry.get("hallucination_guard_passed")
+                        ),
+                        "identity.evidence_count": len(entry.get("evidence_step_refs") or []),
+                    }
+                )
+            return entry
 
     async def step(self, tick: int, t: datetime) -> str:
         """运行一个模拟 step。"""
         await self._ensure_initialized()
         self._step_count += 1
         self._current_time = t
+        self._ensure_g1_workspace_state(sim_date=t.date().isoformat())
 
         with self.trace_span(
             "agent.step",
@@ -788,6 +1325,7 @@ Minimal config example:
                 "input.summary": {"time": t.isoformat(), "tick": tick},
             },
         ) as span:
+            await self._maybe_revise_identity_on_day_rollover(t)
             blocked_life = self._read_blocked_life_state()
             if blocked_life is not None:
                 ls = str(blocked_life.get("life_state") or "HOSPITALIZED")
@@ -950,6 +1488,12 @@ Minimal config example:
                             parent_span_id=_env_span.span_id if _env_span else None,
                         )
                         obs_text = str(observation or "")
+                        try:
+                            self._record_epistemic_experience(
+                                "ask_env", {"instruction": "<observe>"}, obs_text, ok=True
+                            )
+                        except Exception:
+                            pass
                         obs_span.attributes.update(
                             {
                                 "result.ok": True,
@@ -978,16 +1522,180 @@ Minimal config example:
                     }
                 )
 
+            self._step_tool_outcomes = []
+            self._step_recalled_memories = []
+            self._step_active_reflections = []
+            self._step_retrieval_mode = "substring"
+            self._step_behavioral_stance = ""
+            self._step_behavioral_role = None
+            self._step_behavioral_model = None
+
+            disruption_note = self._evaluate_and_record_soft_disruption(t)
+            _step_disruption_reason = disruption_note[:200] if disruption_note else ""
+            _step_attention_narrowed = False
+            if disruption_note:
+                initial_obs.append(
+                    {
+                        "turn": 0,
+                        "action": "soft_routine_disruption",
+                        "ok": True,
+                        "observation": disruption_note,
+                    }
+                )
+
+            if self._enable_g2_memory:
+                from agentsociety2.agent.memory_retrieval import BoundedPerceptionFilter
+
+                hs_dict = self._read_human_state_dict()
+                with self.trace_span(
+                    "cognitive.attention",
+                    attributes={
+                        "operation.type": "cognitive",
+                        "agent.id": self.id,
+                    },
+                ) as att_span:
+                    initial_obs, att_meta = BoundedPerceptionFilter.apply_bounded_attention(
+                        initial_obs,
+                        hs_dict,
+                        workspace_root=getattr(self, "_workspace_root", None),
+                        step_count=int(self._step_count),
+                        sim_time=t.isoformat(),
+                    )
+                    _step_attention_narrowed = bool(att_meta.get("attention_narrowed"))
+                    att_span.attributes.update(
+                        {
+                            "attention.narrowed": _step_attention_narrowed,
+                            "attention.dropped_count": int(
+                                att_meta.get("dropped_low_priority_count") or 0
+                            ),
+                        }
+                    )
+                query_hint = self._build_step_query_hint(initial_obs, t)
+                await self._prepare_step_memory_recall(
+                    query_hint=query_hint,
+                    sim_time=t,
+                    readonly=False,
+                )
+
+            self._step_behavioral_stance = await self._synthesize_behavioral_stance(
+                initial_obs, t
+            )
+            if self._step_behavioral_stance:
+                initial_obs.append(
+                    {
+                        "turn": 0,
+                        "action": "behavioral_stance",
+                        "ok": True,
+                        "observation": self._step_behavioral_stance,
+                    }
+                )
+            self._append_mind_pulse(
+                t=t,
+                attention_narrowed=_step_attention_narrowed,
+                routine_disrupted=bool(disruption_note),
+                routine_disruption_reason=_step_disruption_reason,
+            )
+
             result = await self.run_react_loop(
                 tick=tick, t=t, observations=initial_obs, skill_hooks=skill_hooks
             )
             post_hooks = await self.run_lifecycle_hooks("post_step", tick=tick, t=t)
+            finish_mems = self._last_finish_memories
+            if self._enable_g2_memory and finish_mems:
+                from agentsociety2.agent.memory_retrieval import BoundedPerceptionFilter
+
+                finish_mems = BoundedPerceptionFilter.modulate_episode_importance(
+                    finish_mems, self._read_human_state_dict()
+                )
             memory_episodes = await self._memory_runtime.after_step(
                 tick=tick,
                 t=t,
                 step_count=self._step_count,
-                finish_memories=self._last_finish_memories,
+                finish_memories=finish_mems,
             )
+            created_reflections_count = 0
+            if (
+                self._enable_g2_memory
+                and getattr(self, "_enable_reflection", True)
+                and self._enable_memory
+                and self._workspace_root is not None
+            ):
+                from agentsociety2.agent.reflection import HierarchicalReflectionEngine
+
+                store = self._ensure_memory_store()
+                all_eps = store.iter_episodes() if store is not None else []
+                obs_texts = [
+                    str(o.get("observation") or "")
+                    for o in initial_obs
+                    if isinstance(o, dict) and o.get("action") == "observe"
+                ]
+                with self.trace_span(
+                    "cognitive.reflection",
+                    attributes={"operation.type": "cognitive", "agent.id": self.id},
+                ) as ref_span:
+                    ref_engine = HierarchicalReflectionEngine(
+                        self._workspace_root,
+                        agent_id=self.id,
+                        importance_threshold=self._reflection_importance_threshold,
+                        max_memory_chars=self._memory_context_max_chars,
+                        allow_supersession=getattr(
+                            self, "_enable_contradiction_supersession", True
+                        ),
+                    )
+                    router = getattr(self, "_dual_model_router", None)
+                    ref_target = (
+                        router.resolve("reflection")
+                        if (
+                            router is not None
+                            and getattr(self, "_enable_dual_model_behavior", True)
+                        )
+                        else None
+                    )
+                    if ref_target is not None and ref_target.role == "behavior" and router is not None:
+                        async def _dispatch_ref(**kw: Any) -> Any:
+                            kw_clean = dict(kw)
+                            kw_clean.pop("model", None)
+                            resp, _ = await router.acompletion(
+                                task_type="reflection",
+                                trace_span_fn=self.trace_span,
+                                record_usage_fn=self._record_llm_usage,
+                                **kw_clean,
+                            )
+                            return resp
+
+                        ref_dispatch = _dispatch_ref
+                        ref_model = ref_target.model_name
+                    else:
+                        ref_dispatch = (
+                            (lambda **kw: self._dispatcher.call(**kw))
+                            if self._dispatcher
+                            else None
+                        )
+                        ref_model = self._model_name
+                    ref_span.attributes["llm_role"] = (
+                        ref_target.role if ref_target is not None else "default"
+                    )
+                    new_refs = await ref_engine.after_step_reflect(
+                        all_episodes=all_eps,
+                        new_episodes=memory_episodes,
+                        tool_outcomes=list(self._step_tool_outcomes),
+                        observe_texts=obs_texts,
+                        sim_time=t.isoformat(),
+                        step_index=int(self._step_count),
+                        dispatch_llm=ref_dispatch,
+                        model_name=ref_model,
+                    )
+                    created_reflections_count = len(new_refs)
+                    all_refs_now = ref_engine.store.load_nodes()
+                    ref_span.attributes.update(
+                        {
+                            "reflection.created_count": created_reflections_count,
+                            "reflection.total_count": len(all_refs_now),
+                            "reflection.max_depth": max(
+                                (int(r.depth) for r in all_refs_now), default=0
+                            ),
+                        }
+                    )
             span.attributes.update(
                 {
                     "step.count": self._step_count,
@@ -995,6 +1703,8 @@ Minimal config example:
                     "skill.pre_hook_count": len(pre_hooks),
                     "skill.post_hook_count": len(post_hooks),
                     "memory.episode_count": len(memory_episodes),
+                    "memory.retrieval_mode": getattr(self, "_step_retrieval_mode", "substring"),
+                    "reflection.created_count": created_reflections_count,
                     **self._memory_runtime.telemetry_summary(),
                     "output.summary": {"result": result},
                 }
@@ -1043,14 +1753,73 @@ Minimal config example:
                     return answer_text
                 self._refresh_visible_skills()
                 self.persist_agent_json(tick=None, t=now)
-                answer_text = await self.run_react_loop(
-                    tick=0,
-                    t=now,
-                    observations=[],
-                    question=message,
-                    readonly=readonly,
-                    allow_env_tools=allow_env_tools,
-                )
+                if self._enable_g2_memory:
+                    await self._prepare_step_memory_recall(
+                        query_hint=message,
+                        sim_time=now,
+                        readonly=True,
+                    )
+                else:
+                    self._step_recalled_memories = []
+                    self._step_active_reflections = []
+                router = getattr(self, "_dual_model_router", None)
+                answer_text = ""
+                if (
+                    not allow_env_tools
+                    and getattr(self, "_enable_dual_model_behavior", True)
+                    and router is not None
+                    and router.is_behavior_active
+                ):
+                    from agentsociety2.agent.dual_model_router import (
+                        build_behavioral_realism_system_directive,
+                    )
+
+                    prof = self.get_profile()
+                    spec_raw = prof.get("identity_spec") if isinstance(prof, dict) else None
+                    hs = self._read_human_state_dict()
+                    directive = build_behavioral_realism_system_directive(prof, spec_raw, hs)
+                    mem_ctx = self._build_memory_context() if self._enable_memory else {}
+                    sys_prompt = (
+                        f"Bạn đang nhập vai nhân vật thật (id={self.id}, name={self._name or 'Cư dân/Nhân sự'}).\n"
+                        f"Hồ sơ tóm tắt: {json.dumps({k: v for k, v in (prof or {}).items() if k not in {'identity_spec', 'initial_epistemic_map', 'compiled_routine'}}, ensure_ascii=False)[:1200]}\n"
+                        f"Ký ức liên quan: {json.dumps(mem_ctx, ensure_ascii=False)[:1400]}\n"
+                        f"{directive}\n"
+                        "Trả lời trung thực theo đúng góc nhìn, quyền lợi và trạng thái tâm lý của nhân vật. Nếu đề bài yêu cầu JSON hoặc một mã lựa chọn cụ thể thì giữ đúng định dạng."
+                    )
+                    try:
+                        resp, target = await router.acompletion(
+                            task_type="questionnaire",
+                            messages=[
+                                {"role": "system", "content": sys_prompt},
+                                {"role": "user", "content": message},
+                            ],
+                            trace_span_fn=self.trace_span,
+                            record_usage_fn=self._record_llm_usage,
+                            stream=False,
+                        )
+                        choices = getattr(resp, "choices", None) or []
+                        msg_obj = getattr(choices[0], "message", None) if choices else None
+                        answer_text = str(getattr(msg_obj, "content", "") or "").strip()
+                        if answer_text:
+                            span.attributes["llm_role"] = target.role
+                            span.attributes["llm.role"] = target.role
+                    except Exception as beh_exc:
+                        logger.debug(
+                            "Agent %s: behavior ask fallback to CPU loop: %s",
+                            self.id,
+                            beh_exc,
+                        )
+                        answer_text = ""
+
+                if not answer_text:
+                    answer_text = await self.run_react_loop(
+                        tick=0,
+                        t=now,
+                        observations=[],
+                        question=message,
+                        readonly=readonly,
+                        allow_env_tools=allow_env_tools,
+                    )
             except Exception as exc:
                 span.attributes["error.message"] = str(exc)[:300]
                 raise

@@ -93,6 +93,9 @@ class MemoryRuntimeConfig:
     :param context_max_chars: MEMORY.md 提示上下文的字符预算。
     :param recent_limit: 纳入提示上下文的最近 episode 数量。
     :param consolidation: 程序化的合并触发配置。
+    :param enable_g2_memory: Bật trí nhớ 3 chiều & phản tư phân tầng Gate G2.
+    :param reflection_importance_threshold: Ngưỡng tích lũy độ quan trọng cho Focal Reflection.
+    :param recall_top_k: Số lượng ký ức gợi nhớ theo ngữ cảnh đưa vào ``<memory_context>``.
     """
 
     enabled: bool = True
@@ -101,6 +104,12 @@ class MemoryRuntimeConfig:
     consolidation: MemoryConsolidationConfig = field(
         default_factory=MemoryConsolidationConfig
     )
+    enable_g2_memory: bool = True
+    enable_3d_retrieval: bool = True
+    enable_reflection: bool = True
+    enable_contradiction_supersession: bool = True
+    reflection_importance_threshold: float = 2.4
+    recall_top_k: int = 5
 
 
 class PersonMemoryRuntime:
@@ -189,7 +198,7 @@ class PersonMemoryRuntime:
         """
         return self._store if self.enabled else None
 
-    def telemetry_summary(self) -> dict[str, int]:
+    def telemetry_summary(self) -> dict[str, Any]:
         """返回只读记忆遥测摘要(不修改提示词上下文,供 agent.step span 附着)。"""
         store = self.store
         if store is None:
@@ -197,15 +206,32 @@ class PersonMemoryRuntime:
                 "memory.md_chars": 0,
                 "memory.episodes_total": 0,
                 "memory.recent_limit": int(self.config.recent_limit),
+                "memory.reflections_total": 0,
+                "memory.max_reflection_depth": 0,
             }
         md_text = store.read_memory_md(max_chars=self.config.context_max_chars)
+        ref_count = 0
+        max_depth = 0
+        if self.config.enable_g2_memory and self.config.enable_reflection:
+            from agentsociety2.agent.reflection import ReflectionStore
+
+            nodes = ReflectionStore(store.root).load_nodes()
+            ref_count = len(nodes)
+            max_depth = max((int(n.depth) for n in nodes), default=0)
         return {
             "memory.md_chars": len(md_text),
             "memory.episodes_total": len(store.iter_episodes()),
             "memory.recent_limit": int(self.config.recent_limit),
+            "memory.reflections_total": ref_count,
+            "memory.max_reflection_depth": max_depth,
         }
 
-    def build_context(self) -> dict[str, Any]:
+    def build_context(
+        self,
+        *,
+        recalled_memories: list[dict[str, Any]] | None = None,
+        active_reflections: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
         """从 MEMORY.md 与最近的 episodes 构建紧凑的提示上下文。
 
         :returns: 可直接进入提示的记忆上下文字典。
@@ -213,7 +239,7 @@ class PersonMemoryRuntime:
         store = self.store
         if store is None:
             return {}
-        return {
+        ctx: dict[str, Any] = {
             "memory_md": store.read_memory_md(max_chars=self.config.context_max_chars),
             "recent_episodes": store.recent(limit=self.config.recent_limit)
             if self.config.recent_limit > 0
@@ -223,6 +249,159 @@ class PersonMemoryRuntime:
                 "episodes": "memory/episodes.jsonl",
             },
         }
+        if recalled_memories:
+            ctx["recalled_memories"] = recalled_memories
+        if active_reflections and self.config.enable_reflection:
+            ctx["active_reflections"] = active_reflections
+        if self.config.enable_g2_memory and (
+            recalled_memories or (active_reflections and self.config.enable_reflection)
+        ):
+            ctx["recall_usage_guidance"] = (
+                "TRƯỚC KHI nhắn hỏi lại CSKH/kênh hỗ trợ hoặc bấm mò trên giao diện Web, hãy kiểm tra "
+                "active_reflections và recalled_memories: (1) CHỈ gọi navigate_web_path với đúng đường dẫn URL "
+                "bắt đầu bằng '/' ĐÃ ĐƯỢC XÁC MINH NGUYÊN VĂN trong active_reflections hoặc mastered_web_routes — "
+                "TUYỆT ĐỐI KHÔNG tự đoán/ghép đường dẫn URL mới (sẽ gặp lỗi 404 hoặc nhầm màn hình); "
+                "(2) Nếu bài học CSKH chỉ ghi tên menu tiếng Việt mà chưa có URL '/', hãy mở rộng thanh menu "
+                "hoặc dùng ô tìm nhanh thay vì bấm mù click_web_text khi menu thu gọn; "
+                "(3) Áp dụng ngay bài học đã nhớ, KHÔNG hỏi lặp lại CSKH câu hỏi đã được hướng dẫn ở phiên trước."
+            )
+        return ctx
+
+    async def retrieve_for_context(
+        self,
+        query_hint: str,
+        *,
+        sim_time: datetime | None = None,
+        limit: int | None = None,
+        readonly: bool = False,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
+        """Gợi nhớ ký ức 3 chiều & bài học phản tư theo ngữ cảnh bước hiện tại."""
+        store = self.store
+        if store is None or not self.config.enable_g2_memory:
+            return [], [], "substring"
+        from agentsociety2.agent.reflection import ReflectionStore
+
+        k = max(1, int(limit or self.config.recall_top_k or 5))
+        episodes = store.iter_episodes()
+        rstore = ReflectionStore(store.root)
+        active_refs = rstore.active_nodes() if self.config.enable_reflection else []
+        recalled_compact: list[dict[str, Any]] = []
+        mode = "lexical_bm25_fallback"
+
+        if not self.config.enable_3d_retrieval:
+            mode = "substring"
+            if query_hint.strip() and episodes:
+                sub_items = store.search(query_hint, limit=k)
+                for rec in sub_items[:k]:
+                    recalled_compact.append(
+                        {
+                            "id": str(rec.get("id") or ""),
+                            "source_kind": "episode",
+                            "step_index": int(rec.get("step_index") or rec.get("step_count") or 0),
+                            "type": str(rec.get("type") or "observation"),
+                            "target_entity": str(rec.get("target_entity") or ""),
+                            "depth": 0,
+                            "text": str(rec.get("text") or "")[:360],
+                        }
+                    )
+        elif query_hint.strip() and (episodes or active_refs):
+            recent_ids = {
+                str(e.get("id") or "")
+                for e in episodes[-self.config.recent_limit :]
+            } if self.config.recent_limit > 0 else set()
+            items, mode = await store.asearch_3d(
+                query_hint,
+                sim_time=sim_time,
+                limit=k + self.config.recent_limit,
+                include_reflections=bool(self.config.enable_reflection),
+                update_last_accessed=not readonly,
+            )
+            for rec in items:
+                rid = str(rec.get("id") or "")
+                meta = rec.get("_retrieval") or {}
+                src_kind = str(meta.get("source_kind") or "episode")
+                # Ưu tiên ký ức đã trôi khỏi recent window hoặc các reflection/bài học
+                if src_kind == "episode" and rid in recent_ids and len(episodes) > self.config.recent_limit:
+                    continue
+                recalled_compact.append(
+                    {
+                        "id": rid,
+                        "source_kind": src_kind,
+                        "step_index": int(rec.get("step_index") or rec.get("step_count") or 0),
+                        "type": str(rec.get("type") or rec.get("kind") or "observation"),
+                        "target_entity": str(rec.get("target_entity") or ""),
+                        "depth": int(meta.get("depth") or rec.get("depth") or 0),
+                        "text": str(rec.get("text") or "")[:360],
+                    }
+                )
+                if len(recalled_compact) >= k:
+                    break
+
+        active_refs_sorted = sorted(
+            active_refs,
+            key=lambda n: (
+                -int(n.kind == "post_tool_lesson"),
+                -int(str(n.target_entity or "").startswith("route:") and n.target_entity != "route:/home"),
+                -int(n.depth >= 2),
+                -float(n.importance),
+                -int(n.step_index),
+            ),
+        )
+        ref_compact = [
+            {
+                "id": n.id,
+                "kind": n.kind,
+                "depth": n.depth,
+                "target_entity": n.target_entity,
+                "evidence_steps": n.evidence_steps,
+                "text": n.text[:480],
+            }
+            for n in active_refs_sorted[:6]
+        ]
+        return recalled_compact, ref_compact, mode
+
+    async def dispatch_tool_async(
+        self,
+        action: str,
+        args: dict[str, Any],
+        *,
+        sim_time: datetime | None = None,
+    ) -> tuple[bool, str, dict[str, Any]]:
+        """Phiên bản bất đồng bộ của ``dispatch_tool`` hỗ trợ Hybrid 3D retrieval cho ``memory_search``."""
+        store = self.store
+        if store is None:
+            return (
+                False,
+                "memory feature is disabled",
+                {"error": "memory feature is disabled"},
+            )
+        if action == "memory_search" and self.config.enable_g2_memory and self.config.enable_3d_retrieval:
+            query_str = str(args.get("query") or "")
+            limit = int(args.get("limit") or 20)
+            items, mode = await store.asearch_3d(
+                query_str,
+                sim_time=sim_time,
+                limit=limit,
+                include_reflections=bool(self.config.enable_reflection),
+                update_last_accessed=True,
+            )
+            with self._span(
+                "memory.retrieve",
+                **{
+                    "operation.type": "memory",
+                    "memory.tool": action,
+                    "memory.retrieval_mode": mode,
+                    "memory.query_len": len(query_str),
+                    "memory.hit_count": len(items),
+                },
+            ):
+                data = {"episodes": items, "retrieval_mode": mode}
+                return (
+                    True,
+                    json.dumps(data, ensure_ascii=False, indent=2, default=str),
+                    data,
+                )
+        return self.dispatch_tool(action, args)
 
     def dispatch_tool(
         self, action: str, args: dict[str, Any]

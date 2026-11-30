@@ -1500,6 +1500,86 @@ class AgentSociety:
         """
         return await self._get_helper().intervene(instruction)
 
+    async def whisper(
+        self,
+        thought: str,
+        target_agent_ids: list[int] | None = None,
+        *,
+        poignancy: float = 0.85,
+        branch_label: str | None = None,
+    ) -> dict[str, Any]:
+        """Gieo suy nghĩ nội tâm phản thực tế vào tác tử (``WhisperStep`` — Gate G4)."""
+        from agentsociety2.society.whisper import (
+            WhisperDispatchSummary,
+            apply_whisper_to_agent_workspace,
+        )
+
+        ids = (
+            [int(i) for i in target_agent_ids]
+            if target_agent_ids is not None
+            else list(self._agent_ids)
+        )
+        known = set(self._agent_ids)
+        missing = [i for i in ids if i not in known]
+        if missing:
+            raise ValueError(f"Unknown target_agent_ids: {missing}")
+
+        records = [
+            apply_whisper_to_agent_workspace(
+                self._workspace_root,
+                aid,
+                thought,
+                poignancy=poignancy,
+                sim_time=self._t,
+                tick=int(self._step_count),
+                step_count=int(self._step_count),
+                branch_label=branch_label,
+            )
+            for aid in ids
+        ]
+        summary = WhisperDispatchSummary(
+            thought=thought,
+            poignancy=poignancy,
+            branch_label=branch_label,
+            target_agent_ids=ids,
+            records=records,
+        )
+        return summary.model_dump(mode="json")
+
+    async def interview(
+        self,
+        agent_id: int,
+        questions: list[str] | str,
+        *,
+        readonly: bool = True,
+        top_k_memories: int = 30,
+    ) -> Any:
+        """Phỏng vấn chỉ đọc 0-byte mutation trên một tác tử (``INV-H07``)."""
+        from agentsociety2.config.config import is_behavior_llm_configured
+        from agentsociety2.society.interview import interview_agent_readonly
+
+        proxy = await self._resolve_service_proxy()
+        beh_client = getattr(proxy.llm, "behavior", None)
+        def_client = getattr(proxy.llm, "default", None)
+        if beh_client is not None and is_behavior_llm_configured():
+            client = beh_client
+            role = "behavior"
+        else:
+            client = def_client
+            role = "default"
+        return await interview_agent_readonly(
+            self._workspace_root,
+            int(agent_id),
+            questions,
+            readonly=readonly,
+            top_k_memories=top_k_memories,
+            llm_client=client,
+            model_name=getattr(client, "model_name", None) if client is not None else None,
+            llm_role=role,
+            sim_time=self._t,
+            verify_zero_mutation=True,
+        )
+
     async def run_questionnaire(
         self,
         questionnaire: Questionnaire,

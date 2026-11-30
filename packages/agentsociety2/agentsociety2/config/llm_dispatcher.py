@@ -472,10 +472,33 @@ def _build_router(
     ``num_retries=0``: 调度器自身的重试循环(限流退避 + 有界尝试)才是权威;
     关闭 litellm 内部重试,使总尝试次数可预测。
     """
+    import litellm
     from litellm import Router
 
     if api_type not in {"openai", "anthropic"}:
         raise ValueError("LLM api_type must be openai or anthropic")
+    if api_type == "openai":
+        clean_m = str(model or "").strip()
+        tail_m = clean_m.rsplit("/", 1)[-1]
+        if (
+            clean_m
+            and "astra" not in tail_m.lower()
+            and clean_m not in litellm.model_cost
+            and f"openai/{clean_m}" not in litellm.model_cost
+            and tail_m not in litellm.model_cost
+        ):
+            try:
+                litellm.register_model(
+                    {
+                        clean_m: {
+                            "supports_none_reasoning_effort": True,
+                            "litellm_provider": "openai",
+                            "mode": "chat",
+                        }
+                    }
+                )
+            except Exception:
+                pass
     if api_type == "anthropic":
         # LiteLLM appends /v1/messages. Both a gateway root and its /v1 base
         # are accepted in the configuration page.
@@ -1099,6 +1122,21 @@ class LLMClient:
                 sem.record_latency(latency_ms, is_error=overloaded)
                 last_error = e
                 last_error_was_rate_limit = overloaded
+                if (
+                    ("UnsupportedParamsError" in type(e).__name__ or "unsupportedparams" in str(e).lower())
+                    and "temperature" in str(e).lower()
+                    and "temperature" in request_kwargs
+                    and attempt < max_retries
+                ):
+                    request_kwargs.pop("temperature", None)
+                    logger.warning(
+                        "Model '%s' via LLMClient(%s) rejected custom temperature (%s); "
+                        "retrying immediately without temperature.",
+                        effective_model,
+                        self.model_type,
+                        e,
+                    )
+                    continue
                 if is_context_limit_error(e):
                     # Deterministic failure: retrying re-sends the same
                     # oversized prompt (the most expensive request in the

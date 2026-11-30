@@ -21,6 +21,72 @@ _GENERATED_CONTEXT_FILES = {
 }
 
 
+def _discover_run_dir_for_bundle(workspace: Path, run_dir: Path | None = None) -> Path | None:
+    if run_dir is not None:
+        cand = Path(run_dir).resolve()
+        if (cand / "urban_events.jsonl").is_file() or (cand / "agents").is_dir() or (cand / "game_report.json").is_file():
+            return cand
+    for cand in (workspace, workspace / "run", workspace.parent):
+        if (cand / "urban_events.jsonl").is_file() or (cand / "agents").is_dir() or (cand / "game_report.json").is_file():
+            return cand
+    runs_sub = workspace / "runs"
+    if runs_sub.is_dir():
+        for sub in sorted(runs_sub.iterdir(), reverse=True):
+            if sub.is_dir() and (
+                (sub / "urban_events.jsonl").is_file() or (sub / "agents").is_dir() or (sub / "game_report.json").is_file()
+            ):
+                return sub
+    return None
+
+
+def _write_scientific_audit_bundle_files(
+    pres: Path,
+    run_dir: Path | None,
+) -> tuple[Path | None, Path | None]:
+    if run_dir is None:
+        return None, None
+    import html as _html
+    import json as _json
+
+    from agentsociety2.evaluation.distortion_audit import CALIBRATION_UNVERIFIED, audit_run_distortions
+    from agentsociety2.evaluation.say_do_gap import SayDoGapAuditor
+
+    dist = audit_run_distortions(run_dir)
+    say_do = SayDoGapAuditor().audit_run(run_dir)
+    payload = {
+        "schema_version": 1,
+        "charter_id": "AGENTSOCIETY-HUMANITY-CHARTER-V1.1",
+        "run_id": dist.run_id,
+        "calibration_label": CALIBRATION_UNVERIFIED,
+        "calibration_banner_vi": "KHÁM PHÁ — CHƯA HIỆU CHỈNH NGƯỜI THẬT (INV-H05)",
+        "distortion_audit": dist.model_dump(mode="json"),
+        "say_do_gap": say_do.model_dump(mode="json"),
+    }
+    json_path = pres / "data" / "scientific_audit_g3.json"
+    json_path.write_text(_json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    cards = "".join(
+        f"<div style='border:1px solid #e2e8f0;border-radius:8px;padding:10px;'>"
+        f"<div><b>{_html.escape(m.name_vi)}</b> · <span>{_html.escape(m.severity)}</span></div>"
+        f"<div style='font-size:18px;font-weight:700;'>{m.value:.3f}</div>"
+        f"<div style='font-size:12px;color:#475569;'>{_html.escape(m.interpretation_vi)}</div></div>"
+        for m in dist.modes
+    )
+    html_fragment = (
+        "<section class='scientific-audit-g3'>"
+        f"<div style='background:#fff7ed;border-left:4px solid #ea580c;padding:10px 12px;margin-bottom:12px;'>"
+        f"<strong>{CALIBRATION_UNVERIFIED}</strong> — Khám phá kịch bản, chưa hiệu chỉnh dữ liệu người thật (INV-H05)."
+        "</div>"
+        f"<p><strong>Distortion Scorecard:</strong> {_html.escape(dist.summary_vi)}</p>"
+        f"<div style='display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px;'>{cards}</div>"
+        f"<p style='margin-top:12px;'><strong>Say–Do Gap Matrix:</strong> {_html.escape(say_do.summary_vi)}</p>"
+        "</section>"
+    )
+    frag_path = pres / "data" / "scientific_audit_section.html"
+    frag_path.write_text(html_fragment, encoding="utf-8")
+    return json_path, frag_path
+
+
 def _rel(workspace: Path, path: Path) -> str:
     try:
         return str(path.resolve().relative_to(workspace.resolve()))
@@ -228,21 +294,57 @@ def render_report_context_md(index: EvidenceIndex) -> str:
     return "\n".join(lines)
 
 
-def write_report_bundle(workspace: Path, hypothesis_id: str) -> dict:
+def write_report_bundle(
+    workspace: Path,
+    hypothesis_id: str,
+    *,
+    run_dir: Path | None = None,
+) -> dict:
     workspace = workspace.resolve()
     pres = hypothesis_presentation_dir(workspace, hypothesis_id)
     pres.mkdir(parents=True, exist_ok=True)
     (pres / "data").mkdir(parents=True, exist_ok=True)
 
+    resolved_run_dir = _discover_run_dir_for_bundle(workspace, run_dir)
+    audit_json_path, audit_html_path = _write_scientific_audit_bundle_files(pres, resolved_run_dir)
+
     index = build_evidence_index(workspace, hypothesis_id)
+    if audit_json_path is not None:
+        _add_source(
+            index.sources,
+            workspace,
+            audit_json_path,
+            phase=AnalysisPhase.refine.value,
+            kind="summary",
+            report_section="findings",
+            label="scientific_audit_g3",
+        )
+    if audit_html_path is not None:
+        _add_source(
+            index.sources,
+            workspace,
+            audit_html_path,
+            phase=AnalysisPhase.produce.value,
+            kind="other",
+            report_section="appendix",
+            label="scientific_audit_section_html",
+        )
+
     index_path = pres / "data" / "evidence_index.json"
     index_path.write_text(
         index.model_dump_json(indent=2),
         encoding="utf-8",
     )
     context_path = pres / "data" / "report_context.md"
+    ctx_md = render_report_context_md(index)
+    if audit_json_path is not None:
+        ctx_md += (
+            "\n## Gate G3 Calibration Banner (INV-H05)\n\n"
+            "- **UNVERIFIED_EXPLORATORY**: Bao cao nay chua gan du lieu nguoi that co consent_audit; "
+            "bat buoc hien thi banner canh bao va Distortion Scorecard + Say-Do Matrix tu `scientific_audit_g3.json`.\n"
+        )
     context_path.write_text(
-        render_report_context_md(index),
+        ctx_md,
         encoding="utf-8",
     )
 
@@ -261,6 +363,8 @@ def write_report_bundle(workspace: Path, hypothesis_id: str) -> dict:
     return {
         "evidence_index": str(index_path),
         "report_context": str(context_path),
+        "scientific_audit_g3": str(audit_json_path) if audit_json_path else None,
+        "scientific_audit_section_html": str(audit_html_path) if audit_html_path else None,
         "source_count": len(index.sources),
         "section_counts": {k: len(v) for k, v in index.section_map.items()},
     }

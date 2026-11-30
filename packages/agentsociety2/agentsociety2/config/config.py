@@ -30,11 +30,13 @@ from agentsociety2.logger import get_logger, setup_litellm_logging
 __all__ = [
     "Config",
     "extract_json",
+    "get_behavior_llm_temperature",
     "get_llm_api_type",
     "get_llm_router",
     "get_llm_router_and_model",
     "get_llm_thinking",
     "get_model_name",
+    "is_behavior_llm_configured",
 ]
 
 logger = get_logger()
@@ -123,16 +125,38 @@ _THINKING_ON = {"on", "1", "true", "yes", "enable", "enabled"}
 _THINKING_OFF = {"off", "0", "false", "no", "disable", "disabled"}
 
 
+def is_behavior_llm_configured() -> bool:
+    """Return True if a dedicated GPU behavior LLM is explicitly configured via env."""
+    return bool(
+        _env_str("AGENTSOCIETY_BEHAVIOR_LLM_MODEL")
+        or _env_str("AGENTSOCIETY_BEHAVIOR_LLM_API_BASE")
+    )
+
+
+def get_behavior_llm_temperature(default: float = 0.78) -> float:
+    """Return sampling temperature for the GPU behavior lane clamped to [0.0, 1.5]."""
+    raw = _env_str("AGENTSOCIETY_BEHAVIOR_LLM_TEMPERATURE")
+    if raw is None:
+        return default
+    try:
+        val = float(raw)
+        return max(0.0, min(1.5, val))
+    except ValueError:
+        logger.warning("Ignoring AGENTSOCIETY_BEHAVIOR_LLM_TEMPERATURE=%r", raw)
+        return default
+
+
 def get_llm_api_type(role: str = "default") -> str:
     """显式选择接口协议；模型别名并不能标识所用协议。"""
     if role == "embedding":
         return "openai"
-    value = (
-        (_env_str("AGENTSOCIETY_CODER_LLM_API_TYPE") if role == "coder" else None)
-        or _env_str("AGENTSOCIETY_LLM_API_TYPE")
-        or "openai"
-    )
-    value = value.lower()
+    if role == "coder":
+        role_val = _env_str("AGENTSOCIETY_CODER_LLM_API_TYPE")
+    elif role == "behavior":
+        role_val = _env_str("AGENTSOCIETY_BEHAVIOR_LLM_API_TYPE")
+    else:
+        role_val = None
+    value = (role_val or _env_str("AGENTSOCIETY_LLM_API_TYPE") or "openai").lower()
     if value not in {"openai", "anthropic"}:
         raise ValueError("AGENTSOCIETY_*_LLM_API_TYPE must be openai or anthropic")
     return value
@@ -157,17 +181,18 @@ def get_llm_thinking(role: str = "default") -> dict[str, Any]:
     :returns: ``{"policy": "inherit"|"on"|"off", "reasoning_effort": str|None,
         "extra_body": dict|None}``。
     """
-    if role == "coder":
+    if role in {"coder", "behavior"}:
+        prefix = "AGENTSOCIETY_CODER_LLM" if role == "coder" else "AGENTSOCIETY_BEHAVIOR_LLM"
 
         def _read(suffix: str) -> str | None:
-            return _env_str(f"AGENTSOCIETY_CODER_LLM_{suffix}") or _env_str(
+            return _env_str(f"{prefix}_{suffix}") or _env_str(
                 f"AGENTSOCIETY_LLM_{suffix}"
             )
 
         def _read_json(suffix: str) -> dict[str, Any] | None:
-            coder_var = f"AGENTSOCIETY_CODER_LLM_{suffix}"
-            if _env_str(coder_var) is not None:
-                return _env_json_obj(coder_var)
+            role_var = f"{prefix}_{suffix}"
+            if _env_str(role_var) is not None:
+                return _env_json_obj(role_var)
             return _env_json_obj(f"AGENTSOCIETY_LLM_{suffix}")
 
         raw_policy = _read("THINKING")
@@ -328,6 +353,27 @@ class Config:
 
     该模型专用于代码生成、代码分析等编程相关操作。请选择针对代码理解与生成优化过的模型，例如在代码库上训练过的模型。
     """
+
+    # Behavior LLM settings (Gate G4 — Dual-Model CPU Tool-Use vs. GPU Behavioral Simulation)
+    BEHAVIOR_LLM_API_KEY: str | None = (
+        os.getenv("AGENTSOCIETY_BEHAVIOR_LLM_API_KEY") or LLM_API_KEY
+    )
+    BEHAVIOR_LLM_API_BASE: str = (
+        os.getenv("AGENTSOCIETY_BEHAVIOR_LLM_API_BASE") or LLM_API_BASE
+    )
+    BEHAVIOR_LLM_MODEL: str = os.getenv("AGENTSOCIETY_BEHAVIOR_LLM_MODEL") or ""
+    BEHAVIOR_LLM_API_TYPE: str = (
+        os.getenv("AGENTSOCIETY_BEHAVIOR_LLM_API_TYPE")
+        or os.getenv("AGENTSOCIETY_LLM_API_TYPE", "openai")
+    )
+    BEHAVIOR_LLM_TEMPERATURE: float = float(
+        os.getenv("AGENTSOCIETY_BEHAVIOR_LLM_TEMPERATURE") or "0.78"
+    )
+
+    @classmethod
+    def is_behavior_llm_configured(cls) -> bool:
+        """Trả True nếu tuyến GPU Behavior LLM đã được cấu hình tường minh."""
+        return is_behavior_llm_configured()
 
     # Embedding model settings
     # These are used for converting text into vector embeddings for semantic search and similarity.
@@ -582,19 +628,61 @@ class Config:
     """
 
     @classmethod
-    def get_router(cls, model_type: Literal["default", "coder"] = "default") -> Router:
+    def get_router(
+        cls, model_type: Literal["default", "coder", "behavior"] = "default"
+    ) -> Router:
         """获取指定用途的 LLM Router（不做全局缓存）。
 
-        :param model_type: ``default`` / ``coder`` 。
+        :param model_type: ``default`` / ``coder`` / ``behavior`` 。
         :returns: LiteLLM :class:`litellm.router.Router` 实例。
         :raises ValueError: 当所需 API key 未配置时抛出。
         """
         _initialize_litellm_logging()
 
         # Shared default-model definition (used as a fallback target below).
-        default_api_key = cls.LLM_API_KEY
-        default_api_base = cls.LLM_API_BASE
-        default_model = cls.LLM_MODEL
+        default_api_key = _env_str("AGENTSOCIETY_LLM_API_KEY") or cls.LLM_API_KEY
+        default_api_base = _env_str("AGENTSOCIETY_LLM_API_BASE") or cls.LLM_API_BASE
+        default_model = _env_str("AGENTSOCIETY_LLM_MODEL") or cls.LLM_MODEL
+
+        if model_type == "behavior":
+            if not is_behavior_llm_configured():
+                return cls.get_router("default")
+            beh_api_base, beh_api_key, beh_model = get_llm_connection("behavior")
+            if not beh_api_key:
+                raise ValueError(
+                    "API key not configured for behavior model. "
+                    "Set AGENTSOCIETY_BEHAVIOR_LLM_API_KEY or AGENTSOCIETY_LLM_API_KEY"
+                )
+            beh_api_type = get_llm_api_type("behavior")
+            model_list = [
+                {
+                    "model_name": beh_model,
+                    "litellm_params": {
+                        "model": f"{beh_api_type}/{beh_model}",
+                        "api_key": beh_api_key,
+                        "api_base": beh_api_base.rstrip("/").removesuffix("/v1")
+                        if beh_api_type == "anthropic"
+                        else beh_api_base,
+                    },
+                },
+                {
+                    "model_name": default_model,
+                    "litellm_params": {
+                        "model": f"{get_llm_api_type()}/{default_model}",
+                        "api_key": default_api_key,
+                        "api_base": default_api_base.rstrip("/").removesuffix("/v1")
+                        if get_llm_api_type() == "anthropic"
+                        else default_api_base,
+                    },
+                },
+            ]
+            fallbacks = [{beh_model: [default_model]}] if beh_model != default_model else []
+            return Router(
+                model_list=model_list,
+                fallbacks=fallbacks,
+                cache_responses=True,
+                num_retries=10,
+            )
 
         if model_type == "coder":
             # Coder model with fallback to default.
@@ -734,36 +822,49 @@ class Config:
 # Global router instances (lazy initialization)
 _default_router: Router | None = None
 _coder_router: Router | None = None
+_behavior_router: Router | None = None
 
 
 def get_llm_router(model_type: str = "default") -> Router:
     """获取（并缓存）指定用途的 LLM Router。
 
-    :param model_type: ``default`` / ``coder`` 。
+    :param model_type: ``default`` / ``coder`` / ``behavior`` 。
     :returns: LiteLLM :class:`litellm.router.Router` 实例（进程内单例缓存）。
     """
-    global _default_router, _coder_router
+    global _default_router, _coder_router, _behavior_router
 
     if model_type == "coder":
         if _coder_router is None:
             _coder_router = Config.get_router("coder")
         return _coder_router
-    else:  # default
-        if _default_router is None:
-            _default_router = Config.get_router("default")
-        return _default_router
+    if model_type == "behavior":
+        if not is_behavior_llm_configured():
+            return get_llm_router("default")
+        if _behavior_router is None:
+            _behavior_router = Config.get_router("behavior")
+        return _behavior_router
+    if _default_router is None:
+        _default_router = Config.get_router("default")
+    return _default_router
 
 
 def get_model_name(model_type: str = "default") -> str:
     """获取指定用途的模型名。
 
-    :param model_type: ``default`` / ``coder`` 。
+    :param model_type: ``default`` / ``coder`` / ``behavior`` 。
     :returns: 模型名字符串。
     """
     if model_type == "coder":
-        return Config.CODER_LLM_MODEL
-    else:  # default
-        return Config.LLM_MODEL
+        return _env_str("AGENTSOCIETY_CODER_LLM_MODEL") or Config.CODER_LLM_MODEL
+    if model_type == "behavior":
+        return (
+            _env_str("AGENTSOCIETY_BEHAVIOR_LLM_MODEL")
+            or Config.BEHAVIOR_LLM_MODEL
+            or (_env_str("AGENTSOCIETY_LLM_MODEL") or Config.LLM_MODEL)
+        )
+    if model_type == "embedding":
+        return _env_str("AGENTSOCIETY_EMBEDDING_MODEL") or Config.EMBEDDING_MODEL
+    return _env_str("AGENTSOCIETY_LLM_MODEL") or Config.LLM_MODEL
 
 
 def get_llm_connection(
@@ -771,24 +872,36 @@ def get_llm_connection(
 ) -> tuple[str, str | None, str]:
     """返回某用途 LLM 的原始连接参数 ``(base_url, api_key, model_name)`` 。
 
-    与 :func:`get_llm_router_and_model` 不同，这里不构建 Router，只返回连接参数，供 :class:`agentsociety2.config.llm_dispatcher.LLMClient` 携带跨 Ray 任务边界、在各 worker 进程内按需重建 Router。``coder``/``embedding`` 未单独配置时自动回退到 default（与 :class:`Config` 的回退语义一致）。
+    与 :func:`get_llm_router_and_model` 不同，这里不构建 Router，只返回连接参数，供 :class:`agentsociety2.config.llm_dispatcher.LLMClient` 携带跨 Ray 任务边界、在各 worker 进程内按需重建 Router。``coder``/``behavior``/``embedding`` 未单独配置时自动回退到 default（与 :class:`Config` 的回退语义一致）。
 
-    :param model_type: ``default`` / ``coder`` / ``embedding`` 。
+    :param model_type: ``default`` / ``coder`` / ``behavior`` / ``embedding`` 。
     :returns: ``(base_url, api_key, model_name)`` ；未配置的用途 ``api_key`` 可能为 ``None`` 。
     """
+    default_base = _env_str("AGENTSOCIETY_LLM_API_BASE") or Config.LLM_API_BASE
+    default_key = _env_str("AGENTSOCIETY_LLM_API_KEY") or Config.LLM_API_KEY
+    default_model = _env_str("AGENTSOCIETY_LLM_MODEL") or Config.LLM_MODEL
+
     if model_type == "coder":
         return (
-            Config.CODER_LLM_API_BASE,
-            Config.CODER_LLM_API_KEY,
-            Config.CODER_LLM_MODEL,
+            _env_str("AGENTSOCIETY_CODER_LLM_API_BASE") or default_base,
+            _env_str("AGENTSOCIETY_CODER_LLM_API_KEY") or default_key,
+            _env_str("AGENTSOCIETY_CODER_LLM_MODEL") or Config.CODER_LLM_MODEL or default_model,
+        )
+    if model_type == "behavior":
+        if not is_behavior_llm_configured():
+            return default_base, default_key, default_model
+        return (
+            _env_str("AGENTSOCIETY_BEHAVIOR_LLM_API_BASE") or default_base,
+            _env_str("AGENTSOCIETY_BEHAVIOR_LLM_API_KEY") or default_key,
+            _env_str("AGENTSOCIETY_BEHAVIOR_LLM_MODEL") or Config.BEHAVIOR_LLM_MODEL or default_model,
         )
     if model_type == "embedding":
         return (
-            Config.EMBEDDING_API_BASE,
-            Config.EMBEDDING_API_KEY,
-            Config.EMBEDDING_MODEL,
+            _env_str("AGENTSOCIETY_EMBEDDING_API_BASE") or Config.EMBEDDING_API_BASE or default_base,
+            _env_str("AGENTSOCIETY_EMBEDDING_API_KEY") or Config.EMBEDDING_API_KEY or default_key,
+            _env_str("AGENTSOCIETY_EMBEDDING_MODEL") or Config.EMBEDDING_MODEL,
         )
-    return Config.LLM_API_BASE, Config.LLM_API_KEY, Config.LLM_MODEL
+    return default_base, default_key, default_model
 
 
 def get_llm_router_and_model(model_type: str = "default") -> tuple[Router, str]:

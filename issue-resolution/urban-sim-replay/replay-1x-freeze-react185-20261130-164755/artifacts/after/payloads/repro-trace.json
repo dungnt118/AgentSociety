@@ -1,0 +1,167 @@
+{
+  "url": "http://gateway:5173/urban-sim/proj_5737687c333e/runs/urbrun_021_1b4efa/monitor?tab=replay",
+  "phase": "after",
+  "page_errors": [],
+  "console_errors": [],
+  "samples_after_slider": [
+    {
+      "t_sec": 0.5,
+      "clock": "08:10:17 · 26/11/2026",
+      "btn": "Tạm dừng"
+    },
+    {
+      "t_sec": 1.0,
+      "clock": "08:10:50 · 26/11/2026",
+      "btn": "Tạm dừng"
+    },
+    {
+      "t_sec": 1.5,
+      "clock": "08:11:19 · 26/11/2026",
+      "btn": "Tạm dừng"
+    },
+    {
+      "t_sec": 2.0,
+      "clock": "08:11:51 · 26/11/2026",
+      "btn": "Tạm dừng"
+    },
+    {
+      "t_sec": 2.5,
+      "clock": "08:12:23 · 26/11/2026",
+      "btn": "Tạm dừng"
+    },
+    {
+      "t_sec": 3.0,
+      "clock": "08:12:53 · 26/11/2026",
+      "btn": "Tạm dừng"
+    },
+    {
+      "t_sec": 3.5,
+      "clock": "08:13:23 · 26/11/2026",
+      "btn": "Tạm dừng"
+    },
+    {
+      "t_sec": 4.0,
+      "clock": "08:13:57 · 26/11/2026",
+      "btn": "Tạm dừng"
+    },
+    {
+      "t_sec": 4.5,
+      "clock": "08:14:27 · 26/11/2026",
+      "btn": "Tạm dừng"
+    },
+    {
+      "t_sec": 5.0,
+      "clock": "08:14:59 · 26/11/2026",
+      "btn": "Tạm dừng"
+    },
+    {
+      "t_sec": 5.5,
+      "clock": "08:15:29 · 26/11/2026",
+      "btn": "Tạm dừng"
+    },
+    {
+      "t_sec": 6.0,
+      "clock": "08:16:01 · 26/11/2026",
+      "btn": "Tạm dừng"
+    },
+    {
+      "t_sec": 6.5,
+      "clock": "08:16:31 · 26/11/2026",
+      "btn": "Tạm dừng"
+    },
+    {
+      "t_sec": 7.0,
+      "clock": "08:17:03 · 26/11/2026",
+      "btn": "Tạm dừng"
+    },
+    {
+      "t_sec": 7.5,
+      "clock": "08:17:35 · 26/11/2026",
+      "btn": "Tạm dừng"
+    },
+    {
+      "t_sec": 8.0,
+      "clock": "08:18:05 · 26/11/2026",
+      "btn": "Tạm dừng"
+    },
+    {
+      "t_sec": 8.5,
+      "clock": "08:18:37 · 26/11/2026",
+      "btn": "Tạm dừng"
+    },
+    {
+      "t_sec": 9.0,
+      "clock": "08:19:07 · 26/11/2026",
+      "btn": "Tạm dừng"
+    },
+    {
+      "t_sec": 9.5,
+      "clock": "08:19:39 · 26/11/2026",
+      "btn": "Tạm dừng"
+    },
+    {
+      "t_sec": 10.0,
+      "clock": "08:20:00 · 26/11/2026",
+      "btn": "Phát lại"
+    }
+  ],
+  "samples_after_replay": [
+    {
+      "t_sec": 0.5,
+      "clock": "08:00:30 · 26/11/2026",
+      "btn": "Tạm dừng"
+    },
+    {
+      "t_sec": 1.0,
+      "clock": "08:01:00 · 26/11/2026",
+      "btn": "Tạm dừng"
+    },
+    {
+      "t_sec": 1.5,
+      "clock": "08:01:32 · 26/11/2026",
+      "btn": "Tạm dừng"
+    },
+    {
+      "t_sec": 2.0,
+      "clock": "08:02:02 · 26/11/2026",
+      "btn": "Tạm dừng"
+    },
+    {
+      "t_sec": 2.5,
+      "clock": "08:02:32 · 26/11/2026",
+      "btn": "Tạm dừng"
+    },
+    {
+      "t_sec": 3.0,
+      "clock": "08:03:04 · 26/11/2026",
+      "btn": "Tạm dừng"
+    },
+    {
+      "t_sec": 3.5,
+      "clock": "08:03:34 · 26/11/2026",
+      "btn": "Tạm dừng"
+    },
+    {
+      "t_sec": 4.0,
+      "clock": "08:04:06 · 26/11/2026",
+      "btn": "Tạm dừng"
+    },
+    {
+      "t_sec": 4.5,
+      "clock": "08:04:36 · 26/11/2026",
+      "btn": "Tạm dừng"
+    },
+    {
+      "t_sec": 5.0,
+      "clock": "08:05:07 · 26/11/2026",
+      "btn": "Tạm dừng"
+    }
+  ],
+  "reached_end": true,
+  "replay_restart_ok": true,
+  "freeze_detected": false,
+  "passed": true,
+  "failure_reasons": [],
+  "selected_speed": "1x",
+  "clock_after_slider_click": "08:07:59 · 26/11/2026"
+}

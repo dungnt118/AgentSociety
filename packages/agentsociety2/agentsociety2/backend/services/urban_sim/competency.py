@@ -55,6 +55,7 @@ _EVAL_CACHE: OrderedDict[tuple[str, str, str], dict[str, Any]] = OrderedDict()
 QUIZ_PRE_ID = "bql_competency_pre"
 QUIZ_POST_ID = "bql_competency_post"
 DEBRIEF_QUESTIONNAIRE_ID = "bql_sociological_debrief"
+PRE_SHIFT_INTENTION_QUESTIONNAIRE_ID = "g3_say_do_pre_shift_intention"
 PRE_QUIZ_ID = QUIZ_PRE_ID
 POST_QUIZ_ID = QUIZ_POST_ID
 QUIZ_CHOICE_CODES = ["OPT_A", "OPT_B", "OPT_C", "OPT_D", "CHUA_BIET"]
@@ -628,6 +629,54 @@ def build_quiz_question_items(
             "skill_domain": q.skill_domain,
         }
     return items, answer_key
+
+
+def build_pre_shift_intention_questions(
+    *,
+    app_name: str = "Ứng dụng Web",
+    has_support_channel: bool = True,
+    has_web_app: bool = True,
+) -> list[dict[str, Any]]:
+    """Tạo bộ câu hỏi Khảo sát Ý định Đầu ca (trước khi hành động) để đo Say–Do Gap (Gate G3)."""
+    clean_app = str(app_name or "Ứng dụng Web").strip()
+    questions: list[dict[str, Any]] = []
+    if has_web_app:
+        if has_support_channel:
+            plan_prompt = (
+                f"Đầu ca hôm nay trên phần mềm {clean_app}, bạn dự định tự mở màn hình chuyên môn để xử lý "
+                "hay sẽ liên hệ CSKH để hỏi hướng dẫn trước? Hãy nêu rõ cam kết ngắn gọn (1-2 câu)."
+            )
+        else:
+            plan_prompt = (
+                f"Đầu ca hôm nay trên phần mềm {clean_app}, bạn dự định tự mở những màn hình chuyên môn nào "
+                "và xử lý theo trình tự ra sao? Hãy nêu rõ cam kết ngắn gọn (1-2 câu)."
+            )
+        questions.append(
+            {
+                "id": "q_webapp_plan",
+                "prompt": plan_prompt,
+                "response_type": "text",
+            }
+        )
+    else:
+        questions.append(
+            {
+                "id": "q_daily_plan",
+                "prompt": (
+                    "Đầu ca hôm nay, bạn dự định ưu tiên thực hiện những đầu việc hoặc tương tác nào trước? "
+                    "Hãy nêu rõ cam kết ngắn gọn (1-2 câu)."
+                ),
+                "response_type": "text",
+            }
+        )
+    questions.append(
+        {
+            "id": "q_budget_stance",
+            "prompt": "Trong hôm nay bạn dự định ưu tiên tiết kiệm hay sẵn sàng chi mua thêm vật tư/dịch vụ nếu cần?",
+            "response_type": "text",
+        }
+    )
+    return questions
 
 
 def build_sociological_debrief_questions(

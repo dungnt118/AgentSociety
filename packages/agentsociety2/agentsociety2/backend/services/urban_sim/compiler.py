@@ -16,8 +16,10 @@ import yaml
 from agentsociety2.backend.path_security import resolve_urban_sim_map_image
 from agentsociety2.backend.services.urban_sim.competency import (
     DEBRIEF_QUESTIONNAIRE_ID,
+    PRE_SHIFT_INTENTION_QUESTIONNAIRE_ID,
     QUIZ_POST_ID,
     QUIZ_PRE_ID,
+    build_pre_shift_intention_questions,
     build_quiz_question_items,
     build_sociological_debrief_questions,
     parse_or_default_rubric,
@@ -256,9 +258,9 @@ def build_urban_sim_base_rules(
         support_escalation_block = ""
         if has_support_channel:
             support_escalation_block = f"""
-     - Nếu trong `notes/web_guides.md` chưa có hướng dẫn thao tác cho vai trò của bạn, hãy hỏi ngay **{sup_label}** qua `ask_env(..., readonly=false, ctx={{"attach_screenshot": true}})` rồi lưu lại vào `notes/web_guides.md`.
+     - Nếu mục cần thao tác đang ở trạng thái `unknown` trong `epistemic_map` (khối `<agent>`) và trong `notes/web_guides.md` chưa có hướng dẫn, hãy hỏi ngay **{sup_label}** qua `ask_env(..., readonly=false, ctx={{"attach_screenshot": true}})` rồi lưu lại vào `notes/web_guides.md`. Ngược lại nếu mục đó đã có trạng thái `learned` hoặc `mastered`, hãy tự thao tác trực tiếp và chỉ hỏi lại khi gặp lỗi bất thường.
      - **Phản xạ Leo thang & Vòng lặp Khép kín:** Nếu gặp lỗi `ok=False`, thiếu quyền hoặc lệch số liệu màn hình -> gọi {sup_label} kèm ảnh chụp (giọng văn đồng nghiệp tự nhiên, không nhắc tên công cụ nội bộ). Sau khi nhận hướng dẫn, **BẮT BUỘC quay lại Web thử nghiệm kiểm chứng** (`navigate_web_path`/`click_web_text`) rồi đánh giá phản hồi (`rate_answer` / `rate_support_answer` với `assistant_message_id`)!"""
-        web_staff_rules = f"""- Nếu bạn là Nhân sự vận hành (`software_access_enabled=true`): bạn có chuyên môn nghiệp vụ theo đúng chức danh, NHƯNG kinh nghiệm sử dụng phần mềm **{app_name}**{portal_hint} ban đầu bằng 0.
+        web_staff_rules = f"""- Nếu bạn là Nhân sự vận hành (`software_access_enabled=true`): bạn có chuyên môn nghiệp vụ theo đúng chức danh; mức độ quen thuộc từng màn hình **{app_name}**{portal_hint} của riêng bạn được ghi rõ trong `epistemic_map` ở khối `<agent>` (kết hợp cùng mâu thuẫn nội tại và ngưỡng ma sát ở `identity_iss`).
   1. Ở Tick 1, kiểm tra hộp thư (`observe_urban_inbox`) và **mở/đăng nhập ngay {app_name}** bằng `ask_env(..., readonly=false)` gọi `login_web_app`.
   2. KHÔNG kết thúc lượt chỉ bằng lời hứa "lượt sau sẽ làm"! Đọc kỹ dòng `screen_digest`: nếu thấy `ACTIVE_OVERLAY_BLOCKING` (hộp tìm nhanh/modal che màn hình) hãy gọi ngay `dismiss_web_overlay` hoặc `press_web_key(key="Escape")`; nếu chạm ngõ cụt gọi `go_back_web` hoặc `navigate_web_path`.{support_escalation_block}
   3. Dùng `click_web_text` / `navigate_web_path` (`readonly=false`) để mở trực tiếp các phân hệ nghiệp vụ trên {app_name} khi xử lý công việc trong `<todo_context>` hoặc từ hộp thư.
@@ -347,6 +349,9 @@ def compile_run_from_db(
     connector_quota_divisor: int = 1,
     reproducibility_mode: str = "STATISTICAL",
     portal_credential_overrides: dict[str, dict[str, str]] | None = None,
+    epistemic_mode_override: str | None = None,
+    identity_overrides_by_agent: dict[int, dict[str, Any]] | None = None,
+    g2_memory_enabled_override: bool | None = None,
     run_dir: Path,
     workspace_root: Path | None = None,
 ) -> CompiledRunBundle:
@@ -881,6 +886,44 @@ def compile_run_from_db(
             if str(t_txt).strip()
         ]
         tasks_lines = "\n".join(f"  - {t}" for t in clean_tasks)
+        traits = traits_by_aid.get(int(p.agent_id), {})
+        psych = psych_map.get(str(int(p.agent_id)))
+
+        # Nạp Bản sắc 3 lớp (G1) và Bản đồ Tri thức khởi điểm (nếu có hoặc ép qua override A/B)
+        from agentsociety2.agent.identity import parse_identity_spec
+        from agentsociety2.backend.services.urban_sim.seed_g1_mulberrylane_identities import (
+            build_epistemic_seed_for_persona,
+        )
+
+        raw_id_override = (
+            identity_overrides_by_agent.get(int(p.agent_id))
+            if isinstance(identity_overrides_by_agent, dict)
+            else None
+        )
+        id_spec_obj = parse_identity_spec(
+            raw_id_override
+            if raw_id_override is not None
+            else getattr(p, "identity_spec_json", None)
+        )
+        ep_seed_dict: dict[str, Any] | None = (
+            dict(id_spec_obj.initial_epistemic_seed)
+            if id_spec_obj is not None and isinstance(id_spec_obj.initial_epistemic_seed, dict)
+            else None
+        )
+        if epistemic_mode_override in {"novice", "experienced"}:
+            ep_seed_dict = build_epistemic_seed_for_persona(
+                group_type=p.group_type,
+                home_zone=p.home_zone,
+                experience=epistemic_mode_override,
+            )
+            if id_spec_obj is not None:
+                id_spec_obj = id_spec_obj.model_copy(deep=True)
+                id_spec_obj.initial_epistemic_seed = ep_seed_dict
+                if epistemic_mode_override == "novice":
+                    id_spec_obj.l1.friction_thresholds.max_web_retries_before_help = 1
+                else:
+                    id_spec_obj.l1.friction_thresholds.max_web_retries_before_help = 3
+
         eff_app_url = (p.portal_url or web_profile.default_url or project.default_portal_url).strip()
         if p.software_access_enabled and web_app_active:
             sup_desc = (
@@ -889,12 +932,23 @@ def compile_run_from_db(
                 else ""
             )
             url_part = f": {eff_app_url}" if eff_app_url else ""
+            known_routes_cnt = sum(
+                1
+                for v in ((ep_seed_dict or {}).get("web_routes") or {}).values()
+                if isinstance(v, dict) and v.get("status") in {"mastered", "learned"}
+            )
+            if known_routes_cnt > 0:
+                exp_summary = f"đã thành thạo {known_routes_cnt} màn hình/quy trình (xem epistemic_map)"
+            else:
+                exp_summary = f"kinh nghiệm ban đầu: người mới 0/10 — chưa biết màn hình nào (xem epistemic_map){sup_desc}"
             role_scope = (
-                f"Quyền ứng dụng Web: ĐƯỢC CẤP ({web_profile.app_name}{url_part}, kinh nghiệm ban đầu: 0/10{sup_desc})."
+                f"Quyền ứng dụng Web: ĐƯỢC CẤP ({web_profile.app_name}{url_part}, {exp_summary})."
             )
         elif p.software_access_enabled:
+            known_routes_cnt = 0
             role_scope = "Quyền điều phối: ĐƯỢC CẤP (chế độ không dùng trình duyệt Web — xử lý qua hộp thư & sự vụ)."
         else:
+            known_routes_cnt = 0
             role_scope = (
                 f"Quyền ứng dụng Web: KHÔNG CẤP (Chỉ dùng UrbanCommAndIncidentEnv trao đổi với đầu mối agent_id={receptionist_id})."
             )
@@ -917,8 +971,13 @@ def compile_run_from_db(
             if is_bql_or_sw
             else p.domain_knowledge_prompt
         )
-        traits = traits_by_aid.get(int(p.agent_id), {})
-        psych = psych_map.get(str(int(p.agent_id)))
+        if known_routes_cnt > 0 and domain_prompt:
+            domain_prompt = re.sub(
+                r"NGUYÊN TẮC BẮT BUỘC VỀ PHẦN MỀM QLTN:.*$",
+                "",
+                domain_prompt,
+                flags=re.DOTALL,
+            ).strip()
         traits_block = _format_profile_traits_block(traits)
         profile_desc = (
             f"ID={p.agent_id} | {p.full_name} — {p.role_title} ({p.department}) | Group={p.group_type} | Khu vực={p.home_zone}.\n"
@@ -943,6 +1002,10 @@ def compile_run_from_db(
             "compiled_routine": compiled_routines.get(str(int(p.agent_id)), []),
             "description": profile_desc,
         }
+        if id_spec_obj is not None:
+            persona_profile["identity_spec"] = id_spec_obj.model_dump(mode="json")
+        if ep_seed_dict is not None:
+            persona_profile["initial_epistemic_map"] = ep_seed_dict
         if psych is not None:
             persona_profile["persona_psych"] = psych
             persona_profile["channel_weights"] = derive_channel_weights(psych)
@@ -960,14 +1023,29 @@ def compile_run_from_db(
         if eff_emergency_skills and "custom@emergency-response-protocol" not in disabled_skills:
             if "custom@emergency-response-protocol" not in activated_skills:
                 activated_skills.append("custom@emergency-response-protocol")
+        g2_enabled = (
+            True
+            if g2_memory_enabled_override is None
+            else bool(g2_memory_enabled_override)
+        )
         agent_kwargs: dict[str, Any] = {
             "id": int(p.agent_id),
             "profile": persona_profile,
             "max_react_turns": int(project.max_react_turns or 10),
             "enable_todo_list": True,
             "enable_memory": True,
+            "enable_iss_l2": True,
+            "enable_epistemic_map": True,
+            "enable_g2_memory": g2_enabled,
+            "enable_3d_retrieval": g2_enabled,
+            "enable_reflection": g2_enabled,
+            "enable_contradiction_supersession": g2_enabled,
+            "enable_dual_model_behavior": bool(
+                getattr(project, "enable_dual_model_behavior", True)
+            ),
             "idle_skip_enabled": True,
             "require_pre_action_thought": True,
+            "run_seed": int(seed_val),
             "disabled_skill_ids": disabled_skills,
             "default_activated_skill_ids": activated_skills,
         }
@@ -1031,7 +1109,37 @@ def compile_run_from_db(
     compiled_steps: list[dict[str, Any]] = []
 
     enable_debrief = bool(getattr(project, "enable_sociological_debrief", True))
+    enable_pre_shift_intention = bool(
+        getattr(project, "enable_pre_shift_intention_survey", True)
+    )
     enable_quiz = bool(getattr(project, "enable_competency_prepost_quiz", False))
+
+    if enable_pre_shift_intention:
+        intention_targets = (
+            list(software_ids)
+            if (web_app_active and software_ids)
+            else sorted(int(p.agent_id) for p in active)
+        )
+        if intention_targets:
+            compiled_steps.append(
+                {
+                    "type": "questionnaire",
+                    "questionnaire_id": PRE_SHIFT_INTENTION_QUESTIONNAIRE_ID,
+                    "title": "Khảo sát Ý định Đầu ca (Đo Khoảng cách Nói–Làm — Gate G3)",
+                    "description": (
+                        "Ghi nhận cam kết và ý định hành động đầu ca TRƯỚC khi nhân vật thao tác thực tế "
+                        "để kiểm toán độ nhất quán Nói–Làm (Say–Do Gap)."
+                    ),
+                    "target_agent_ids": intention_targets,
+                    "allow_env_tools": False,
+                    "retry_on_parse_error": True,
+                    "questions": build_pre_shift_intention_questions(
+                        app_name=web_profile.app_name,
+                        has_support_channel=has_support_channel,
+                        has_web_app=web_app_active,
+                    ),
+                }
+            )
 
     quiz_items: list[dict[str, Any]] = []
     answer_key: dict[str, dict[str, Any]] = {}

@@ -340,6 +340,38 @@ _CONFIG_SCHEMA: dict[str, tuple] = {
         lambda v: None if isinstance(v, bool) else "布尔值",
         "是否启用核心记忆(person)。",
     ),
+    "enable_g2_memory": (
+        lambda v: None if isinstance(v, bool) else "布尔值",
+        "是否启用 G2 三维混合检索与分层反思机制。",
+    ),
+    "enable_iss_l2": (
+        lambda v: None if isinstance(v, bool) else "布尔值",
+        "是否启用 G1 三层人格规范 ISS 与 L2 日切演化。",
+    ),
+    "enable_epistemic_map": (
+        lambda v: None if isinstance(v, bool) else "布尔值",
+        "是否启用 G1 个人认知边界地图 (PersonalEpistemicMap)。",
+    ),
+    "enable_3d_retrieval": (
+        lambda v: None if isinstance(v, bool) else "布尔值",
+        "是否启用 G2 三维记忆混合检索 (关闭时退回子串检索)。",
+    ),
+    "enable_reflection": (
+        lambda v: None if isinstance(v, bool) else "布尔值",
+        "是否启用 G2 分层反思与工具/CSKH经验总结。",
+    ),
+    "enable_contradiction_supersession": (
+        lambda v: None if isinstance(v, bool) else "布尔值",
+        "是否启用冲突覆盖 (supersedes_ref_id) 与观点更替。",
+    ),
+    "reflection_importance_threshold": (
+        lambda v: (
+            None
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and 0.8 <= float(v) <= 20.0
+            else "0.8..20.0 的数值"
+        ),
+        "触发分层反思的累积重要性阈值。",
+    ),
     "memory_context_max_chars": (
         lambda v: (
             None if isinstance(v, int) and 500 <= v <= 100_000 else "500..100000 的整数"
@@ -430,6 +462,10 @@ class AgentBase(ABC):
         self._service_proxy: ServiceProxy | None = None
         self._dispatcher = None
         self._model_name: str | None = None
+        self._behavior_dispatcher = None
+        self._behavior_model_name: str | None = None
+        self._dual_model_active: bool = False
+        self._dual_model_router: Any = None
         self._env: RouterBase | None = None
         # Shared logger slot for subclasses (contrib agents log through
         # ``self._logger``); the base class itself uses the module logger.
@@ -492,11 +528,35 @@ class AgentBase(ABC):
 
         :param service_proxy: 共享服务容器(env / llm / trace / replay)。
         """
+        from agentsociety2.agent.dual_model_router import DualModelRouter
+
         self._service_proxy = service_proxy
         self._env = service_proxy.env
         default = service_proxy.llm.default
         self._dispatcher = default
         self._model_name = getattr(default, "model_name", None)
+        coder = getattr(service_proxy.llm, "coder", None)
+        behavior = getattr(service_proxy.llm, "behavior", None)
+        self._behavior_dispatcher = behavior
+        self._behavior_model_name = (
+            getattr(behavior, "model_name", None) if behavior is not None else None
+        )
+        self._dual_model_active = bool(
+            getattr(service_proxy.llm, "dual_model_active", False)
+            and behavior is not None
+        )
+        self._dual_model_router = DualModelRouter(
+            default_client=default,
+            behavior_client=behavior,
+            coder_client=coder,
+            enable_dual_model_behavior=bool(
+                self._config.get("enable_dual_model_behavior", True)
+            )
+            if isinstance(getattr(self, "_config", None), dict)
+            else True,
+            default_model_name=self._model_name,
+            behavior_model_name=self._behavior_model_name,
+        )
 
     # ------------------------------------------------------------------
     # Construction model
@@ -850,27 +910,56 @@ class AgentBase(ABC):
         self,
         messages: list[dict[str, Any]],
         stream: bool = False,
+        *,
+        task_type: str | None = None,
+        llm_role: str | None = None,
         **kwargs: Any,
     ) -> Any:
-        """经由绑定的 default 角色调度器执行一次 LLM 补全。
+        """经由绑定的调度器执行一次 LLM 补全（支持 Gate G4 CPU/GPU 路由）。"""
+        has_trace = getattr(self, "_jsonl_trace_writer", None) is not None
+        if (
+            (task_type is not None or llm_role is not None)
+            and getattr(self, "_dual_model_router", None) is not None
+        ):
+            response, _target = await self._dual_model_router.acompletion(
+                task_type=task_type or "react_tool_execution",
+                messages=messages,
+                trace_span_fn=self.trace_span if has_trace else None,
+                explicit_role=llm_role,
+                record_usage_fn=self._record_llm_usage,
+                stream=stream,
+                **kwargs,
+            )
+            return response
 
-        供需要一次性 LLM 调用的子类使用的便捷入口(完整的多轮工具循环见
-        :meth:`run_react_loop`)。使用 agent 绑定的 dispatcher + model。
-
-        截断兜底:思考型模型的推理偶尔远超网关默认输出上限——思考链耗尽全部预算,``finish_reason`` 返回 ``"length"`` 且 ``content`` 为空。恰好命中该签名时,以宽裕的显式 ``max_tokens`` 重试一次(保留思考——故障在上限而非推理本身);其余空内容形态留给调用方处理。
-
-        :param messages: 聊天消息列表。
-        :param stream: 流式开关(恒为 False;本地调度器不支持流式)。
-        :param kwargs: 透传给 litellm 的附加参数(timeout、tools 等)。
-        :returns: litellm ``ModelResponse`` 响应对象。
-        """
         assert self._dispatcher is not None, "Agent LLM dispatcher is not bound"
-        response = await self._dispatcher.call(
-            model=self._model_name,
-            messages=messages,
-            stream=stream,
-            **kwargs,
-        )
+        if has_trace:
+            with self.trace_span(
+                "llm.completion",
+                attributes={
+                    "operation.type": "llm",
+                    "llm.role": "default",
+                    "llm_role": "default",
+                    "llm.model": self._model_name or "",
+                    "llm.task_type": "direct_completion",
+                    "llm.dual_model_active": bool(getattr(self, "_dual_model_active", False)),
+                    "input.message_count": len(messages),
+                },
+            ) as direct_span:
+                response = await self._dispatcher.call(
+                    model=self._model_name,
+                    messages=messages,
+                    stream=stream,
+                    **kwargs,
+                )
+                self._record_llm_usage(direct_span, response)
+        else:
+            response = await self._dispatcher.call(
+                model=self._model_name,
+                messages=messages,
+                stream=stream,
+                **kwargs,
+            )
 
         def _empty_by_truncation(resp: Any) -> bool:
             choices = getattr(resp, "choices", None)
@@ -2426,7 +2515,10 @@ The constructor ``__init__`` is arg-less.
             attributes={
                 "operation.type": "llm",
                 "llm.role": "default",
+                "llm_role": "default",
                 "llm.model": self._model_name or "",
+                "llm.task_type": "react_tool_execution",
+                "llm.dual_model_active": bool(getattr(self, "_dual_model_active", False)),
                 "input.message_count": len(messages),
             },
         ) as span:

@@ -75,9 +75,11 @@ class SocialFabricEnv(EnvBase):
         events_log_path: str | None = None,
         run_dir: str | None = None,
         run_seed: int = 42,
+        social_cooldown_minutes: int = 30,
         **_: Any,
     ) -> None:
         super().__init__()
+        self._social_cooldown_minutes = max(0, int(social_cooldown_minutes or 0))
         self._personas: dict[int, dict[str, Any]] = {
             int(p["agent_id"]): dict(p)
             for p in (personas or [])
@@ -117,8 +119,99 @@ class SocialFabricEnv(EnvBase):
         self._direct_messages: dict[int, list[dict[str, Any]]] = defaultdict(list)
         self._info_items: dict[str, dict[str, Any]] = {}
         self._agent_locations_override: dict[int, dict[str, Any]] = {}
+        self._pair_last_contact: dict[str, dict[str, Any]] = {}
 
         self._build_initial_graph_and_groups()
+
+    def _pair_key(self, sender_id: int, recipient_id: int) -> str:
+        return f"{int(sender_id)}->{int(recipient_id)}"
+
+    def _check_social_cooldown(self, sender_id: int, recipient_id: int) -> dict[str, Any] | None:
+        if self._social_cooldown_minutes <= 0:
+            return None
+        key = self._pair_key(sender_id, recipient_id)
+        rec = self._pair_last_contact.get(key)
+        if not rec:
+            return None
+        # Nếu người nhận vừa nhắn lại sau lần gửi trước -> mở khóa tự nhiên cho hội thoại 2 chiều
+        rev = self._pair_last_contact.get(self._pair_key(recipient_id, sender_id))
+        if rev and int(rev.get("dm_seq") or 0) > int(rec.get("dm_seq") or 0):
+            return None
+
+        cur_t = getattr(self, "t", None)
+        last_iso = str(rec.get("sim_time") or "").strip()
+        if isinstance(cur_t, datetime) and last_iso:
+            try:
+                prev_t = datetime.fromisoformat(last_iso)
+                cur_cmp = cur_t if cur_t.tzinfo else cur_t.replace(tzinfo=prev_t.tzinfo)
+                prev_cmp = prev_t if prev_t.tzinfo else prev_t.replace(tzinfo=cur_cmp.tzinfo)
+                elapsed_min = (cur_cmp - prev_cmp).total_seconds() / 60.0
+                if elapsed_min < float(self._social_cooldown_minutes):
+                    wait_left = max(1, int(round(self._social_cooldown_minutes - elapsed_min)))
+                    return {
+                        "ok": False,
+                        "code": "SOCIAL_COOLDOWN_ACTIVE",
+                        "cooldown_minutes": self._social_cooldown_minutes,
+                        "retry_after_minutes": wait_left,
+                        "recipient_id": int(recipient_id),
+                        "error": (
+                            f"Bạn vừa nhắn cho người này cách đây {int(max(0, elapsed_min))} phút. "
+                            f"Chờ thêm khoảng {wait_left} phút hoặc đợi phản hồi để tránh làm phiền lặp lại."
+                        ),
+                    }
+            except ValueError:
+                pass
+        elif int(rec.get("step_idx") or -1) == int(self._step_idx):
+            return {
+                "ok": False,
+                "code": "SOCIAL_COOLDOWN_ACTIVE",
+                "cooldown_minutes": self._social_cooldown_minutes,
+                "recipient_id": int(recipient_id),
+                "error": "Bạn vừa trao đổi với người này trong chính bước hiện tại, tránh gửi lặp.",
+            }
+        return None
+
+    def _record_pair_contact(self, sender_id: int, recipient_id: int, dm_seq: int) -> None:
+        cur_t = getattr(self, "t", None)
+        self._pair_last_contact[self._pair_key(sender_id, recipient_id)] = {
+            "step_idx": int(self._step_idx),
+            "sim_time": cur_t.isoformat() if isinstance(cur_t, datetime) else "",
+            "dm_seq": int(dm_seq),
+        }
+
+    def _build_pre_chat_recall(self, aid: int, peer_ids: list[int]) -> list[dict[str, Any]]:
+        rel_map = {
+            int(r["target_agent_id"]): r
+            for r in self._relationships.get(aid, [])
+            if r.get("target_agent_id") is not None
+        }
+        recalls: list[dict[str, Any]] = []
+        for pid in peer_ids[:5]:
+            pname, prole = self._persona_label(pid)
+            rel = rel_map.get(int(pid))
+            history_msgs: list[dict[str, Any]] = []
+            for m in self._direct_messages.get(aid, []):
+                if int(m.get("sender_id") or -1) == pid:
+                    history_msgs.append(
+                        {"dir": "inbound", "content": str(m.get("content") or "")[:140], "tick": m.get("tick")}
+                    )
+            for m in self._direct_messages.get(pid, []):
+                if int(m.get("sender_id") or -1) == aid:
+                    history_msgs.append(
+                        {"dir": "outbound", "content": str(m.get("content") or "")[:140], "tick": m.get("tick")}
+                    )
+            history_msgs.sort(key=lambda x: int(x.get("tick") or 0))
+            recalls.append(
+                {
+                    "peer_agent_id": int(pid),
+                    "peer_name": pname,
+                    "peer_role": prole,
+                    "relation": str(rel.get("relation")) if rel else "acquaintance",
+                    "strength": float(rel.get("strength")) if rel else 0.5,
+                    "recent_exchanges": history_msgs[-2:],
+                }
+            )
+        return recalls
 
     def _zone_center(self, zone_key: str) -> tuple[float, float]:
         z = self._zones.get(zone_key) or {}
@@ -543,6 +636,10 @@ class SocialFabricEnv(EnvBase):
             "remaining_unread_count": remaining,
             "direct_messages_recent": recent_dms,
             "relationships_count": len(self._relationships.get(aid, [])),
+            "relationships_preview": self._build_pre_chat_recall(
+                aid,
+                [int(r["target_agent_id"]) for r in self._relationships.get(aid, [])[:5]],
+            ),
             "known_items_count": len(known_items),
             "known_items_recent": known_items,
         }
@@ -585,6 +682,17 @@ class SocialFabricEnv(EnvBase):
                 "error": "Không có ai ở gần trong cùng khu vực để nói chuyện trực tiếp.",
             }
 
+        eligible_ids = [
+            rid for rid in nearby_ids if self._check_social_cooldown(aid, rid) is None
+        ]
+        if not eligible_ids:
+            return {
+                "ok": False,
+                "code": "SOCIAL_COOLDOWN_ACTIVE",
+                "error": "Những người ở gần đều vừa trao đổi với bạn gần đây; hãy chờ phản hồi hoặc chuyển sang việc khác.",
+            }
+
+        pre_chat_recall = self._build_pre_chat_recall(aid, eligible_ids)
         item = self._register_or_forward_item(
             actor_id=aid,
             topic=topic,
@@ -592,11 +700,12 @@ class SocialFabricEnv(EnvBase):
             source_channel="co_located",
             parent_item_id=parent_item_id,
         )
-        for rid in nearby_ids:
+        for rid in eligible_ids:
             self._mark_agent_informed(item, rid, "co_located", aid)
+            dm_seq = self._next_dm_seq
             self._direct_messages[rid].append(
                 {
-                    "dm_id": self._next_dm_seq,
+                    "dm_id": dm_seq,
                     "channel": "co_located",
                     "sender_id": aid,
                     "recipient_id": rid,
@@ -606,18 +715,20 @@ class SocialFabricEnv(EnvBase):
                 }
             )
             self._next_dm_seq += 1
+            self._record_pair_contact(aid, rid, dm_seq)
 
         self._emit_social_event(
             aid=aid,
             action="talk_to_nearby",
-            summary=f"Trao đổi trực tiếp tại {my_loc['zone_key']} với {len(nearby_ids)} người",
-            details={"item_id": item["item_id"], "recipients": nearby_ids, "channel": "co_located"},
+            summary=f"Trao đổi trực tiếp tại {my_loc['zone_key']} với {len(eligible_ids)} người",
+            details={"item_id": item["item_id"], "recipients": eligible_ids, "channel": "co_located"},
         )
         return {
             "ok": True,
             "channel": "co_located",
             "item_id": item["item_id"],
-            "recipients": nearby_ids,
+            "recipients": eligible_ids,
+            "pre_chat_recall": pre_chat_recall,
         }
 
     @tool(readonly=False)
@@ -646,7 +757,11 @@ class SocialFabricEnv(EnvBase):
                 "life_state": rls,
                 "error": f"Người nhận agent_id={rid} đang ở trạng thái {rls}, không thể liên lạc.",
             }
+        cooldown_err = self._check_social_cooldown(aid, rid)
+        if cooldown_err is not None:
+            return cooldown_err
 
+        pre_chat_recall = self._build_pre_chat_recall(aid, [rid])
         item = self._register_or_forward_item(
             actor_id=aid,
             topic=topic,
@@ -668,6 +783,7 @@ class SocialFabricEnv(EnvBase):
                 "tick": self._step_idx,
             }
         )
+        self._record_pair_contact(aid, rid, dm_id)
         self._emit_social_event(
             aid=aid,
             action="message_contact",
@@ -680,6 +796,7 @@ class SocialFabricEnv(EnvBase):
             "dm_id": dm_id,
             "item_id": item["item_id"],
             "recipient_id": rid,
+            "pre_chat_recall": pre_chat_recall,
         }
 
     @tool(readonly=False)
@@ -1118,6 +1235,7 @@ class SocialFabricEnv(EnvBase):
             "info_items": self._info_items,
             "delivered_hazard_cues": sorted(getattr(self, "_delivered_hazard_cues", set())),
             "delivered_warning_ids": sorted(getattr(self, "_delivered_warning_ids", set())),
+            "pair_last_contact": self._pair_last_contact,
         }
         atomic_write_text(
             self._workspace_root / _STATE_REL,
@@ -1152,4 +1270,5 @@ class SocialFabricEnv(EnvBase):
         self._info_items = dict(data.get("info_items") or {})
         self._delivered_hazard_cues = {str(x) for x in (data.get("delivered_hazard_cues") or [])}
         self._delivered_warning_ids = {str(x) for x in (data.get("delivered_warning_ids") or [])}
+        self._pair_last_contact = dict(data.get("pair_last_contact") or {})
         return True

@@ -1,0 +1,173 @@
+{
+  "url": "http://gateway:5173/urban-sim/proj_5737687c333e/runs/urbrun_021_1b4efa/monitor?tab=replay",
+  "phase": "before",
+  "page_errors": [
+    "Minified React error #185; visit https://react.dev/errors/185 for the full message or use the non-minified dev environment for full errors and additional helpful warnings."
+  ],
+  "console_errors": [],
+  "samples_after_slider": [
+    {
+      "t_sec": 0.5,
+      "clock": "08:10:21 · 26/11/2026",
+      "btn": "Tạm dừng"
+    },
+    {
+      "t_sec": 1.0,
+      "clock": "08:10:50 · 26/11/2026",
+      "btn": "Tạm dừng"
+    },
+    {
+      "t_sec": 1.5,
+      "clock": "08:10:50 · 26/11/2026",
+      "btn": "Tạm dừng"
+    },
+    {
+      "t_sec": 2.0,
+      "clock": "08:10:50 · 26/11/2026",
+      "btn": "Tạm dừng"
+    },
+    {
+      "t_sec": 2.5,
+      "clock": "08:10:50 · 26/11/2026",
+      "btn": "Tạm dừng"
+    },
+    {
+      "t_sec": 3.0,
+      "clock": "08:10:50 · 26/11/2026",
+      "btn": "Tạm dừng"
+    },
+    {
+      "t_sec": 3.5,
+      "clock": "08:10:50 · 26/11/2026",
+      "btn": "Tạm dừng"
+    },
+    {
+      "t_sec": 4.0,
+      "clock": "08:10:50 · 26/11/2026",
+      "btn": "Tạm dừng"
+    },
+    {
+      "t_sec": 4.5,
+      "clock": "08:10:50 · 26/11/2026",
+      "btn": "Tạm dừng"
+    },
+    {
+      "t_sec": 5.0,
+      "clock": "08:10:50 · 26/11/2026",
+      "btn": "Tạm dừng"
+    },
+    {
+      "t_sec": 5.5,
+      "clock": "08:10:50 · 26/11/2026",
+      "btn": "Tạm dừng"
+    },
+    {
+      "t_sec": 6.0,
+      "clock": "08:10:50 · 26/11/2026",
+      "btn": "Tạm dừng"
+    },
+    {
+      "t_sec": 6.5,
+      "clock": "08:10:50 · 26/11/2026",
+      "btn": "Tạm dừng"
+    },
+    {
+      "t_sec": 7.0,
+      "clock": "08:10:50 · 26/11/2026",
+      "btn": "Tạm dừng"
+    },
+    {
+      "t_sec": 7.5,
+      "clock": "08:10:50 · 26/11/2026",
+      "btn": "Tạm dừng"
+    },
+    {
+      "t_sec": 8.0,
+      "clock": "08:10:50 · 26/11/2026",
+      "btn": "Tạm dừng"
+    },
+    {
+      "t_sec": 8.5,
+      "clock": "08:10:50 · 26/11/2026",
+      "btn": "Tạm dừng"
+    },
+    {
+      "t_sec": 9.0,
+      "clock": "08:10:50 · 26/11/2026",
+      "btn": "Tạm dừng"
+    },
+    {
+      "t_sec": 9.5,
+      "clock": "08:10:50 · 26/11/2026",
+      "btn": "Tạm dừng"
+    },
+    {
+      "t_sec": 10.0,
+      "clock": "08:10:50 · 26/11/2026",
+      "btn": "Tạm dừng"
+    },
+    {
+      "t_sec": 10.5,
+      "clock": "08:10:50 · 26/11/2026",
+      "btn": "Tạm dừng"
+    },
+    {
+      "t_sec": 11.0,
+      "clock": "08:10:50 · 26/11/2026",
+      "btn": "Tạm dừng"
+    },
+    {
+      "t_sec": 11.5,
+      "clock": "08:10:50 · 26/11/2026",
+      "btn": "Tạm dừng"
+    },
+    {
+      "t_sec": 12.0,
+      "clock": "08:10:50 · 26/11/2026",
+      "btn": "Tạm dừng"
+    },
+    {
+      "t_sec": 12.5,
+      "clock": "08:10:50 · 26/11/2026",
+      "btn": "Tạm dừng"
+    },
+    {
+      "t_sec": 13.0,
+      "clock": "08:10:50 · 26/11/2026",
+      "btn": "Tạm dừng"
+    },
+    {
+      "t_sec": 13.5,
+      "clock": "08:10:50 · 26/11/2026",
+      "btn": "Tạm dừng"
+    },
+    {
+      "t_sec": 14.0,
+      "clock": "08:10:50 · 26/11/2026",
+      "btn": "Tạm dừng"
+    },
+    {
+      "t_sec": 14.5,
+      "clock": "08:10:50 · 26/11/2026",
+      "btn": "Tạm dừng"
+    },
+    {
+      "t_sec": 15.0,
+      "clock": "08:10:50 · 26/11/2026",
+      "btn": "Tạm dừng"
+    }
+  ],
+  "samples_after_replay": [],
+  "reached_end": false,
+  "replay_restart_ok": false,
+  "freeze_detected": true,
+  "passed": false,
+  "failure_reasons": [
+    "Uncaught page errors (1)",
+    "Playback froze mid-run while button remained 'Tạm dừng'",
+    "1x playback did not reach end (08:20:00 / 'Phát lại')",
+    "Restart via 'Phát lại' at 1x failed to advance continuously"
+  ],
+  "selected_speed": "1x",
+  "clock_after_slider_click": "08:07:59 · 26/11/2026"
+}

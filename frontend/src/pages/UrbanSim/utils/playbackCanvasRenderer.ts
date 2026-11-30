@@ -8,8 +8,8 @@ import {
     EvaluatedPlaybackFrame,
     formatShortAgentName,
     ReplayPacingMode,
-    resolveAgentIconFE,
 } from "./playbackEngine";
+import { compileUrbanWorldScene, routePolylineThroughCorridors } from "./urbanWorldScene";
 
 const FONT_FAMILY =
     "-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Apple Color Emoji', 'Segoe UI Emoji', 'Noto Color Emoji', sans-serif";
@@ -473,32 +473,68 @@ export function renderPlaybackFrameToCanvas(
     const toPxX = (pct: number) => (clampPct(pct, 0, 100) / 100) * mapW;
     const toPxY = (pct: number) => (clampPct(pct, 0, 100) / 100) * mapH;
 
-    // 3a. Background Map Image or Blueprint Grid
+    // 3a. Background Map Image OR 2.5D Procedural Campus Terrain + Soft Day/Night Ambience
+    const worldScene = compileUrbanWorldScene(data.zones || [], data.checkpoints || [], ar);
     const mapBmp = imageCache.getCached(data.map?.image_url);
+    const isNight = !frame.clock.isDaytime;
+    const isDuskOrDawn = frame.clock.isDaytime && (frame.clock.hour >= 17 || frame.clock.hour < 7);
     if (mapBmp) {
         ctx.drawImage(mapBmp, 0, 0, mapW, mapH);
-    }
-    ctx.strokeStyle = mapBmp ? "rgba(15,23,42,0.08)" : "rgba(148,163,184,0.28)";
-    ctx.lineWidth = 1;
-    for (let g = 10; g < 100; g += 10) {
-        ctx.beginPath();
-        ctx.moveTo(toPxX(g), 0);
-        ctx.lineTo(toPxX(g), mapH);
-        ctx.stroke();
-        ctx.beginPath();
-        ctx.moveTo(0, toPxY(g));
-        ctx.lineTo(mapW, toPxY(g));
-        ctx.stroke();
+        if (isNight) {
+            ctx.fillStyle = "rgba(15, 23, 42, 0.16)";
+            ctx.fillRect(0, 0, mapW, mapH);
+        } else if (isDuskOrDawn) {
+            ctx.fillStyle = "rgba(245, 158, 11, 0.06)";
+            ctx.fillRect(0, 0, mapW, mapH);
+        }
+    } else {
+        ctx.fillStyle = isNight ? "#243140" : isDuskOrDawn ? "#e4e3d4" : "#e7efe3";
+        ctx.fillRect(0, 0, mapW, mapH);
+
+        // Paved Campus Walkways
+        for (const w of worldScene.walkways) {
+            const wPx = (w.width / 100) * mapH;
+            ctx.lineCap = "round";
+            ctx.beginPath();
+            ctx.moveTo(toPxX(w.x1), toPxY(w.y1));
+            ctx.lineTo(toPxX(w.x2), toPxY(w.y2));
+            ctx.strokeStyle = isNight ? "#475569" : "#c7d0c0";
+            ctx.lineWidth = wPx + 4 * s;
+            ctx.stroke();
+
+            ctx.beginPath();
+            ctx.moveTo(toPxX(w.x1), toPxY(w.y1));
+            ctx.lineTo(toPxX(w.x2), toPxY(w.y2));
+            ctx.strokeStyle = isNight ? "#64748b" : "#efeadf";
+            ctx.lineWidth = wPx;
+            ctx.stroke();
+        }
     }
 
-    // 3b. Zones & World Hazards
+    // 3b. 2.5D Building Zones, Landmarks & World Hazards
+    const compiledZoneMap = new Map(worldScene.zones.map((cz) => [cz.zoneKey, cz]));
     (data.zones || []).forEach((z, idx) => {
         const pts = z.polygon_points;
         if (!Array.isArray(pts) || pts.length < 3) return;
+        const cz = compiledZoneMap.get(z.zone_key);
         const color = z.fill_color || ZONE_PALETTE[idx % ZONE_PALETTE.length];
         const hz = frame.worldEvents.zone_hazards?.[z.zone_key];
         const hzLvl = Number(hz?.hazard_level || 0);
         const isBlocked = Boolean(hz?.block_zone || frame.worldEvents.blocked_zones?.includes(z.zone_key));
+
+        if (!mapBmp) {
+            // 2.5D Soft Building Drop Shadow
+            ctx.beginPath();
+            pts.forEach((pt, i) => {
+                const px = toPxX(Number(pt[0]) + 1.0);
+                const py = toPxY(Number(pt[1]) + 1.4);
+                if (i === 0) ctx.moveTo(px, py);
+                else ctx.lineTo(px, py);
+            });
+            ctx.closePath();
+            ctx.fillStyle = "rgba(15, 23, 42, 0.14)";
+            ctx.fill();
+        }
 
         ctx.beginPath();
         pts.forEach((pt, i) => {
@@ -509,12 +545,22 @@ export function renderPlaybackFrameToCanvas(
         });
         ctx.closePath();
 
-        ctx.fillStyle = hzLvl > 0 ? (isBlocked ? "#dc2626" : "#ea580c") : color;
-        ctx.globalAlpha = hzLvl > 0 ? Math.min(0.45, 0.2 + hzLvl * 0.22) : 0.2;
-        ctx.fill();
-        ctx.globalAlpha = 1;
-        ctx.strokeStyle = isBlocked ? "#dc2626" : hzLvl > 0 ? "#ea580c" : color;
-        ctx.lineWidth = (hzLvl > 0 ? 2.5 : 1.6) * s;
+        if (hzLvl > 0) {
+            ctx.fillStyle = isBlocked ? "#dc2626" : "#ea580c";
+            ctx.globalAlpha = Math.min(0.42, 0.2 + hzLvl * 0.22);
+            ctx.fill();
+            ctx.globalAlpha = 1;
+        } else if (!mapBmp && cz) {
+            ctx.fillStyle = isNight ? "#334155" : cz.material.floorFill;
+            ctx.fill();
+        } else {
+            ctx.fillStyle = color;
+            ctx.globalAlpha = 0.16;
+            ctx.fill();
+            ctx.globalAlpha = 1;
+        }
+        ctx.strokeStyle = isBlocked ? "#dc2626" : hzLvl > 0 ? "#ea580c" : (!mapBmp && cz ? cz.material.wallStroke : color);
+        ctx.lineWidth = (hzLvl > 0 ? 2.4 : 1.5) * s;
         ctx.stroke();
 
         if (opts.showZoneLabels) {
@@ -530,7 +576,7 @@ export function renderPlaybackFrameToCanvas(
             ctx.font = `600 ${10 * s}px ${FONT_FAMILY}`;
             const tw = Math.min(175 * s, ctx.measureText(label).width + 10 * s);
             drawRoundedRect(ctx, lx, ly, tw, 17 * s, 4 * s);
-            ctx.fillStyle = hzLvl > 0 ? "rgba(254,242,242,0.95)" : "rgba(255,255,255,0.9)";
+            ctx.fillStyle = hzLvl > 0 ? "rgba(254,242,242,0.95)" : "rgba(255,255,255,0.92)";
             ctx.fill();
             ctx.strokeStyle = hzLvl > 0 ? "#ef4444" : "rgba(148,163,184,0.65)";
             ctx.lineWidth = 1;
@@ -540,68 +586,131 @@ export function renderPlaybackFrameToCanvas(
         }
     });
 
-    // 3c. Checkpoints
+    // Procedural Landmarks & Campus Trees when no custom background image
+    if (!mapBmp) {
+        for (const lm of worldScene.landmarks) {
+            const lx = toPxX(lm.x);
+            const ly = toPxY(lm.y);
+            if (lm.kind === "pool") {
+                drawRoundedRect(ctx, lx - 36 * s, ly - 15 * s, 72 * s, 30 * s, 9 * s);
+                ctx.fillStyle = "#38bdf8";
+                ctx.fill();
+                ctx.strokeStyle = "#0284c7";
+                ctx.lineWidth = 1.4 * s;
+                ctx.stroke();
+            } else if (lm.kind === "gate_barie") {
+                drawRoundedRect(ctx, lx - 22 * s, ly - 6 * s, 44 * s, 12 * s, 3 * s);
+                ctx.fillStyle = "#334155";
+                ctx.fill();
+            }
+        }
+        for (const tr of worldScene.trees) {
+            const tx = toPxX(tr.x);
+            const ty = toPxY(tr.y);
+            const r = (tr.radius / 100) * mapH;
+            ctx.beginPath();
+            ctx.arc(tx + 2 * s, ty + 3 * s, r, 0, Math.PI * 2);
+            ctx.fillStyle = "rgba(15,23,42,0.16)";
+            ctx.fill();
+            ctx.beginPath();
+            ctx.arc(tx, ty, r, 0, Math.PI * 2);
+            ctx.fillStyle = isNight ? "#1e4620" : "#7cb369";
+            ctx.fill();
+        }
+    }
+
+    // 3c. Checkpoints (compact icon badges matching Calm Stage)
     if (opts.showCheckpoints) {
         const closedSet = new Set(frame.worldEvents.closed_checkpoints || []);
         for (const cp of data.checkpoints || []) {
             const cx = toPxX(cp.x_pct);
             const cy = toPxY(cp.y_pct);
             const isClosed = closedSet.has((cp.checkpoint_key || "").toUpperCase());
-            const text = `${cp.icon_emoji || "📍"} ${cp.name}${isClosed ? " (Đóng)" : ""}`;
-            ctx.font = `600 ${9.5 * s}px ${FONT_FAMILY}`;
-            const tw = Math.min(145 * s, ctx.measureText(text).width + 12 * s);
-            drawRoundedRect(ctx, cx - tw / 2, cy - 9 * s, tw, 18 * s, 9 * s);
-            ctx.fillStyle = isClosed ? "#fef2f2" : "#ffffff";
-            ctx.fill();
-            ctx.strokeStyle = isClosed ? "#dc2626" : "#94a3b8";
-            ctx.lineWidth = 1;
-            ctx.stroke();
-            ctx.fillStyle = isClosed ? "#991b1b" : "#1e293b";
-            ctx.textAlign = "center";
-            drawTruncatedText(ctx, text, cx, cy + 3 * s, tw - 10 * s);
-            ctx.textAlign = "left";
+            if (isClosed) {
+                const text = `🚫 ${cp.name} (Đóng)`;
+                ctx.font = `600 ${9 * s}px ${FONT_FAMILY}`;
+                const tw = Math.min(130 * s, ctx.measureText(text).width + 10 * s);
+                drawRoundedRect(ctx, cx - tw / 2, cy - 8 * s, tw, 16 * s, 8 * s);
+                ctx.fillStyle = "#fef2f2";
+                ctx.fill();
+                ctx.strokeStyle = "#dc2626";
+                ctx.lineWidth = 1;
+                ctx.stroke();
+                ctx.fillStyle = "#991b1b";
+                ctx.textAlign = "center";
+                drawTruncatedText(ctx, text, cx, cy + 3 * s, tw - 8 * s);
+                ctx.textAlign = "left";
+            } else {
+                ctx.beginPath();
+                ctx.arc(cx, cy, 9 * s, 0, Math.PI * 2);
+                ctx.fillStyle = "rgba(255,255,255,0.9)";
+                ctx.fill();
+                ctx.strokeStyle = "rgba(100,116,139,0.65)";
+                ctx.lineWidth = 1 * s;
+                ctx.stroke();
+                ctx.font = `${10 * s}px ${FONT_FAMILY}`;
+                ctx.textAlign = "center";
+                ctx.fillText(cp.icon_emoji || "📍", cx, cy + 3.5 * s);
+                ctx.textAlign = "left";
+            }
         }
     }
 
-    // 3d. Trails & Active Walk Polylines
-    if (opts.showTrails) {
-        for (const { agent, inTransit } of frame.positionedAgents) {
+    // 3d. Corridor-Routed Trails & Focused Active Walk Polylines
+    for (const { agent, inTransit } of frame.positionedAgents) {
+        const isFocused = opts.followAgentId === agent.agent_id;
+        if (opts.showTrails) {
             const trail = agent.recent_trail || [];
             if (trail.length >= 2) {
                 ctx.beginPath();
-                trail.forEach((t, i) => {
-                    const px = toPxX(t.x_pct);
-                    const py = toPxY(t.y_pct);
-                    if (i === 0) ctx.moveTo(px, py);
-                    else ctx.lineTo(px, py);
-                });
+                let started = false;
+                for (let idx = 0; idx < trail.length; idx += 1) {
+                    const curPt: [number, number] = [trail[idx].x_pct, trail[idx].y_pct];
+                    const segPts =
+                        idx === 0
+                            ? [curPt]
+                            : routePolylineThroughCorridors(
+                                  [[trail[idx - 1].x_pct, trail[idx - 1].y_pct], curPt],
+                                  worldScene
+                              ).slice(1);
+                    for (const pt of segPts) {
+                        const px = toPxX(pt[0]);
+                        const py = toPxY(pt[1]);
+                        if (!started) {
+                            ctx.moveTo(px, py);
+                            started = true;
+                        } else {
+                            ctx.lineTo(px, py);
+                        }
+                    }
+                }
                 ctx.setLineDash([4 * s, 4 * s]);
-                ctx.strokeStyle = agent.group_type === "BQL" ? "rgba(22,119,255,0.45)" : "rgba(114,46,209,0.45)";
-                ctx.lineWidth = 1.6 * s;
+                ctx.strokeStyle = agent.group_type === "BQL" ? "rgba(37,99,235,0.4)" : "rgba(124,58,237,0.4)";
+                ctx.lineWidth = 1.4 * s;
                 ctx.stroke();
                 ctx.setLineDash([]);
             }
-            const poly = agent.active_segment?.polyline;
-            if (inTransit && Array.isArray(poly) && poly.length >= 2) {
-                ctx.beginPath();
-                poly.forEach((pt, i) => {
-                    const px = toPxX(Number(pt[0]));
-                    const py = toPxY(Number(pt[1]));
-                    if (i === 0) ctx.moveTo(px, py);
-                    else ctx.lineTo(px, py);
-                });
-                ctx.setLineDash([6 * s, 4 * s]);
-                ctx.strokeStyle = "rgba(250,140,22,0.85)";
-                ctx.lineWidth = 2.4 * s;
-                ctx.stroke();
-                ctx.setLineDash([]);
-            }
+        }
+        const poly = agent.active_segment?.polyline;
+        if ((opts.showTrails || isFocused) && inTransit && Array.isArray(poly) && poly.length >= 2) {
+            ctx.beginPath();
+            poly.forEach((pt, i) => {
+                const px = toPxX(Number(pt[0]));
+                const py = toPxY(Number(pt[1]));
+                if (i === 0) ctx.moveTo(px, py);
+                else ctx.lineTo(px, py);
+            });
+            ctx.setLineDash([5 * s, 4 * s]);
+            ctx.strokeStyle = "rgba(245,158,11,0.82)";
+            ctx.lineWidth = 2.0 * s;
+            ctx.stroke();
+            ctx.setLineDash([]);
         }
     }
 
     // 3e. COMM / Incident Bezier Arcs
     if (opts.showCommArcs) {
-        for (const arc of frame.activeCommArcs) {
+        for (const arc of frame.activeCommArcs.slice(0, 4)) {
             const fx = toPxX(arc.fromX);
             const fy = toPxY(arc.fromY);
             const tx = toPxX(arc.toX);
@@ -611,7 +720,7 @@ export function renderPlaybackFrameToCanvas(
             const dx = tx - fx;
             const dy = ty - fy;
             const len = Math.max(1, Math.hypot(dx, dy));
-            const curveOff = Math.min(60 * s, len * 0.25);
+            const curveOff = Math.min(48 * s, len * 0.2);
             const cx = mx - (dy / len) * curveOff;
             const cy = my + (dx / len) * curveOff;
 
@@ -619,8 +728,8 @@ export function renderPlaybackFrameToCanvas(
             ctx.moveTo(fx, fy);
             ctx.quadraticCurveTo(cx, cy, tx, ty);
             ctx.strokeStyle = arc.color;
-            ctx.globalAlpha = 0.8;
-            ctx.lineWidth = 2.2 * s;
+            ctx.globalAlpha = 0.68;
+            ctx.lineWidth = 1.6 * s;
             ctx.stroke();
             ctx.globalAlpha = 1;
 
@@ -628,65 +737,75 @@ export function renderPlaybackFrameToCanvas(
             const px = (1 - t) * (1 - t) * fx + 2 * (1 - t) * t * cx + t * t * tx;
             const py = (1 - t) * (1 - t) * fy + 2 * (1 - t) * t * cy + t * t * ty;
             ctx.beginPath();
-            ctx.arc(px, py, 4 * s, 0, Math.PI * 2);
+            ctx.arc(px, py, 3.2 * s, 0, Math.PI * 2);
             ctx.fillStyle = arc.color;
             ctx.fill();
             ctx.strokeStyle = "#ffffff";
-            ctx.lineWidth = 1.2 * s;
+            ctx.lineWidth = 1 * s;
             ctx.stroke();
         }
     }
 
-    // 3f. Agent Markers
-    for (const { agent, renderX, renderY } of frame.positionedAgents) {
+    // 3f. Embodied 2D Character Sprites + Ground Names
+    for (const { agent, renderX, renderY, facingLeft } of frame.positionedAgents) {
         const ax = toPxX(renderX);
         const ay = toPxY(renderY);
         const isBql = agent.group_type === "BQL";
         const isFollowed = opts.followAgentId === agent.agent_id;
         const mvColor = MOVEMENT_STATUS_COLORS[agent.movement_status || "idle"] || "#722ed1";
-        const r = (isFollowed ? 16 : 13) * s;
 
         if (isFollowed) {
             ctx.beginPath();
-            ctx.arc(ax, ay, r + 5 * s, 0, Math.PI * 2);
+            ctx.arc(ax, ay, 17 * s, 0, Math.PI * 2);
             ctx.strokeStyle = "#f59e0b";
-            ctx.lineWidth = 2.5 * s;
+            ctx.lineWidth = 2.4 * s;
             ctx.stroke();
         }
 
+        // Contact shadow
         ctx.beginPath();
-        ctx.arc(ax, ay, r, 0, Math.PI * 2);
-        ctx.fillStyle = isBql ? "#eff6ff" : "#faf5ff";
+        ctx.ellipse(ax, ay + 12 * s, 7.5 * s, 2.5 * s, 0, 0, Math.PI * 2);
+        ctx.fillStyle = "rgba(15,23,42,0.24)";
         ctx.fill();
-        ctx.strokeStyle = (agent.incidents_open_count || 0) > 0 ? "#ff4d4f" : mvColor;
-        ctx.lineWidth = 2 * s;
+
+        // Embodied body torso
+        const shirtColor = isBql ? "#1d4ed8" : "#0ea5e9";
+        drawRoundedRect(ctx, ax - 6.5 * s, ay - 1 * s, 13 * s, 11 * s, 4 * s);
+        ctx.fillStyle = (agent.incidents_open_count || 0) > 0 ? "#ef4444" : shirtColor;
+        ctx.fill();
+        ctx.strokeStyle = mvColor;
+        ctx.lineWidth = 1.2 * s;
         ctx.stroke();
 
-        ctx.font = `${14 * s}px ${FONT_FAMILY}`;
-        ctx.textAlign = "center";
-        ctx.fillText(resolveAgentIconFE(agent), ax, ay + 5 * s);
-        ctx.textAlign = "left";
-
-        // Small ID pill
-        drawRoundedRect(ctx, ax + 5 * s, ay + 4 * s, 14 * s, 12 * s, 5 * s);
-        ctx.fillStyle = isBql ? "#1677ff" : "#722ed1";
+        // Head
+        ctx.beginPath();
+        ctx.arc(ax, ay - 6.5 * s, 5.5 * s, 0, Math.PI * 2);
+        ctx.fillStyle = "#f5ceb0";
         ctx.fill();
-        ctx.fillStyle = "#ffffff";
-        ctx.font = `700 ${8 * s}px ${FONT_FAMILY}`;
-        ctx.textAlign = "center";
-        ctx.fillText(String(agent.agent_id), ax + 12 * s, ay + 13 * s);
-        ctx.textAlign = "left";
+        ctx.strokeStyle = "#0f172a";
+        ctx.lineWidth = 1 * s;
+        ctx.stroke();
+
+        // Directional eyes
+        const eyeOff = facingLeft ? -2.2 * s : 2.2 * s;
+        ctx.beginPath();
+        ctx.arc(ax + eyeOff, ay - 6.2 * s, 1 * s, 0, Math.PI * 2);
+        ctx.fillStyle = "#0f172a";
+        ctx.fill();
 
         if (opts.showAgentNames) {
             const shortName = formatShortAgentName(agent.full_name, agent.agent_id);
             ctx.font = `600 ${8.5 * s}px ${FONT_FAMILY}`;
-            const nw = Math.min(82 * s, ctx.measureText(shortName).width + 8 * s);
-            drawRoundedRect(ctx, ax - nw / 2, ay - r - 15 * s, nw, 13 * s, 4 * s);
-            ctx.fillStyle = isBql ? "rgba(22,119,255,0.92)" : "rgba(114,46,209,0.92)";
+            const nw = Math.min(80 * s, ctx.measureText(shortName).width + 8 * s);
+            drawRoundedRect(ctx, ax - nw / 2, ay + 14 * s, nw, 12.5 * s, 4 * s);
+            ctx.fillStyle = isFollowed ? "#d97706" : "rgba(255,255,255,0.92)";
             ctx.fill();
-            ctx.fillStyle = "#ffffff";
+            ctx.strokeStyle = isBql ? "rgba(37,99,235,0.55)" : "rgba(124,58,237,0.5)";
+            ctx.lineWidth = 0.8;
+            ctx.stroke();
+            ctx.fillStyle = isFollowed ? "#ffffff" : "#0f172a";
             ctx.textAlign = "center";
-            drawTruncatedText(ctx, shortName, ax, ay - r - 5 * s, nw - 6 * s);
+            drawTruncatedText(ctx, shortName, ax, ay + 23 * s, nw - 6 * s);
             ctx.textAlign = "left";
         }
     }
@@ -713,6 +832,19 @@ export function renderPlaybackFrameToCanvas(
     ctx.strokeStyle = "#cbd5e1";
     ctx.lineWidth = 1.2 * s;
     ctx.stroke();
+
+    // Scientific Truthfulness Badge inside exported video
+    const truthLabel = data.meta.scientific_truth?.calibration_disclaimer || "Khám phá · Chưa hiệu chỉnh thực địa";
+    ctx.font = `600 ${9.5 * s}px ${FONT_FAMILY}`;
+    const truthW = Math.min(280 * s, ctx.measureText(`⚠ ${truthLabel}`).width + 14 * s);
+    drawRoundedRect(ctx, mapX + 10 * s, mapY + mapH - 26 * s, truthW, 18 * s, 5 * s);
+    ctx.fillStyle = "rgba(255, 251, 235, 0.92)";
+    ctx.fill();
+    ctx.strokeStyle = "#f59e0b";
+    ctx.lineWidth = 1;
+    ctx.stroke();
+    ctx.fillStyle = "#92400e";
+    drawTruncatedText(ctx, `⚠ ${truthLabel}`, mapX + 16 * s, mapY + mapH - 14 * s, truthW - 12 * s);
 
     // 4. Right Column: PiP Web App + Live Events
     if (opts.showPip) {

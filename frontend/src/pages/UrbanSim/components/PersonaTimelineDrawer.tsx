@@ -9,13 +9,11 @@ import {
     GlobalOutlined,
     HistoryOutlined,
     HourglassOutlined,
-    PictureOutlined,
     ReloadOutlined,
-    UnorderedListOutlined,
+    ThunderboltOutlined,
     WarningOutlined,
 } from "@ant-design/icons";
 import {
-    Alert,
     Button,
     Card,
     Col,
@@ -30,6 +28,7 @@ import {
     Spin,
     Tabs,
     Tag,
+    Tooltip,
     Typography,
     message,
 } from "antd";
@@ -46,12 +45,15 @@ import {
     PersonaTimelineStep,
     urbanSimApi,
 } from "../../../services/urbanSimApi";
+import { PersonaIdentityEpistemicTab } from "./PersonaIdentityEpistemicTab";
+import { PersonaInterviewTab } from "./PersonaInterviewTab";
+import { PersonaMemoryReflectionTab } from "./PersonaMemoryReflectionTab";
 
 const { Text, Paragraph } = Typography;
 
 type StepFilterMode = "all" | "active" | "web" | "atlas" | "comm";
 type TimelineViewMode = "causal" | "grouped";
-type DrawerTabKey = "timeline" | "support_threads" | "memory";
+type DrawerTabKey = "timeline" | "support_threads" | "memory" | "identity_epistemic" | "interview";
 
 function getVerificationStatusMeta(
     status: string,
@@ -85,14 +87,6 @@ const EPISODE_TAG_COLORS: Record<string, string> = {
     relationship: "magenta",
     decision: "cyan",
     reflection: "magenta",
-};
-
-const TODO_STATUS_COLORS: Record<string, string> = {
-    completed: "success",
-    done: "success",
-    in_progress: "processing",
-    pending: "default",
-    deferred: "warning",
 };
 
 function formatClockOnly(simTime: string | null): string {
@@ -536,6 +530,18 @@ export const PersonaTimelineDrawer: React.FC<PersonaTimelineDrawerProps> = ({
                         {step.atlas_events.length > 0 && <Tag color="green">{step.atlas_events.length} CSKH</Tag>}
                         {step.related_incidents.length > 0 && (
                             <Tag color="volcano">{step.related_incidents.length} sự vụ</Tag>
+                        )}
+                        {step.attention_narrowed && (
+                            <Tooltip
+                                title={
+                                    step.attention_event?.reason_vi ||
+                                    "Mức căng thẳng/mệt mỏi cao (>= 0,7) khiến nhân vật thu hẹp chú ý vào việc khẩn cấp."
+                                }
+                            >
+                                <Tag color="orange" icon={<ThunderboltOutlined />}>
+                                    Thu hẹp chú ý (Căng thẳng/Mệt)
+                                </Tag>
+                            </Tooltip>
                         )}
                     </Space>
                 </Space>
@@ -1149,6 +1155,16 @@ export const PersonaTimelineDrawer: React.FC<PersonaTimelineDrawerProps> = ({
                                 ),
                             },
                             {
+                                key: "identity_epistemic",
+                                label: `Bản sắc & Bản đồ Tri thức (${(timeline.identity_l2_history || []).length})`,
+                                children: (
+                                    <PersonaIdentityEpistemicTab
+                                        timeline={timeline}
+                                        onJumpToStep={(st) => jumpToStep(st)}
+                                    />
+                                ),
+                            },
+                            {
                                 key: "support_threads",
                                 label: `Hội thoại CSKH & Kiểm chứng ${webAppName} (${(timeline.support_threads || []).length})`,
                                 children:
@@ -1162,116 +1178,27 @@ export const PersonaTimelineDrawer: React.FC<PersonaTimelineDrawerProps> = ({
                             },
                             {
                                 key: "memory",
-                                label: `Trí nhớ, Việc cần làm & Sổ tay (${timeline.summary.todos_count + timeline.summary.notes_count})`,
-                                children: (
-                                    <Space direction="vertical" size="middle" style={{ width: "100%" }}>
-                                        {timeline.all_related_incidents.length > 0 && (
-                                            <Card
-                                                size="small"
-                                                title={
-                                                    <Space size={6}>
-                                                        <WarningOutlined style={{ color: "#ea580c" }} />
-                                                        <span>Tổng hợp Sự vụ liên quan ({timeline.all_related_incidents.length})</span>
-                                                    </Space>
-                                                }
-                                            >
-                                                <Space direction="vertical" size="small" style={{ width: "100%" }}>
-                                                    {timeline.all_related_incidents.map((inc) => (
-                                                        <Alert
-                                                            key={inc.incident_id}
-                                                            type={inc.status === "RESOLVED" ? "success" : "warning"}
-                                                            showIcon
-                                                            message={`${inc.incident_id} [${inc.status}] — ${inc.title}`}
-                                                            description={`Người báo: ${inc.reporter_name} · Khu vực: ${inc.zone_key}${inc.resolution_note ? ` · Xử lý: ${inc.resolution_note}` : ""}`}
-                                                        />
-                                                    ))}
-                                                </Space>
-                                            </Card>
-                                        )}
-
-                                        <Card
-                                            size="small"
-                                            title={
-                                                <Space size={6}>
-                                                    <UnorderedListOutlined />
-                                                    <span>Danh sách việc nhân vật đang theo dõi (TODO.json · {timeline.todos.length})</span>
-                                                </Space>
-                                            }
-                                        >
-                                            {timeline.todos.length === 0 ? (
-                                                <Empty description="Chưa có việc nào trong TODO.json" />
-                                            ) : (
-                                                <Space direction="vertical" size="small" style={{ width: "100%" }}>
-                                                    {timeline.todos.map((td) => (
-                                                        <Card key={td.id} size="small" style={{ background: "#f8fafc" }}>
-                                                            <Space wrap size={6}>
-                                                                <Tag color={TODO_STATUS_COLORS[td.status] || "default"}>
-                                                                    {td.status}
-                                                                </Tag>
-                                                                <Text strong>{td.title}</Text>
-                                                                {td.priority !== undefined && (
-                                                                    <Tag>Ưu tiên: {td.priority}</Tag>
-                                                                )}
-                                                            </Space>
-                                                            {td.notes && (
-                                                                <div style={{ marginTop: 4, color: "#475569", fontSize: 12 }}>
-                                                                    {td.notes}
-                                                                </div>
-                                                            )}
-                                                        </Card>
-                                                    ))}
-                                                </Space>
-                                            )}
-                                        </Card>
-
-                                        <Card
-                                            size="small"
-                                            title={
-                                                <Space size={6}>
-                                                    <FileTextOutlined />
-                                                    <span>Sổ tay tự học của nhân vật (notes/* · {timeline.notes.length})</span>
-                                                </Space>
-                                            }
-                                        >
-                                            {timeline.notes.length === 0 ? (
-                                                <Empty description="Nhân vật chưa tạo file ghi chú nào trong notes/" />
-                                            ) : (
-                                                <Space direction="vertical" size="small" style={{ width: "100%" }}>
-                                                    {timeline.notes.map((nf) => (
-                                                        <Card
-                                                            key={nf.path}
-                                                            size="small"
-                                                            title={nf.path}
-                                                            extra={
-                                                                <Text type="secondary" style={{ fontSize: 12 }}>
-                                                                    {nf.size_bytes.toLocaleString()} bytes
-                                                                </Text>
-                                                            }
-                                                        >
-                                                            <MarkdownWithMermaid content={nf.content} />
-                                                        </Card>
-                                                    ))}
-                                                </Space>
-                                            )}
-                                        </Card>
-
-                                        <Card
-                                            size="small"
-                                            title={
-                                                <Space size={6}>
-                                                    <PictureOutlined />
-                                                    <span>Trí nhớ dài hạn (MEMORY.md)</span>
-                                                </Space>
-                                            }
-                                        >
-                                            {timeline.memory_md ? (
-                                                <MarkdownWithMermaid content={timeline.memory_md} />
-                                            ) : (
-                                                <Empty description="Chưa có dữ liệu MEMORY.md" />
-                                            )}
-                                        </Card>
-                                    </Space>
-                                ),
+                                label: `Trí nhớ, Bài học & Suy ngẫm (${timeline.summary.reflections_count ?? (timeline.reflections || []).length})`,
+                                children: agentId !== null ? (
+                                    <PersonaMemoryReflectionTab
+                                        projectId={projectId}
+                                        runId={runId}
+                                        agentId={agentId}
+                                        timeline={timeline}
+                                        onJumpToStep={(st) => jumpToStep(st)}
+                                    />
+                                ) : null,
+                            },
+                            {
+                                key: "interview",
+                                label: "Phỏng vấn nội tâm (Chỉ đọc)",
+                                children: agentId !== null ? (
+                                    <PersonaInterviewTab
+                                        projectId={projectId}
+                                        runId={runId}
+                                        agentId={agentId}
+                                    />
+                                ) : null,
                             },
                         ]}
                     />

@@ -1,0 +1,61 @@
+{
+  "run21_desktop": {
+    "page_errors": [],
+    "console_errors": [],
+    "http_errors": [],
+    "checks": {
+      "overview_to_replay_tab": true,
+      "hover_pill_visible": true,
+      "hover_pill_text": "08:07:00",
+      "drag_scrub_ok": true,
+      "drag_clocks": [
+        "08:03:59 · 26/11/2026",
+        "08:08:59 · 26/11/2026"
+      ],
+      "speed_0_5x_ok": true,
+      "speed_0_5x_clocks": [
+        "08:08:59 · 26/11/2026",
+        "08:10:48 · 26/11/2026"
+      ],
+      "speed_2x_ok": true,
+      "speed_2x_clocks": [
+        "08:10:53 · 26/11/2026",
+        "08:13:54 · 26/11/2026"
+      ],
+      "pause_resume_1x_ok": true,
+      "pause_resume_clocks": [
+        "08:14:10 · 26/11/2026",
+        "08:15:23 · 26/11/2026",
+        "08:15:25 · 26/11/2026",
+        "08:16:37 · 26/11/2026"
+      ],
+      "hotspot_count": 31,
+      "hotspot_jumps": [
+        "08:04:46 · 26/11/2026",
+        "08:12:30 · 26/11/2026"
+      ],
+      "hotspots_ok": true,
+      "pacing_switch_ok": true,
+      "pacing_clocks": [
+        "08:12:30 · 26/11/2026",
+        "08:14:00 · 26/11/2026"
+      ],
+      "f5_reload_and_1x_full_ok": true,
+      "after_restart_clk": "08:01:28 · 26/11/2026"
+    }
+  },
+  "run20_mobile": {
+    "page_errors": [],
+    "console_errors": [],
+    "http_errors": [],
+    "checks": {
+      "mobile_1x_ok": true,
+      "mobile_clocks": [
+        "08:13:56 · 26/11/2026",
+        "08:16:54 · 26/11/2026"
+      ],
+      "mobile_no_horizontal_overflow": true
+    }
+  },
+  "all_passed": true
+}

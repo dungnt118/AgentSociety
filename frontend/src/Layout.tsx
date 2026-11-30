@@ -58,11 +58,11 @@ export default function RootLayout({
     } : {
         width: "100%",
         minWidth: 0,
-        overflowX: "hidden",
+        overflowX: "clip",
     };
 
     return (
-        <Layout style={{ minHeight: '100vh', overflowX: 'hidden' }}>
+        <Layout style={{ minHeight: '100vh', overflowX: 'clip' }}>
             <Header ref={headerRef} style={headerStyle}>
                 <Flex gap='small' align='center' style={{ width: '100%', minWidth: 0, height: 56 }}>
                     <Link to="/" style={{ display: 'flex', alignItems: 'center', flexShrink: 0 }}>

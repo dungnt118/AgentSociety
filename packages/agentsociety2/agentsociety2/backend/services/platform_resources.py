@@ -318,6 +318,48 @@ def resolve_llm_env_override(
     return overrides
 
 
+def resolve_behavior_llm_env_override(
+    session: Session,
+    behavior_llm_config_id: str | None,
+    workspace_root: Path | None = None,
+) -> dict[str, str]:
+    """Resolve ``AGENTSOCIETY_BEHAVIOR_LLM_*`` env overrides cho tuyến GPU Hành vi (Gate G4)."""
+    if not behavior_llm_config_id:
+        return {}
+    row = session.get(PlatformLLMConfig, behavior_llm_config_id)
+    if row is None:
+        return {}
+    entries = _safe_json(row.config_json, [])
+    if not isinstance(entries, list) or not entries:
+        return {}
+    primary = entries[0] if isinstance(entries[0], dict) else {}
+    provider = str(primary.get("provider") or DEFAULT_LLM_PROVIDER).strip().lower()
+    model = str(primary.get("model") or "").strip() or DEFAULT_LLM_MODEL
+    base_url = resolve_provider_base_url(provider, primary.get("base_url"))
+    api_type = resolve_provider_api_type(provider, primary.get("api_type"))
+    thinking, effort = normalize_thinking_config(
+        primary.get("thinking"),
+        primary.get("reasoning_effort"),
+    )
+    overrides: dict[str, str] = {
+        "AGENTSOCIETY_BEHAVIOR_LLM_MODEL": model,
+        "AGENTSOCIETY_BEHAVIOR_LLM_API_BASE": base_url,
+        "AGENTSOCIETY_BEHAVIOR_LLM_API_TYPE": api_type,
+    }
+    enc_key = str(primary.get("api_key_enc") or "").strip()
+    if enc_key:
+        plain = decrypt_secret(enc_key, workspace_root)
+        if plain:
+            overrides["AGENTSOCIETY_BEHAVIOR_LLM_API_KEY"] = plain
+    if thinking in {"off", "on"}:
+        overrides["AGENTSOCIETY_BEHAVIOR_LLM_THINKING"] = thinking
+    else:
+        overrides["AGENTSOCIETY_BEHAVIOR_LLM_THINKING"] = "off"
+    if thinking == "on" and effort:
+        overrides["AGENTSOCIETY_BEHAVIOR_LLM_REASONING_EFFORT"] = effort
+    return overrides
+
+
 def serialize_map_config(
     row: PlatformMapConfig,
     linked_project_name: str | None = None,
@@ -422,16 +464,24 @@ def ensure_platform_seed(workspace_root: Path | None = None) -> None:
             select(UrbanSimProject).where(UrbanSimProject.slug == "mulberrylane")
         ).first()
 
-        # 1. Seed Default LLM Config from runtime .env (preferring gpt-6-luna + thinking=off)
+        # 1. Seed & sync Default Runtime LLM Config + GPU Behavioral LLM from runtime .env
+        env_key = os.getenv("AGENTSOCIETY_LLM_API_KEY", "").strip()
+        env_model = os.getenv("AGENTSOCIETY_LLM_MODEL", "").strip() or DEFAULT_LLM_MODEL
+        env_base = os.getenv("AGENTSOCIETY_LLM_API_BASE", "").strip()
+        env_thinking = os.getenv("AGENTSOCIETY_LLM_THINKING", "").strip() or DEFAULT_LLM_THINKING
+        thinking, effort = normalize_thinking_config(
+            env_thinking,
+            os.getenv("AGENTSOCIETY_LLM_REASONING_EFFORT"),
+        )
+        api_type_default = resolve_provider_api_type(
+            DEFAULT_LLM_PROVIDER,
+            os.getenv("AGENTSOCIETY_LLM_API_TYPE"),
+        )
+
+        default_llm_row = session.exec(
+            select(PlatformLLMConfig).where(PlatformLLMConfig.name == "Default Runtime LLM (.env)")
+        ).first()
         if session.exec(select(PlatformLLMConfig)).first() is None:
-            env_key = os.getenv("AGENTSOCIETY_LLM_API_KEY", "").strip()
-            env_model = os.getenv("AGENTSOCIETY_LLM_MODEL", "").strip() or DEFAULT_LLM_MODEL
-            env_base = os.getenv("AGENTSOCIETY_LLM_API_BASE", "").strip()
-            env_thinking = os.getenv("AGENTSOCIETY_LLM_THINKING", "").strip() or DEFAULT_LLM_THINKING
-            thinking, effort = normalize_thinking_config(
-                env_thinking,
-                os.getenv("AGENTSOCIETY_LLM_REASONING_EFFORT"),
-            )
             entry = {
                 "provider": DEFAULT_LLM_PROVIDER,
                 "model": env_model,
@@ -440,10 +490,7 @@ def ensure_platform_seed(workspace_root: Path | None = None) -> None:
                 "api_key_enc": encrypt_secret(env_key, workspace_root) if env_key else "",
                 "thinking": thinking,
                 "reasoning_effort": effort or ("none" if thinking == "off" else ""),
-                "api_type": resolve_provider_api_type(
-                    DEFAULT_LLM_PROVIDER,
-                    os.getenv("AGENTSOCIETY_LLM_API_TYPE"),
-                ),
+                "api_type": api_type_default,
             }
             llm_row = PlatformLLMConfig(
                 name="Default Runtime LLM (.env)",
@@ -455,6 +502,98 @@ def ensure_platform_seed(workspace_root: Path | None = None) -> None:
             if mulberry is not None and not mulberry.llm_config_id:
                 mulberry.llm_config_id = llm_row.id
                 session.add(mulberry)
+        elif default_llm_row is not None and env_base:
+            entries = _safe_json(default_llm_row.config_json, [])
+            if isinstance(entries, list) and entries and isinstance(entries[0], dict):
+                cur_base = str(entries[0].get("base_url") or "").strip()
+                if (not cur_base or "host.docker.internal" in cur_base) and cur_base != env_base:
+                    entries[0]["base_url"] = env_base
+                    entries[0]["model"] = env_model
+                    entries[0]["api_type"] = api_type_default
+                    if env_key:
+                        entries[0]["api_key_enc"] = encrypt_secret(env_key, workspace_root)
+                    default_llm_row.config_json = json.dumps(entries, ensure_ascii=False)
+                    default_llm_row.updated_at = _utcnow_iso()
+                    session.add(default_llm_row)
+
+        beh_model = os.getenv("AGENTSOCIETY_BEHAVIOR_LLM_MODEL", "").strip() or "gpt-6.1-terra"
+        beh_base = os.getenv("AGENTSOCIETY_BEHAVIOR_LLM_API_BASE", "").strip() or env_base
+        beh_key = os.getenv("AGENTSOCIETY_BEHAVIOR_LLM_API_KEY", "").strip() or env_key
+        beh_name = "GPU Behavioral LLM (gpt-6.1-terra · Cân bằng)"
+        beh_row = session.exec(
+            select(PlatformLLMConfig).where(PlatformLLMConfig.name == beh_name)
+        ).first()
+        if beh_row is None:
+            for legacy_name in (
+                "GPU Behavioral LLM (gpt-5.6-terra)",
+                "GPU Behavioral LLM (gpt-6.1-terra)",
+            ):
+                legacy_beh_row = session.exec(
+                    select(PlatformLLMConfig).where(PlatformLLMConfig.name == legacy_name)
+                ).first()
+                if legacy_beh_row is not None:
+                    entries = _safe_json(legacy_beh_row.config_json, [])
+                    if isinstance(entries, list) and entries and isinstance(entries[0], dict):
+                        entries[0]["model"] = beh_model
+                        if beh_base:
+                            entries[0]["base_url"] = beh_base
+                        if beh_key:
+                            entries[0]["api_key_enc"] = encrypt_secret(beh_key, workspace_root)
+                        legacy_beh_row.config_json = json.dumps(entries, ensure_ascii=False)
+                    legacy_beh_row.name = beh_name
+                    legacy_beh_row.updated_at = _utcnow_iso()
+                    session.add(legacy_beh_row)
+                    beh_row = legacy_beh_row
+                    break
+        if beh_row is None and beh_base:
+            beh_entry = {
+                "provider": DEFAULT_LLM_PROVIDER,
+                "model": beh_model,
+                "coder_model": "",
+                "base_url": beh_base,
+                "api_key_enc": encrypt_secret(beh_key, workspace_root) if beh_key else "",
+                "thinking": "off",
+                "reasoning_effort": "none",
+                "api_type": resolve_provider_api_type(
+                    DEFAULT_LLM_PROVIDER,
+                    os.getenv("AGENTSOCIETY_BEHAVIOR_LLM_API_TYPE"),
+                ),
+            }
+            beh_row = PlatformLLMConfig(
+                name=beh_name,
+                description="Mô hình Hành vi Cân bằng (thế hệ 6.1 mới, $1.00/$5.00 per 1M) cho lập trường chủ quan, khảo sát, phản tư và phỏng vấn chỉ đọc (Gate G4 INV-H06).",
+                config_json=json.dumps([beh_entry], ensure_ascii=False),
+            )
+            session.add(beh_row)
+            session.flush()
+        if mulberry is not None and beh_row is not None and not getattr(mulberry, "behavior_llm_config_id", None):
+            mulberry.behavior_llm_config_id = beh_row.id
+            mulberry.enable_dual_model_behavior = True
+            session.add(mulberry)
+
+        # Seed tùy chọn chiều sâu 6.2 mới nhất (không ghi đè lựa chọn mặc định cân bằng)
+        deep_beh_name = "GPU Behavioral LLM (gpt-6.2-sol · Chiều sâu 6.2)"
+        deep_beh_row = session.exec(
+            select(PlatformLLMConfig).where(PlatformLLMConfig.name == deep_beh_name)
+        ).first()
+        if deep_beh_row is None and beh_base:
+            deep_entry = {
+                "provider": DEFAULT_LLM_PROVIDER,
+                "model": "gpt-6.2-sol",
+                "coder_model": "",
+                "base_url": beh_base,
+                "api_key_enc": encrypt_secret(beh_key, workspace_root) if beh_key else "",
+                "thinking": "off",
+                "reasoning_effort": "none",
+                "api_type": resolve_provider_api_type(DEFAULT_LLM_PROVIDER, "openai"),
+            }
+            session.add(
+                PlatformLLMConfig(
+                    name=deep_beh_name,
+                    description="Tùy chọn chiều sâu thế hệ 6.2 mới nhất ($2.00/$10.00 per 1M) cho các kịch bản đòi hỏi sắc thái tâm lý cao hơn (chọn 1-click trên cấu hình dự án).",
+                    config_json=json.dumps([deep_entry], ensure_ascii=False),
+                )
+            )
 
         # 2. Seed Map Configs (MulberryLane Zone Topology + optional beijing.pb)
         if session.exec(select(PlatformMapConfig)).first() is None:

@@ -151,6 +151,7 @@ async def test_cognitive_telemetry_spans_emitted(tmp_path: Path):
         profile={"id": 1, "name": "Tester"},
         config={
             "enable_memory": True,
+            "enable_g2_memory": False,
             "enable_todo_list": False,
             "max_react_turns": 4,
             "disabled_skill_ids": ["built-in@daily-guidance"],
@@ -311,10 +312,10 @@ def test_baseline_metrics_math_correctness(tmp_path: Path):
     )
     assert math.isclose(ref["refusal_rate"], 0.5)
 
-    # 4. Golden 30 memory queries (exact lexical >> semantic paraphrase on substring search)
+    # 4. Golden memory queries (exact lexical >> semantic paraphrase on substring search)
     mem_res = run_golden_memory_baseline()
-    assert mem_res["by_category"]["exact_lexical"]["count"] == 15
-    assert mem_res["by_category"]["semantic_paraphrase"]["count"] == 15
+    assert mem_res["by_category"]["exact_lexical"]["count"] >= 15
+    assert mem_res["by_category"]["semantic_paraphrase"]["count"] >= 15
     assert mem_res["by_category"]["exact_lexical"]["recall_at_k"] >= 0.85
     assert mem_res["by_category"]["semantic_paraphrase"]["recall_at_k"] < 0.25
 

@@ -48,7 +48,10 @@ class UrbanSimProject(SQLModel, table=True):
     map_image_version: int = 0
     map_image_updated_at: str | None = None
     llm_config_id: str | None = None
+    behavior_llm_config_id: str | None = None
+    enable_dual_model_behavior: bool = True
     enable_sociological_debrief: bool = True
+    enable_pre_shift_intention_survey: bool = True
     enable_competency_prepost_quiz: bool = False
     competency_rubric_json: str | None = None
     map_width_m: float = 300.0
@@ -125,6 +128,7 @@ class UrbanSimPersona(SQLModel, table=True):
     profile_traits_json: str | None = None
     persona_psych_json: str | None = None
     social_household_json: str | None = None
+    identity_spec_json: str | None = None
     created_at: str = Field(default_factory=_utcnow_iso)
     updated_at: str = Field(default_factory=_utcnow_iso)
 
@@ -353,12 +357,24 @@ def _ensure_urban_sim_migrations(engine) -> None:
             project_migrations = [
                 ("llm_config_id", "ALTER TABLE urban_sim_projects ADD COLUMN llm_config_id TEXT"),
                 (
+                    "behavior_llm_config_id",
+                    "ALTER TABLE urban_sim_projects ADD COLUMN behavior_llm_config_id TEXT",
+                ),
+                (
+                    "enable_dual_model_behavior",
+                    "ALTER TABLE urban_sim_projects ADD COLUMN enable_dual_model_behavior INTEGER NOT NULL DEFAULT 1",
+                ),
+                (
                     "enable_competency_prepost_quiz",
                     "ALTER TABLE urban_sim_projects ADD COLUMN enable_competency_prepost_quiz INTEGER NOT NULL DEFAULT 0",
                 ),
                 (
                     "enable_sociological_debrief",
                     "ALTER TABLE urban_sim_projects ADD COLUMN enable_sociological_debrief INTEGER NOT NULL DEFAULT 1",
+                ),
+                (
+                    "enable_pre_shift_intention_survey",
+                    "ALTER TABLE urban_sim_projects ADD COLUMN enable_pre_shift_intention_survey INTEGER NOT NULL DEFAULT 1",
                 ),
                 (
                     "competency_rubric_json",
@@ -469,6 +485,10 @@ def _ensure_urban_sim_migrations(engine) -> None:
                     "social_household_json",
                     "ALTER TABLE urban_sim_personas ADD COLUMN social_household_json TEXT",
                 ),
+                (
+                    "identity_spec_json",
+                    "ALTER TABLE urban_sim_personas ADD COLUMN identity_spec_json TEXT",
+                ),
             ]
             for col_name, ddl in persona_migrations:
                 if col_name not in persona_cols:
@@ -554,6 +574,13 @@ def _ensure_urban_sim_migrations(engine) -> None:
                     changed = True
 
                 if backfill_mulberrylane_digital_map(session, ml_proj):
+                    changed = True
+
+                from agentsociety2.backend.services.urban_sim.seed_g1_mulberrylane_identities import (
+                    backfill_mulberrylane_identity_specs,
+                )
+
+                if backfill_mulberrylane_identity_specs(session, ml_proj.id) > 0:
                     changed = True
 
         if changed:

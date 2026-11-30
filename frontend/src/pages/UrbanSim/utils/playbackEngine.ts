@@ -12,6 +12,13 @@ import type {
     UrbanSimCheckpoint,
     WorldEventsState,
 } from "../../../services/urbanSimApi";
+import {
+    compileUrbanWorldScene,
+    type CompiledUrbanWorldScene,
+    resolveZoneAwareAgentPositions,
+    routePolylineThroughCorridors,
+    sanitizeStageBubbleText,
+} from "./urbanWorldScene";
 
 export type ReplayPacingMode = "paced" | "raw";
 
@@ -20,7 +27,7 @@ export const BASE_SIM_MS_PER_REAL_SEC = 60_000;
 
 export const REPLAY_SPEED_OPTIONS = [0.1, 0.5, 1, 2, 5, 10, 30, 60] as const;
 
-export const MAX_REPLAY_EVENT_BADGES = 8;
+export const MAX_REPLAY_EVENT_BADGES = 3;
 
 export interface PositionedAgent {
     agent: AgentStatusRow;
@@ -29,6 +36,30 @@ export interface PositionedAgent {
     baseX: number;
     baseY: number;
     inTransit: boolean;
+    facingLeft?: boolean;
+    headingDeg?: number;
+}
+
+export interface CanvasSpeechBubble {
+    id: string;
+    agentId: number;
+    recipientId?: number | null;
+    x: number;
+    y: number;
+    text: string;
+    stream: string;
+    color: string;
+    isMidpoint?: boolean;
+}
+
+export interface CanvasThoughtBubble {
+    agentId: number;
+    x: number;
+    y: number;
+    text: string;
+    source: "gpu_stance" | "whisper" | "reflection" | "react" | "episode";
+    accentColor: string;
+    icon: string;
 }
 
 export interface ReplayCommArc {
@@ -71,11 +102,13 @@ export interface FormattedReplayClock {
 
 export interface PlaybackIndex {
     segmentsByAgent: Map<number, PlaybackMovementSegment[]>;
+    routedSegmentPolylines: Map<number, PolygonPoint[]>;
     zoneCenters: Map<string, [number, number]>;
     checkpointByKey: Map<string, UrbanSimCheckpoint>;
     screenshotCues: PlaybackEventCue[];
     commCues: PlaybackEventCue[];
     agentMetaById: Map<number, PlaybackAgentMeta>;
+    worldScene: CompiledUrbanWorldScene;
     minPlayheadMs: number;
     maxPlayheadMs: number;
 }
@@ -109,6 +142,8 @@ export interface EvaluatedPlaybackFrame {
     followedAgent: PositionedAgent | null;
     activeCommArcs: ReplayCommArc[];
     activeEventBadges: ReplayEventBadge[];
+    activeSpeechBubbles: CanvasSpeechBubble[];
+    activeThoughtBubbles: CanvasThoughtBubble[];
     activePipCue: PlaybackEventCue | null;
     agentScreenshotCuesCount: number;
     recentCues: PlaybackEventCue[];
@@ -443,16 +478,25 @@ export function buildPlaybackIndex(data: RunPlaybackPayload): PlaybackIndex {
         agentMetaById.set(ag.agent_id, ag);
     }
 
+    const ar = Number(data.map?.map_aspect_ratio || 1.6);
+    const worldScene = compileUrbanWorldScene(data.zones || [], data.checkpoints || [], ar);
+    const routedSegmentPolylines = new Map<number, PolygonPoint[]>();
+    for (const seg of data.movement_segments || []) {
+        routedSegmentPolylines.set(seg.seq, routePolylineThroughCorridors(seg.polyline || [], worldScene));
+    }
+
     const minPlayheadMs = Number(data.meta?.start_ms || 0);
     const maxPlayheadMs = Math.max(minPlayheadMs, Number(data.meta?.end_ms || minPlayheadMs));
 
     return {
         segmentsByAgent,
+        routedSegmentPolylines,
         zoneCenters,
         checkpointByKey,
         screenshotCues,
         commCues,
         agentMetaById,
+        worldScene,
         minPlayheadMs,
         maxPlayheadMs,
     };
@@ -468,7 +512,7 @@ export function advancePlayhead(
 ): { nextMs: number; reachedEnd: boolean } {
     const startMs = Number(data.meta?.start_ms || 0);
     const endMs = Number(data.meta?.end_ms || startMs);
-    if (!Number.isFinite(endMs) || endMs <= startMs || data.ticks.length <= 1) {
+    if (!Number.isFinite(endMs) || endMs <= startMs || data.ticks.length === 0) {
         return { nextMs: startMs, reachedEnd: true };
     }
     const safeSpeed = Number.isFinite(speed) && speed > 0 ? speed : 1;
@@ -525,7 +569,7 @@ function resolveMovementStatus(action?: string | null, inTransit?: boolean): str
 
 function badgePriority(cue: PlaybackEventCue): number {
     const st = (cue.stream || "").toUpperCase();
-    if (st === "WORLD") return 0;
+    if (st === "WORLD" || st === "WHISPER") return 0;
     if (st === "INCIDENT") return 1;
     if (st === "WEB" && !cue.ok) return 2;
     if (st === "ATLAS") return 3;
@@ -558,7 +602,15 @@ export function evaluatePlaybackFrame(
     const clock = formatReplayClock(playheadMs, tzOffset);
     const ar = Number(data.map?.map_aspect_ratio || 1.6);
 
-    const allPositionBases: Array<{ agent: AgentStatusRow; baseX: number; baseY: number; inTransit: boolean }> = [];
+    const allPositionBases: Array<{
+        agent: AgentStatusRow;
+        baseX: number;
+        baseY: number;
+        inTransit: boolean;
+        facingLeft?: boolean;
+        headingDeg?: number;
+    }> = [];
+    const motionHeadingByAgent = new Map<number, { facingLeft: boolean; headingDeg: number }>();
     let movingCount = 0;
 
     for (const meta of data.agents || []) {
@@ -603,11 +655,23 @@ export function evaluatePlaybackFrame(
         let currentActivity = tickAg?.activity || "";
         let inTransit = false;
 
-        if (activeSeg) {
+        const activeRoutedPoly = activeSeg
+            ? index.routedSegmentPolylines.get(activeSeg.seq) || activeSeg.polyline
+            : null;
+        if (activeSeg && activeRoutedPoly) {
             const { departMs, arriveMs } = getSegmentWindowMs(activeSeg, pacingMode);
             const span = Math.max(1, arriveMs - departMs);
             const frac = Math.max(0, Math.min(1, (playheadMs - departMs) / span));
-            const interp = interpolatePolylineAtFraction(activeSeg.polyline, frac, ar);
+            const interp = interpolatePolylineAtFraction(activeRoutedPoly, frac, ar);
+            const interpNext = interpolatePolylineAtFraction(activeRoutedPoly, Math.min(1, frac + 0.04), ar);
+            const dx = interpNext.x - interp.x;
+            const dy = interpNext.y - interp.y;
+            if (Math.hypot(dx, dy) > 0.01) {
+                motionHeadingByAgent.set(meta.agent_id, {
+                    facingLeft: dx < -0.05,
+                    headingDeg: Math.round((Math.atan2(dy, dx) * 180) / Math.PI),
+                });
+            }
             baseX = interp.x;
             baseY = interp.y;
             inTransit = frac > 0 && frac < 0.995;
@@ -645,6 +709,8 @@ export function evaluatePlaybackFrame(
             group_type: meta.group_type === "BQL" ? "BQL" : "RESIDENT",
             software_access_enabled: meta.group_type === "BQL",
             avatar_icon: meta.avatar_icon,
+            identity_l0_traits: meta.identity_l0_traits,
+            identity_l1_summary: meta.identity_l1_summary,
             current_zone: currentZone,
             current_x_pct: baseX,
             current_y_pct: baseY,
@@ -667,7 +733,7 @@ export function evaluatePlaybackFrame(
                 : null,
             active_segment: activeSeg
                 ? {
-                      polyline: activeSeg.polyline,
+                      polyline: activeRoutedPoly || activeSeg.polyline,
                       destination_zone: activeSeg.to_zone,
                       destination_checkpoint_key: activeSeg.checkpoint_key ?? null,
                       destination_checkpoint_name: activeSeg.checkpoint_name ?? null,
@@ -683,12 +749,48 @@ export function evaluatePlaybackFrame(
             latest_screenshot: null,
             unread_messages_count: tickAg?.unread_messages ?? 0,
             incidents_open_count: tickAg?.open_incidents_owned ?? 0,
+            inner_thought: tickAg?.inner_thought ?? null,
+            thought_source: tickAg?.thought_source ?? null,
+            active_llm_role: tickAg?.active_llm_role ?? null,
+            active_llm_model: tickAg?.active_llm_model ?? null,
+            attention_narrowed: Boolean(tickAg?.attention_narrowed),
+            routine_disrupted: Boolean(tickAg?.routine_disrupted),
+            routine_disruption_reason: tickAg?.routine_disruption_reason ?? null,
+            reflection_flash: tickAg?.reflection_flash ?? null,
+            whisper_flash: tickAg?.whisper_flash ?? null,
+            say_do_flag: tickAg?.say_do_flag ?? null,
+            l2_currently: tickAg?.l2_currently ?? null,
+            l2_concerns: tickAg?.l2_concerns ?? [],
+            recalled_memories: tickAg?.recalled_memories ?? [],
         };
 
         allPositionBases.push({ agent: row, baseX, baseY, inTransit });
     }
 
-    const allPositioned = computeRadialClusterPositions(allPositionBases, isMobile);
+    const tickDurMs = Math.max(60_000, Number(currentTick?.duration_ms || data.meta.tick_seconds * 1000 || 300_000));
+    const arcWindowMs = Math.min(240_000, Math.max(60_000, Math.round(tickDurMs * 0.35)));
+    const activeCommCuesWindow: PlaybackEventCue[] = [];
+    const commPartnerMap = new Map<number, number>();
+    for (const c of index.commCues) {
+        if (c.agent_id === null || c.recipient_id === null) continue;
+        const cMs = getCueEpochMs(c, pacingMode);
+        if (cMs <= playheadMs && playheadMs <= cMs + arcWindowMs) {
+            activeCommCuesWindow.push(c);
+            if (!commPartnerMap.has(c.agent_id)) commPartnerMap.set(c.agent_id, c.recipient_id);
+            if (!commPartnerMap.has(c.recipient_id)) commPartnerMap.set(c.recipient_id, c.agent_id);
+        }
+    }
+
+    const radialPositioned: PositionedAgent[] = computeRadialClusterPositions(allPositionBases, isMobile).map((p) => {
+        const hd = motionHeadingByAgent.get(p.agent.agent_id);
+        return hd ? { ...p, facingLeft: hd.facingLeft, headingDeg: hd.headingDeg } : p;
+    });
+    const allPositioned: PositionedAgent[] = resolveZoneAwareAgentPositions(
+        radialPositioned,
+        index.worldScene,
+        isMobile,
+        commPartnerMap
+    );
     const posByAgentId = new Map<number, PositionedAgent>();
     for (const p of allPositioned) {
         posByAgentId.set(p.agent.agent_id, p);
@@ -705,36 +807,32 @@ export function evaluatePlaybackFrame(
             ? posByAgentId.get(followAgentId) || null
             : null;
 
-    // Active COMM / Incident / Social arcs around playheadMs
-    const tickDurMs = Math.max(60_000, Number(currentTick?.duration_ms || data.meta.tick_seconds * 1000 || 300_000));
-    const arcWindowMs = Math.min(240_000, Math.max(60_000, Math.round(tickDurMs * 0.35)));
+    // Active COMM / Incident / Social arcs around playheadMs (prioritize focused agent & cap for Calm Stage)
     const activeCommArcs: ReplayCommArc[] = [];
-    for (const c of index.commCues) {
+    for (const c of activeCommCuesWindow) {
         if (c.agent_id === null || c.recipient_id === null) continue;
         const cMs = getCueEpochMs(c, pacingMode);
-        if (cMs <= playheadMs && playheadMs <= cMs + arcWindowMs) {
-            const fromPos = posByAgentId.get(c.agent_id);
-            const toPos = posByAgentId.get(c.recipient_id);
-            if (!fromPos || !toPos) continue;
-            const progress = Math.max(0.05, Math.min(1, (playheadMs - cMs) / arcWindowMs));
-            const st = (c.stream || "").toUpperCase();
-            const color =
-                st === "INCIDENT" ? "#fa541c" : st === "ATLAS" ? "#0891b2" : st === "SOCIAL" ? "#eb2f96" : "#722ed1";
-            activeCommArcs.push({
-                seq: c.seq,
-                stream: st,
-                fromAgentId: c.agent_id,
-                toAgentId: c.recipient_id,
-                fromX: fromPos.renderX,
-                fromY: fromPos.renderY,
-                toX: toPos.renderX,
-                toY: toPos.renderY,
-                progress,
-                label: c.summary.slice(0, 64),
-                color,
-            });
-            if (activeCommArcs.length >= 12) break;
-        }
+        const fromPos = posByAgentId.get(c.agent_id);
+        const toPos = posByAgentId.get(c.recipient_id);
+        if (!fromPos || !toPos) continue;
+        const progress = Math.max(0.05, Math.min(1, (playheadMs - cMs) / arcWindowMs));
+        const st = (c.stream || "").toUpperCase();
+        const color =
+            st === "INCIDENT" ? "#fa541c" : st === "ATLAS" ? "#0891b2" : st === "SOCIAL" ? "#eb2f96" : "#722ed1";
+        activeCommArcs.push({
+            seq: c.seq,
+            stream: st,
+            fromAgentId: c.agent_id,
+            toAgentId: c.recipient_id,
+            fromX: fromPos.renderX,
+            fromY: fromPos.renderY,
+            toX: toPos.renderX,
+            toY: toPos.renderY,
+            progress,
+            label: sanitizeStageBubbleText(c.summary, "speech") || c.summary.slice(0, 56),
+            color,
+        });
+        if (activeCommArcs.length >= 6) break;
     }
 
     // Counters, Recent Cues, Callout Badges & PiP Web Screenshot selection
@@ -799,6 +897,10 @@ export function evaluatePlaybackFrame(
                         : st === "ATLAS"
                           ? "#0891b2"
                           : "#722ed1";
+            let cleanBadgeText = sanitizeStageBubbleText(c.summary, "speech");
+            if (!cleanBadgeText || /^(?:https?:)?\/\//i.test(cleanBadgeText)) {
+                cleanBadgeText = st === "WEB" ? (c.ok ? "🌐 Web App" : "⚠ Lỗi Web App") : c.action || st;
+            }
             candidateBadges.push({
                 prio: badgePriority(c),
                 badge: {
@@ -809,7 +911,7 @@ export function evaluatePlaybackFrame(
                     y: by,
                     stream: st,
                     ok: c.ok,
-                    text: c.summary.slice(0, 42),
+                    text: cleanBadgeText.slice(0, 36),
                     color,
                 },
             });
@@ -817,16 +919,6 @@ export function evaluatePlaybackFrame(
     }
 
     candidateBadges.sort((a, b) => a.prio - b.prio || b.badge.seq - a.badge.seq);
-    const dedupAgents = new Set<string>();
-    const activeEventBadges: ReplayEventBadge[] = [];
-    for (const item of candidateBadges) {
-        const key = item.badge.agentId !== null ? `a:${item.badge.agentId}` : `z:${item.badge.zoneKey || item.badge.seq}`;
-        if (dedupAgents.has(key)) continue;
-        dedupAgents.add(key);
-        activeEventBadges.push(item.badge);
-        if (activeEventBadges.length >= MAX_REPLAY_EVENT_BADGES) break;
-    }
-
     recentCues.reverse();
     const trimmedRecent = recentCues.slice(0, 15);
     const activePipCue =
@@ -841,6 +933,112 @@ export function evaluatePlaybackFrame(
         closed_checkpoints: currentTick?.closed_checkpoints || [],
     };
 
+    // Synthesize non-overlapping Smallville Speech & Thought bubbles (Calm Stage Spotlight Budget)
+    const selectedNum = typeof selectedAgentId === "number" ? selectedAgentId : null;
+    const totalBubbleBudget = isMobile ? 1 : 2;
+    const sortedArcsForBubbles = [...activeCommArcs].sort((a, b) => {
+        const aFocus = a.fromAgentId === followAgentId || a.fromAgentId === selectedNum ? 0 : 1;
+        const bFocus = b.fromAgentId === followAgentId || b.fromAgentId === selectedNum ? 0 : 1;
+        return aFocus - bFocus || b.seq - a.seq;
+    });
+    const activeSpeechBubbles: CanvasSpeechBubble[] = [];
+    const occupiedBubbleCoords: Array<{ x: number; y: number }> = [];
+    for (const arc of sortedArcsForBubbles) {
+        if (activeSpeechBubbles.length >= 1) break;
+        const cleanText = sanitizeStageBubbleText(arc.label, "speech");
+        if (!cleanText) continue;
+        const bx = arc.fromX;
+        const by = arc.fromY;
+        const tooClose = occupiedBubbleCoords.some((pt) => Math.hypot(pt.x - bx, pt.y - by) < 22);
+        if (tooClose) continue;
+        occupiedBubbleCoords.push({ x: bx, y: by });
+        activeSpeechBubbles.push({
+            id: `sp-${arc.seq}`,
+            agentId: arc.fromAgentId,
+            recipientId: arc.toAgentId,
+            x: bx,
+            y: by,
+            text: cleanText,
+            stream: arc.stream,
+            color: arc.color,
+        });
+    }
+
+    const thoughtCandidates: Array<{ prio: number; bubble: CanvasThoughtBubble }> = [];
+    for (const p of positionedAgents) {
+        const ag = p.agent;
+        if (!ag.inner_thought) continue;
+        const cleanThought = sanitizeStageBubbleText(ag.inner_thought, "thought");
+        if (!cleanThought) continue;
+        const src = ag.thought_source || "episode";
+        const isFocus = ag.agent_id === followAgentId || ag.agent_id === selectedNum;
+        let prio = 5;
+        if (isFocus) prio = 0;
+        else if (ag.whisper_flash) prio = 1;
+        else if (src === "gpu_stance") prio = 2;
+        else if (ag.reflection_flash && (ag.reflection_flash.depth || 1) >= 2) prio = 3;
+        else if (ag.say_do_flag) prio = 3;
+        else if (src === "reflection") prio = 4;
+
+        const accentColor =
+            src === "whisper"
+                ? "#0891b2"
+                : src === "gpu_stance"
+                  ? "#7c3aed"
+                  : src === "reflection"
+                    ? "#9333ea"
+                    : "#475569";
+        const icon =
+            src === "whisper"
+                ? "🩵"
+                : src === "reflection"
+                  ? "💡"
+                  : src === "gpu_stance"
+                    ? "🧠"
+                    : "💭";
+        thoughtCandidates.push({
+            prio,
+            bubble: {
+                agentId: ag.agent_id,
+                x: p.renderX,
+                y: p.renderY,
+                text: cleanThought,
+                source: src,
+                accentColor,
+                icon,
+            },
+        });
+    }
+    thoughtCandidates.sort((a, b) => a.prio - b.prio);
+    const activeThoughtBubbles: CanvasThoughtBubble[] = [];
+    for (const item of thoughtCandidates) {
+        if (activeSpeechBubbles.length + activeThoughtBubbles.length >= totalBubbleBudget) break;
+        const tooClose = occupiedBubbleCoords.some(
+            (pt) => Math.hypot(pt.x - item.bubble.x, pt.y - item.bubble.y) < 22
+        );
+        if (tooClose) continue;
+        occupiedBubbleCoords.push({ x: item.bubble.x, y: item.bubble.y });
+        activeThoughtBubbles.push(item.bubble);
+    }
+
+    const dedupAgents = new Set<string>();
+    const bubbleAgentIds = new Set<number>([
+        ...activeSpeechBubbles.map((b) => b.agentId),
+        ...activeThoughtBubbles.map((b) => b.agentId),
+    ]);
+    const activeEventBadges: ReplayEventBadge[] = [];
+    for (const item of candidateBadges) {
+        if (item.badge.agentId !== null && bubbleAgentIds.has(item.badge.agentId)) continue;
+        if (occupiedBubbleCoords.some((pt) => Math.hypot(pt.x - item.badge.x, pt.y - item.badge.y) < 16)) {
+            continue;
+        }
+        const key = item.badge.agentId !== null ? `a:${item.badge.agentId}` : `z:${item.badge.zoneKey || item.badge.seq}`;
+        if (dedupAgents.has(key)) continue;
+        dedupAgents.add(key);
+        activeEventBadges.push(item.badge);
+        if (activeEventBadges.length >= MAX_REPLAY_EVENT_BADGES) break;
+    }
+
     const tickMetrics = currentTick?.env_metrics;
 
     return {
@@ -851,6 +1049,8 @@ export function evaluatePlaybackFrame(
         followedAgent,
         activeCommArcs,
         activeEventBadges,
+        activeSpeechBubbles,
+        activeThoughtBubbles,
         activePipCue,
         agentScreenshotCuesCount,
         recentCues: trimmedRecent,

@@ -108,7 +108,11 @@ def check_life_state_gate(run_dir: Path | str | None, agent_id: int) -> tuple[bo
 
 
 def _infer_workspace_root_from_vault(vault_path: Path) -> Path | None:
-    cur = vault_path.resolve().parent
+    resolved_parent = vault_path.resolve().parent
+    isolated_ws = resolved_parent / "_isolated_urban_sim_ws"
+    if (isolated_ws / ".agentsociety").is_dir():
+        return isolated_ws
+    cur = resolved_parent
     while cur.parent != cur:
         if (cur / ".agentsociety").is_dir():
             return cur

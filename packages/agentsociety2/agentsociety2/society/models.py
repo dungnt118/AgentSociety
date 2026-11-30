@@ -192,7 +192,19 @@ class QuestionnaireStep(BaseModel):
     questions: list[QuestionItem] = Field(..., min_length=1, description="题目列表")
 
 
-StepUnion = RunStep | AskStep | InterveneStep | QuestionnaireStep
+class WhisperStep(BaseModel):
+    """Can thiệp thì thầm nội tâm phản thực tế (Gate G4 — INV-H07)."""
+
+    type: Literal["whisper"] = Field("whisper", description="步骤类型")
+    target_agent_ids: list[int] | None = Field(
+        None, description="Danh sách agent_id nhận thì thầm; None = toàn bộ agent"
+    )
+    thought: str = Field(..., min_length=1, description="Nội dung suy nghĩ nội tâm")
+    poignancy: float = Field(0.85, ge=0.0, le=1.0, description="Độ nổi bật ký ức")
+    branch_label: str | None = Field(None, description="Nhãn nhánh phản thực tế")
+
+
+StepUnion = RunStep | AskStep | InterveneStep | QuestionnaireStep | WhisperStep
 
 
 class StepsConfig(BaseModel):

@@ -242,6 +242,7 @@ class AgentMemoryStore:
             # every tick.
             "consolidation_empty_streak": 0,
             "consolidation_cooldown_until_step": 0,
+            "last_accessed_by_id": {},
         }
 
     def read_state(self) -> dict[str, Any]:
@@ -454,13 +455,27 @@ class AgentMemoryStore:
         limit = max(1, int(limit or 8))
         return self.iter_episodes()[-limit:]
 
-    def search(self, query: str, *, limit: int = 20) -> list[dict[str, Any]]:
-        """按子串搜索记忆 episodes。
-
-        :param query: 在序列化后的 episode 中搜索的大小写不敏感子串。
-        :param limit: 返回的最大匹配数量。
-        :returns: 匹配的 episode 字典,最新在前。
-        """
+    def search(
+        self,
+        query: str,
+        *,
+        limit: int = 20,
+        retrieval_mode_override: str | None = None,
+        sim_time: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        """Tìm kiếm episodes; giữ ``substring`` làm mặc định tương thích G0 hoặc gọi 3D khi chỉ định."""
+        if retrieval_mode_override in {"hybrid_3d", "hybrid_3d_embedding", "lexical_bm25_fallback"}:
+            items, _ = self.search_3d(
+                query,
+                sim_time=sim_time,
+                limit=limit,
+                retrieval_mode_override=(
+                    "lexical_bm25_fallback"
+                    if retrieval_mode_override == "lexical_bm25_fallback"
+                    else None
+                ),
+            )
+            return items
         q = str(query or "").strip().lower()
         if not q:
             return []
@@ -473,6 +488,141 @@ class AgentMemoryStore:
             if len(matches) >= limit:
                 break
         return matches
+
+    def get_last_accessed_map(self) -> dict[str, str]:
+        """Trả ánh xạ ``item_id -> sim_time ISO`` lần truy xuất gần nhất."""
+        state = self.read_state()
+        raw = state.get("last_accessed_by_id")
+        if not isinstance(raw, dict):
+            return {}
+        return {str(k): str(v) for k, v in raw.items() if str(k).strip() and str(v).strip()}
+
+    def touch_last_accessed(self, item_ids: list[str], sim_time_iso: str) -> None:
+        """Cập nhật ``last_accessed`` theo đồng hồ giả lập vào ``memory/state.json``."""
+        clean_time = str(sim_time_iso or "").strip()
+        clean_ids = [str(iid).strip() for iid in item_ids if str(iid).strip()]
+        if not clean_time or not clean_ids:
+            return
+        state = self.read_state()
+        cur = state.get("last_accessed_by_id")
+        if not isinstance(cur, dict):
+            cur = {}
+        changed = False
+        for iid in clean_ids:
+            if cur.get(iid) != clean_time:
+                cur[iid] = clean_time
+                changed = True
+        if changed:
+            # Giới hạn kích thước map để state.json luôn gọn
+            if len(cur) > 2000:
+                keys = list(cur.keys())[-2000:]
+                cur = {k: cur[k] for k in keys}
+            state["last_accessed_by_id"] = cur
+            self.write_state(state)
+
+    def _gather_3d_candidates(self, *, include_reflections: bool) -> list[dict[str, Any]]:
+        candidates: list[dict[str, Any]] = [
+            {**ep, "_source_kind": "episode"} for ep in self.iter_episodes()
+        ]
+        if include_reflections:
+            from agentsociety2.agent.reflection import ReflectionStore
+
+            rstore = ReflectionStore(self.root)
+            for rn in rstore.active_nodes():
+                rec = rn.model_dump(mode="json")
+                rec["_source_kind"] = "reflection"
+                rec["time"] = rn.sim_time
+                candidates.append(rec)
+        return candidates
+
+    @staticmethod
+    def _format_3d_records(
+        scored: list[Any], *, include_scores: bool = True
+    ) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for item in scored:
+            rec = dict(item.record)
+            if include_scores:
+                rec["_retrieval"] = {
+                    "source_kind": item.source_kind,
+                    "recency_score": item.recency_score,
+                    "relevance_score": item.relevance_score,
+                    "importance_score": item.importance_score,
+                    "final_score": item.final_score,
+                    "retrieval_mode": item.retrieval_mode,
+                    "depth": item.depth,
+                    "evidence_steps": item.evidence_steps,
+                }
+            out.append(rec)
+        return out
+
+    async def asearch_3d(
+        self,
+        query: str,
+        *,
+        sim_time: datetime | None = None,
+        limit: int = 20,
+        retrieval_mode_override: str | None = None,
+        weights: Any = None,
+        include_reflections: bool = True,
+        update_last_accessed: bool = True,
+        embed_fn: Any = None,
+    ) -> tuple[list[dict[str, Any]], str]:
+        """Truy xuất 3 chiều bất đồng bộ (Recency × Relevance × Importance) kèm cập nhật ``last_accessed``."""
+        from agentsociety2.agent.memory_retrieval import HybridMemoryRetriever
+
+        candidates = self._gather_3d_candidates(include_reflections=include_reflections)
+        if not candidates or not str(query or "").strip():
+            return [], "substring" if retrieval_mode_override == "substring" else "lexical_bm25_fallback"
+
+        retriever = HybridMemoryRetriever(self.root, weights=weights, embed_fn=embed_fn)
+        scored, mode = await retriever.aretrieve(
+            query,
+            candidates,
+            sim_time=sim_time,
+            limit=max(1, int(limit or 20)),
+            last_accessed_map=self.get_last_accessed_map(),
+            retrieval_mode_override=retrieval_mode_override,
+        )
+        if update_last_accessed and scored and isinstance(sim_time, datetime):
+            self.touch_last_accessed(
+                [s.item_id for s in scored], sim_time.isoformat()
+            )
+        return self._format_3d_records(scored), mode
+
+    def search_3d(
+        self,
+        query: str,
+        *,
+        sim_time: datetime | None = None,
+        limit: int = 20,
+        retrieval_mode_override: str | None = None,
+        weights: Any = None,
+        include_reflections: bool = True,
+        update_last_accessed: bool = True,
+        embed_fn: Any = None,
+    ) -> tuple[list[dict[str, Any]], str]:
+        """Truy xuất 3 chiều đồng bộ (Recency × Relevance × Importance)."""
+        from agentsociety2.agent.memory_retrieval import HybridMemoryRetriever
+
+        candidates = self._gather_3d_candidates(include_reflections=include_reflections)
+        if not candidates or not str(query or "").strip():
+            return [], "substring" if retrieval_mode_override == "substring" else "lexical_bm25_fallback"
+
+        retriever = HybridMemoryRetriever(self.root, weights=weights, embed_fn=embed_fn)
+        scored, mode = retriever.retrieve_sync(
+            query,
+            candidates,
+            sim_time=sim_time,
+            limit=max(1, int(limit or 20)),
+            last_accessed_map=self.get_last_accessed_map(),
+            retrieval_mode_override=retrieval_mode_override,
+        )
+        if update_last_accessed and scored and isinstance(sim_time, datetime):
+            self.touch_last_accessed(
+                [s.item_id for s in scored], sim_time.isoformat()
+            )
+        return self._format_3d_records(scored), mode
 
     def read_ids(self, ids: list[str]) -> list[dict[str, Any]]:
         """按 id 精确读取记忆 episodes。

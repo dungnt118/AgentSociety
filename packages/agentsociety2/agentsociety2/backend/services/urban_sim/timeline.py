@@ -886,14 +886,97 @@ def build_agent_timeline(
     aid = int(persona["agent_id"])
     agent_root = (run_dir / "agents" / f"agent_{aid:04d}").resolve()
 
-    # 1. Hồ sơ trí nhớ dài hạn, việc cần làm & sổ tay tự học
+    # 1. Hồ sơ trí nhớ dài hạn, việc cần làm, sổ tay tự học & trạng thái Bản sắc / Tri thức (G1)
     memory_md = ""
     todos: list[dict[str, Any]] = []
     notes: list[dict[str, Any]] = []
     episodes_by_step: dict[int, list[dict[str, Any]]] = {}
     all_episodes_count = 0
+    identity_spec: dict[str, Any] | None = None
+    identity_l2_current: dict[str, Any] | None = None
+    identity_l2_history: list[dict[str, Any]] = []
+    epistemic_map_data: dict[str, Any] | None = None
+    routine_disruptions: list[dict[str, Any]] = []
+    reflections_list: list[dict[str, Any]] = []
+    attention_events: list[dict[str, Any]] = []
+    attention_by_step: dict[int, dict[str, Any]] = {}
+    episodes_flat: list[dict[str, Any]] = []
 
     if agent_root.is_dir() and not agent_root.is_symlink():
+        agent_json_path = agent_root / "AGENT.json"
+        if _is_within_root(agent_json_path, agent_root):
+            aj = _safe_read_json(agent_json_path)
+            aj_prof = aj.get("profile") if isinstance(aj.get("profile"), dict) else {}
+            if isinstance(aj_prof.get("identity_spec"), dict):
+                identity_spec = aj_prof["identity_spec"]
+
+        l2_path = agent_root / "state" / "identity_l2.json"
+        if _is_within_root(l2_path, agent_root):
+            l2_obj = _safe_read_json(l2_path)
+            if l2_obj:
+                identity_l2_current = l2_obj
+
+        l2_hist_path = agent_root / "state" / "identity_l2_history.jsonl"
+        if _is_within_root(l2_hist_path, agent_root) and l2_hist_path.is_file() and not l2_hist_path.is_symlink():
+            for line in _safe_read_text(l2_hist_path, max_bytes=512 * 1024).splitlines():
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    rec = json.loads(s)
+                    if isinstance(rec, dict):
+                        identity_l2_history.append(rec)
+                except ValueError:
+                    continue
+
+        ep_map_path = agent_root / "state" / "epistemic_map.json"
+        if _is_within_root(ep_map_path, agent_root):
+            em_obj = _safe_read_json(ep_map_path)
+            if em_obj:
+                epistemic_map_data = em_obj
+
+        disrupt_path = agent_root / "state" / "routine_disruptions.jsonl"
+        if _is_within_root(disrupt_path, agent_root) and disrupt_path.is_file() and not disrupt_path.is_symlink():
+            for line in _safe_read_text(disrupt_path, max_bytes=256 * 1024).splitlines():
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    rec = json.loads(s)
+                    if isinstance(rec, dict):
+                        routine_disruptions.append(rec)
+                except ValueError:
+                    continue
+
+        att_path = agent_root / "state" / "attention_events.jsonl"
+        if _is_within_root(att_path, agent_root) and att_path.is_file() and not att_path.is_symlink():
+            for line in _safe_read_text(att_path, max_bytes=256 * 1024).splitlines():
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    rec = json.loads(s)
+                    if isinstance(rec, dict):
+                        attention_events.append(rec)
+                        st_att = rec.get("step")
+                        if isinstance(st_att, int) and st_att > 0:
+                            attention_by_step[st_att] = rec
+                except ValueError:
+                    continue
+
+        ref_path = agent_root / "memory" / "reflections.jsonl"
+        if _is_within_root(ref_path, agent_root) and ref_path.is_file() and not ref_path.is_symlink():
+            for line in _safe_read_text(ref_path, max_bytes=512 * 1024).splitlines():
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    rec = json.loads(s)
+                    if isinstance(rec, dict):
+                        reflections_list.append(rec)
+                except ValueError:
+                    continue
+
         mem_path = agent_root / "MEMORY.md"
         if _is_within_root(mem_path, agent_root):
             memory_md = _safe_read_text(mem_path, max_bytes=64 * 1024)
@@ -919,18 +1002,18 @@ def build_agent_timeline(
                     continue
                 step_idx = int(ep.get("step_index") or ep.get("step_count") or 1)
                 ep_type = str(ep.get("type") or "observation").strip()
-                episodes_by_step.setdefault(step_idx, []).append(
-                    {
-                        "id": str(ep.get("id") or ""),
-                        "step_index": step_idx,
-                        "time": ep.get("time"),
-                        "type": ep_type,
-                        "type_label": _EPISODE_TYPE_LABELS_VI.get(ep_type, ep_type),
-                        "importance": ep.get("importance"),
-                        "keywords": list(ep.get("keywords") or [])[:8],
-                        "text": str(ep.get("text") or "").strip(),
-                    }
-                )
+                ep_item = {
+                    "id": str(ep.get("id") or ""),
+                    "step_index": step_idx,
+                    "time": ep.get("time"),
+                    "type": ep_type,
+                    "type_label": _EPISODE_TYPE_LABELS_VI.get(ep_type, ep_type),
+                    "importance": ep.get("importance"),
+                    "keywords": list(ep.get("keywords") or [])[:8],
+                    "text": str(ep.get("text") or "").strip(),
+                }
+                episodes_by_step.setdefault(step_idx, []).append(ep_item)
+                episodes_flat.append(ep_item)
                 all_episodes_count += 1
 
         notes_dir = agent_root / "notes"
@@ -1433,6 +1516,7 @@ def build_agent_timeline(
             if t.get("thought")
         ]
 
+        att_ev = attention_by_step.get(st)
         steps_out.append(
             {
                 "step_index": st,
@@ -1457,6 +1541,8 @@ def build_agent_timeline(
                 "technical_turns": tech_turns,
                 "technical_turn_count": len([t for t in tech_turns if int(t.get("turn") or 0) > 0]),
                 "technical_tool_count": tool_call_count,
+                "attention_narrowed": bool(att_ev and att_ev.get("attention_narrowed")),
+                "attention_event": att_ev,
             }
         )
 
@@ -1483,6 +1569,17 @@ def build_agent_timeline(
     ):
         web_app_name = "Demego QLTN"
 
+    ep_counts = {"mastered": 0, "learned": 0, "unknown": 0}
+    if isinstance(epistemic_map_data, dict):
+        for bucket_name in ("spatial_zones", "web_routes", "external_channels", "procedures"):
+            b = epistemic_map_data.get(bucket_name)
+            if isinstance(b, dict):
+                for entry in b.values():
+                    if isinstance(entry, dict):
+                        st_k = str(entry.get("status") or "unknown")
+                        if st_k in ep_counts:
+                            ep_counts[st_k] += 1
+
     return {
         "web_app_name": web_app_name,
         "agent": {
@@ -1507,11 +1604,28 @@ def build_agent_timeline(
             "related_incidents_count": len(all_related_incidents),
             "notes_count": len(notes),
             "todos_count": len(todos),
+            "identity_revisions_count": len(identity_l2_history),
+            "epistemic_known_count": ep_counts["mastered"],
+            "epistemic_learned_count": ep_counts["learned"],
+            "epistemic_unknown_count": ep_counts["unknown"],
+            "routine_disruptions_count": len(routine_disruptions),
+            "reflections_count": len(reflections_list),
+            "max_reflection_depth": max((int(r.get("depth") or 1) for r in reflections_list), default=0),
+            "post_tool_lessons_count": sum(1 for r in reflections_list if r.get("kind") == "post_tool_lesson"),
+            "attention_narrowed_count": sum(1 for a in attention_events if a.get("attention_narrowed")),
         },
         "steps": steps_out,
         "support_threads": support_threads,
         "memory_md": memory_md,
+        "episodes": episodes_flat,
+        "reflections": reflections_list,
+        "attention_events": attention_events,
         "todos": todos,
         "notes": notes,
         "all_related_incidents": all_related_incidents,
+        "identity_spec": identity_spec,
+        "identity_l2_current": identity_l2_current,
+        "identity_l2_history": identity_l2_history,
+        "epistemic_map": epistemic_map_data,
+        "routine_disruptions": routine_disruptions,
     }

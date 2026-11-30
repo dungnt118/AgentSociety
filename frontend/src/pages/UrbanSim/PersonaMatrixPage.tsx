@@ -7,6 +7,7 @@ import {
     PlusOutlined,
     SearchOutlined,
     ThunderboltOutlined,
+    UserSwitchOutlined,
     WarningOutlined,
 } from "@ant-design/icons";
 import {
@@ -42,12 +43,69 @@ import {
     PersonaProfileTraits,
     PersonaPsychConfig,
     PersonaSocialHouseholdConfig,
+    PersonIdentitySpec,
     urbanSimApi,
     UrbanSimPersona,
     UrbanSimProjectSummary,
     UrbanSimSkillOption,
     UrbanSimZone,
 } from "../../services/urbanSimApi";
+import { PersonaGroundingModal } from "./components/PersonaGroundingModal";
+import { PersonaIdentityEditorTab } from "./components/PersonaIdentityEditorTab";
+
+function createDefaultIdentitySpec(fullName = "", roleTitle = "", homeZone = ""): PersonIdentitySpec {
+    return {
+        schema_version: 1,
+        l0: {
+            core_traits: ["Thực tế", "Cẩn trọng trong công việc"],
+            decision_biases: ["Ưu tiên cách xử lý quen thuộc"],
+            big_five_anchor: {
+                openness: 0.5,
+                conscientiousness: 0.6,
+                extraversion: 0.5,
+                agreeableness: 0.55,
+                neuroticism: 0.45,
+            },
+        },
+        l1: {
+            life_texture: fullName
+                ? `${fullName} (${roleTitle || "Thành viên"}) sinh hoạt và làm việc quanh khu vực ${homeZone || "trung tâm"}.`
+                : "",
+            quirks: [],
+            contradictions: [
+                {
+                    stated: "Muốn xử lý công việc nhanh gọn và tự chủ.",
+                    actual_tendency: "Gặp giao diện lạ hoặc rắc rối quá 2 lần sẽ chững lại và đi hỏi hỗ trợ.",
+                    trigger: "Gặp lỗi màn hình hoặc quy trình chưa từng thao tác",
+                },
+            ],
+            friction_thresholds: {
+                max_web_retries_before_help: 2,
+                stress_abandon_threshold: 0.72,
+                refusal_propensity: 0.45,
+                fatigue_disruption_threshold: 0.75,
+            },
+            grounding_mode: "exploratory_enriched",
+            calibration_label: "UNVERIFIED_EXPLORATORY",
+            consent_id: null,
+            anonymized: false,
+        },
+        l2: {
+            day_index: 1,
+            sim_date: "",
+            currently: "Bắt đầu ngày mới theo nhịp sinh hoạt và công việc quen thuộc.",
+            daily_outlook: "Giải quyết tốt việc phát sinh trong ngày.",
+            active_concerns: [],
+            recent_impressions: {},
+            evidence_step_refs: [],
+        },
+        initial_epistemic_seed: {
+            spatial_zones: homeZone ? { [homeZone]: { status: "mastered", confidence: 0.95 } } : {},
+            web_routes: {},
+            procedures: {},
+        },
+    };
+}
 
 function defaultSocialHouseholdConfig(agentId?: number, homeZone?: string): PersonaSocialHouseholdConfig {
     return {
@@ -215,6 +273,9 @@ export default function PersonaMatrixPage() {
     const [psychTouched, setPsychTouched] = useState(false);
     const [drawerHousehold, setDrawerHousehold] = useState<PersonaSocialHouseholdConfig>(defaultSocialHouseholdConfig());
     const [householdTouched, setHouseholdTouched] = useState(false);
+    const [drawerIdentity, setDrawerIdentity] = useState<PersonIdentitySpec>(createDefaultIdentitySpec());
+    const [identityTouched, setIdentityTouched] = useState(false);
+    const [groundingModalOpen, setGroundingModalOpen] = useState(false);
     const [form] = Form.useForm<PersonaFormValues>();
 
     const reloadData = useCallback(async () => {
@@ -254,7 +315,10 @@ export default function PersonaMatrixPage() {
         setEditing(persona);
         setPsychTouched(false);
         setHouseholdTouched(false);
+        setIdentityTouched(false);
         if (persona) {
+            const defId = createDefaultIdentitySpec(persona.full_name, persona.role_title, persona.home_zone);
+            setDrawerIdentity(persona.identity_spec ? { ...defId, ...persona.identity_spec } : defId);
             const defHh = defaultSocialHouseholdConfig(persona.agent_id, persona.home_zone);
             const curHh = persona.social_household;
             setDrawerHousehold(
@@ -318,6 +382,7 @@ export default function PersonaMatrixPage() {
         } else {
             setDrawerPsych(defaultPsychConfig());
             setDrawerHousehold(defaultSocialHouseholdConfig(undefined, zones[0]?.zone_key));
+            setDrawerIdentity(createDefaultIdentitySpec("", "Nhân sự BQL", zones[0]?.zone_key || ""));
             form.setFieldsValue({
                 full_name: "",
                 role_code: "BQL_STAFF",
@@ -410,6 +475,9 @@ export default function PersonaMatrixPage() {
         }
         if (householdTouched || editing?.social_household) {
             payload.social_household = drawerHousehold;
+        }
+        if (identityTouched || editing?.identity_spec) {
+            payload.identity_spec = drawerIdentity;
         }
         if (values.clear_password) {
             payload.clear_password = true;
@@ -540,11 +608,28 @@ export default function PersonaMatrixPage() {
             render: (_, p) => {
                 const traits = p.profile_traits || {};
                 const customSkillCount = (p.default_activated_skill_ids || []).length;
+                const webRoutes = p.identity_spec?.initial_epistemic_seed?.web_routes || {};
+                const masteredRoutesCount = Object.values(webRoutes).filter(
+                    (entry) => entry?.status === "mastered" || entry?.status === "learned"
+                ).length;
                 return (
                     <Space direction="vertical" size={2}>
-                        <Tag color={p.group_type === "BQL" ? "blue" : "purple"}>
-                            {p.group_type === "BQL" ? "Ban Quản lý (BQL)" : "Cư dân Chủ hộ"}
-                        </Tag>
+                        <Space wrap size={4}>
+                            <Tag color={p.group_type === "BQL" ? "blue" : "purple"}>
+                                {p.group_type === "BQL" ? "Ban Quản lý (BQL)" : "Cư dân Chủ hộ"}
+                            </Tag>
+                            <Tag color={p.identity_spec ? "green" : "default"} style={{ fontSize: 11, marginInlineEnd: 0 }}>
+                                {p.identity_spec ? "3 Lớp L0–L2" : "Cơ bản"}
+                            </Tag>
+                            {p.group_type === "BQL" && p.identity_spec && (
+                                <Tag
+                                    color={masteredRoutesCount > 0 ? "geekblue" : "gold"}
+                                    style={{ fontSize: 11, marginInlineEnd: 0 }}
+                                >
+                                    {masteredRoutesCount > 0 ? "Kỳ cựu" : "Người mới"}
+                                </Tag>
+                            )}
+                        </Space>
                         <Text type="secondary" style={{ fontSize: 11 }}>
                             Khu vực: {p.home_zone}
                         </Text>
@@ -669,6 +754,9 @@ export default function PersonaMatrixPage() {
                         </Col>
                         <Col xs={24} md={8} style={{ display: "flex", justifyContent: "flex-end" }}>
                             <Space wrap>
+                                <Button icon={<UserSwitchOutlined />} onClick={() => setGroundingModalOpen(true)}>
+                                    Làm giàu Nhân cách / Nạp Phỏng vấn
+                                </Button>
                                 <Button icon={<ThunderboltOutlined />} onClick={() => setSampleModalOpen(true)}>
                                     Sinh tâm lý theo Seed
                                 </Button>
@@ -1388,10 +1476,33 @@ export default function PersonaMatrixPage() {
                                     </Space>
                                 ),
                             },
+                            {
+                                key: "identity_iss",
+                                label: "Bản sắc 3 lớp & Ngưỡng hành vi",
+                                children: (
+                                    <PersonaIdentityEditorTab
+                                        spec={drawerIdentity}
+                                        homeZone={editing?.home_zone || form.getFieldValue("home_zone") || ""}
+                                        groupType={editing?.group_type || form.getFieldValue("group_type") || "BQL"}
+                                        onChange={(next) => {
+                                            setIdentityTouched(true);
+                                            setDrawerIdentity(next);
+                                        }}
+                                    />
+                                ),
+                            },
                         ]}
                     />
                 </Form>
             </Drawer>
+
+            <PersonaGroundingModal
+                open={groundingModalOpen}
+                projectId={projectId}
+                personas={personas}
+                onClose={() => setGroundingModalOpen(false)}
+                onCompleted={reloadData}
+            />
 
             <Modal
                 title="Sinh tâm lý & năng lực theo Seed"

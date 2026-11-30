@@ -67,6 +67,7 @@ class _RunEventsIndexState:
     per_agent_events: dict[int, dict[str, Any]] = field(default_factory=dict)
     agent_trails: dict[int, deque[dict[str, Any]]] = field(default_factory=dict)
     recent_movements: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=30))
+    recent_comm_arcs: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=16))
     live_move_overlay: dict[int, tuple[int, dict[str, Any]]] = field(default_factory=dict)
     agent_last_seq: dict[int, int] = field(default_factory=dict)
 
@@ -169,6 +170,7 @@ class IncrementalEventsIndex:
                 },
                 "agent_trails": {aid: list(tr) for aid, tr in state.agent_trails.items()},
                 "recent_movements": list(reversed(list(state.recent_movements))),
+                "recent_comm_arcs": list(reversed(list(state.recent_comm_arcs))),
                 "live_move_overlay": live_overlay,
                 "agent_last_seq": dict(state.agent_last_seq),
             }
@@ -288,6 +290,27 @@ class IncrementalEventsIndex:
                 prev_ov = state.live_move_overlay.get(raw_aid)
                 if prev_ov is None or seq_val >= prev_ov[0]:
                     state.live_move_overlay[raw_aid] = (seq_val, mv_pt)
+
+            if st in {"COMM", "INCIDENT", "SOCIAL"}:
+                det_comm = ev.get("details") if isinstance(ev.get("details"), dict) else {}
+                rec_raw = det_comm.get("recipient_id")
+                if rec_raw is None:
+                    rec_raw = det_comm.get("assigned_to_id")
+                try:
+                    rec_id = int(rec_raw) if rec_raw is not None else None
+                except (TypeError, ValueError):
+                    rec_id = None
+                if rec_id is not None and rec_id != raw_aid:
+                    state.recent_comm_arcs.append(
+                        {
+                            "seq": seq_val,
+                            "stream": st,
+                            "from_agent_id": raw_aid,
+                            "to_agent_id": rec_id,
+                            "summary": str(ev.get("summary") or "").strip()[:140],
+                            "sim_time": ev.get("sim_time"),
+                        }
+                    )
 
 
 GLOBAL_EVENTS_INDEX = IncrementalEventsIndex()

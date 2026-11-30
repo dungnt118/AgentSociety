@@ -1,0 +1,43 @@
+schema_version: 1
+model:
+  base_model: Qwen/Qwen2.5-7B-Instruct
+  supported_alternatives:
+    - Qwen/Qwen2.5-14B-Instruct
+    - meta-llama/Llama-3.1-8B-Instruct
+  max_seq_length: 2048
+  load_in_4bit: true
+lora:
+  r: 16
+  lora_alpha: 32
+  lora_dropout: 0.05
+  bias: none
+  task_type: CAUSAL_LM
+  target_modules:
+    - q_proj
+    - k_proj
+    - v_proj
+    - o_proj
+    - gate_proj
+    - up_proj
+    - down_proj
+training:
+  num_train_epochs: 3
+  per_device_train_batch_size: 4
+  gradient_accumulation_steps: 4
+  learning_rate: 1.5e-4
+  warmup_ratio: 0.08
+  lr_scheduler_type: cosine
+  weight_decay: 0.01
+  bf16: true
+  seed: 42
+dataset:
+  train_ratio: 0.80
+  val_ratio: 0.10
+  holdout_ratio: 0.10
+  require_consent_audit: true
+  require_pii_scrub: true
+serving:
+  backend: vllm
+  served_model_name: behavior-lora
+  recommended_temperature: 0.82
+  thinking_policy: off

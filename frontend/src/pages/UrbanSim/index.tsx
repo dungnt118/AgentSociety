@@ -83,7 +83,10 @@ interface ProjectFormValues {
     max_cost_usd_per_run: number;
     pilot_mode: boolean;
     llm_config_id?: string | null;
+    behavior_llm_config_id?: string | null;
+    enable_dual_model_behavior?: boolean;
     enable_sociological_debrief?: boolean;
+    enable_pre_shift_intention_survey?: boolean;
     enable_competency_prepost_quiz?: boolean;
     competency_rubric_json?: string | null;
 }
@@ -96,6 +99,8 @@ interface NewProjectValues {
     default_portal_url: string;
     seed_mulberrylane_template: boolean;
     enable_sociological_debrief?: boolean;
+    enable_pre_shift_intention_survey?: boolean;
+    enable_dual_model_behavior?: boolean;
 }
 
 function formatDurationShort(totalSeconds: number): string {
@@ -358,7 +363,10 @@ export default function UrbanSimConsolePage() {
             max_cost_usd_per_run: projDetail.max_cost_usd_per_run,
             pilot_mode: projDetail.pilot_mode,
             llm_config_id: projDetail.llm_config_id ?? undefined,
+            behavior_llm_config_id: projDetail.behavior_llm_config_id ?? undefined,
+            enable_dual_model_behavior: projDetail.enable_dual_model_behavior ?? true,
             enable_sociological_debrief: projDetail.enable_sociological_debrief ?? true,
+            enable_pre_shift_intention_survey: projDetail.enable_pre_shift_intention_survey ?? true,
             enable_competency_prepost_quiz: Boolean(projDetail.enable_competency_prepost_quiz),
             competency_rubric_json: projDetail.competency_rubric_json ?? "",
         });
@@ -446,7 +454,10 @@ export default function UrbanSimConsolePage() {
             await urbanSimApi.updateProject(selectedId, {
                 ...values,
                 llm_config_id: values.llm_config_id ?? null,
+                behavior_llm_config_id: values.behavior_llm_config_id ?? null,
+                enable_dual_model_behavior: values.enable_dual_model_behavior ?? true,
                 enable_sociological_debrief: values.enable_sociological_debrief ?? true,
+                enable_pre_shift_intention_survey: values.enable_pre_shift_intention_survey ?? true,
                 enable_competency_prepost_quiz: Boolean(values.enable_competency_prepost_quiz),
                 competency_rubric_json: cleanRubric ? cleanRubric : null,
             });
@@ -485,6 +496,7 @@ export default function UrbanSimConsolePage() {
             const created = await urbanSimApi.createProject({
                 ...values,
                 enable_sociological_debrief: values.enable_sociological_debrief ?? true,
+                enable_pre_shift_intention_survey: values.enable_pre_shift_intention_survey ?? true,
             });
             const list = await urbanSimApi.listProjects();
             setProjects(list);
@@ -1031,6 +1043,29 @@ export default function UrbanSimConsolePage() {
                                     </Col>
                                     <Col xs={24} md={12}>
                                         <Form.Item
+                                            name="behavior_llm_config_id"
+                                            label="Mô hình GPU Hành vi (Dual-Model · Gate G4)"
+                                            extra="Gợi ý cân bằng Chi phí ↔ Chất lượng: CPU dùng gpt-6-luna ($0.10/$0.50); GPU mặc định khuyến nghị gpt-6.1-terra ($1.00/$5.00 · nhanh & tự nhiên); tùy chọn chiều sâu gpt-6.2-sol ($2.00/$10.00). Đổi tự do theo từng dự án."
+                                        >
+                                            <Select
+                                                allowClear
+                                                placeholder="Tự động (.env Behavior hoặc lùi an toàn về Mặc định)"
+                                                options={llmConfigs.map((l) => ({ value: l.id, label: l.modelLabel }))}
+                                            />
+                                        </Form.Item>
+                                    </Col>
+                                    <Col xs={24} md={12}>
+                                        <Form.Item
+                                            name="enable_dual_model_behavior"
+                                            label="Bật tách tuyến CPU (Công cụ) ↔ GPU (Hành vi) (Gate G4 · INV-H06)"
+                                            valuePropName="checked"
+                                            extra="Mặc định BẬT tích lũy cùng toàn bộ G1 + G2 + G3 + G4."
+                                        >
+                                            <Switch checkedChildren="Đang bật (Mặc định)" unCheckedChildren="Tắt (Single-Model)" />
+                                        </Form.Item>
+                                    </Col>
+                                    <Col xs={24} md={12}>
+                                        <Form.Item
                                             name="start_time_iso"
                                             label={
                                                 <span>
@@ -1097,6 +1132,33 @@ export default function UrbanSimConsolePage() {
                                                 maxRows={14}
                                                 defaultMode="split"
                                             />
+                                        </Form.Item>
+                                    </Col>
+                                    <Col xs={24} md={24}>
+                                        <Form.Item
+                                            name="enable_pre_shift_intention_survey"
+                                            label={
+                                                <span>
+                                                    Bật Khảo sát Ý định Đầu ca để đo Nói–Làm (Gate G3 · Say–Do Pre-Survey)
+                                                    <FieldHelpPopover
+                                                        title="Đo Khoảng cách Nói–Làm (Say–Do Gap) Không Thiên lệch Hậu nghiệm"
+                                                        content={
+                                                            <Space direction="vertical" size={6}>
+                                                                <div>
+                                                                    Mặc định <strong>BẬT</strong>. Trước khi vào Tick 1 của bất kỳ Run mới nào, nhân vật trả lời 2 câu cam kết đầu ca (cách tiếp cận phần mềm/hỏi CSKH &amp; nguyên tắc chi tiêu) tại <strong>Tick 0</strong>.
+                                                                </div>
+                                                                <div>
+                                                                    • Giúp tab <strong>Kiểm toán Khoa học → Mục 2 (Nói–Làm)</strong> luôn có đủ cam kết đầu ca đối chiếu với hành động thật trên WebApp/CSKH/Kinh tế — tránh thiên lệch <em>biện minh sau sự việc</em>.
+                                                                </div>
+                                                            </Space>
+                                                        }
+                                                    />
+                                                </span>
+                                            }
+                                            valuePropName="checked"
+                                            extra="Mặc định BẬT tích lũy cùng G1 (Bản sắc 3 lớp & Bản đồ Tri thức), G2 (Trí nhớ 3D & Phản tư) và G3 (8 dạng méo mó & Nói–Làm) cho mọi Run đơn lẻ và Lô thí nghiệm mới."
+                                        >
+                                            <Switch checkedChildren="Đang bật (Mặc định)" unCheckedChildren="Tắt" />
                                         </Form.Item>
                                     </Col>
                                     <Col xs={24} md={24}>
@@ -1261,6 +1323,8 @@ export default function UrbanSimConsolePage() {
                         default_portal_url: "",
                         seed_mulberrylane_template: false,
                         enable_sociological_debrief: true,
+                        enable_pre_shift_intention_survey: true,
+                        enable_dual_model_behavior: true,
                     }}
                     onValuesChange={(changed) => {
                         if (changed.web_app_preset === "demego_qltn_pilot") {
@@ -1341,6 +1405,22 @@ export default function UrbanSimConsolePage() {
                                 </Form.Item>
                             )
                         }
+                    </Form.Item>
+                    <Form.Item
+                        name="enable_pre_shift_intention_survey"
+                        label="Bật Khảo sát Ý định Đầu ca để đo Nói–Làm (Gate G3 · Say–Do)"
+                        valuePropName="checked"
+                        extra="Mặc định BẬT tích lũy cùng toàn bộ G1 + G2 + G3 + G4 để mọi Run mới đều có bảng đối chiếu Nói–Làm đầy đủ."
+                    >
+                        <Switch checkedChildren="Đang bật (Mặc định)" unCheckedChildren="Tắt" />
+                    </Form.Item>
+                    <Form.Item
+                        name="enable_dual_model_behavior"
+                        label="Bật tách tuyến CPU (Công cụ) ↔ GPU (Hành vi) (Gate G4 · INV-H06)"
+                        valuePropName="checked"
+                        extra="Mặc định BẬT để tách tuyến tâm lý/khảo sát sang GPU Hành vi (lùi an toàn về Mặc định nếu chưa trỏ endpoint riêng)."
+                    >
+                        <Switch checkedChildren="Đang bật (Mặc định)" unCheckedChildren="Tắt" />
                     </Form.Item>
                     <Form.Item
                         name="seed_mulberrylane_template"

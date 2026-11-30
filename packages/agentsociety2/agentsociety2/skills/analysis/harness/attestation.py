@@ -115,3 +115,41 @@ def validate_attestation(att: PhaseAttestation) -> ValidationResult:
             recommended_next_step="Complete record-attestation with rubric fields filled",
         )
     return passed()
+
+
+def validate_empirical_calibration_attestation(payload: dict) -> list[str]:
+    """Chặn đứng mọi trường hợp gắn nhãn ``CALIBRATED_EMPIRICAL`` trái phép (INV-H05 / Gate G4)."""
+    if not isinstance(payload, dict):
+        return ["Attestation payload must be a mapping"]
+
+    label = str(payload.get("calibration_label") or "").strip()
+    if label != "CALIBRATED_EMPIRICAL":
+        return []
+
+    errors: list[str] = []
+    if not bool(payload.get("consent_audit_passed")) and not (
+        isinstance(payload.get("consent_audit"), dict)
+        and str(payload["consent_audit"].get("consent_id") or "").strip()
+        and payload["consent_audit"].get("anonymization_verified") is True
+        and payload["consent_audit"].get("pii_scrubbed") is True
+    ):
+        errors.append(
+            "CALIBRATED_EMPIRICAL requires verified consent_audit (consent_id, anonymization_verified=True, pii_scrubbed=True)"
+        )
+    tvd = payload.get("holdout_tvd")
+    if not isinstance(tvd, (int, float)):
+        errors.append("CALIBRATED_EMPIRICAL requires numeric holdout_tvd")
+    else:
+        domain = str(payload.get("domain_type") or "survey").strip()
+        limit = 0.25 if domain == "economic_game" else 0.20
+        if float(tvd) >= limit:
+            errors.append(f"holdout_tvd={tvd} exceeds {limit} threshold for domain={domain}")
+        if domain != "economic_game":
+            norm_acc = payload.get("normalized_accuracy_vs_ceiling")
+            if not isinstance(norm_acc, (int, float)) or float(norm_acc) < 0.80:
+                errors.append(
+                    "normalized_accuracy_vs_ceiling must be >= 0.80 for CALIBRATED_EMPIRICAL"
+                )
+    if not str(payload.get("attestation_sha256") or "").strip():
+        errors.append("CALIBRATED_EMPIRICAL requires non-empty attestation_sha256")
+    return errors

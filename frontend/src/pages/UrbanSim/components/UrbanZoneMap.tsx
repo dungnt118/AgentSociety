@@ -35,6 +35,7 @@ import {
     AgentStatusRow,
     DigitalMapMeta,
     RecentMovementEvent,
+    RunScientificTruthSummary,
     urbanSimApi,
     UrbanSimCheckpoint,
     UrbanSimPersona,
@@ -43,7 +44,12 @@ import {
     ZoneTopologyCard,
     ZoneType,
 } from "../../../services/urbanSimApi";
-import { PositionedAgent, ReplayCommArc, ReplayEventBadge } from "../utils/playbackEngine";
+import {
+    CanvasSpeechBubble,
+    PositionedAgent,
+    ReplayCommArc,
+    ReplayEventBadge,
+} from "../utils/playbackEngine";
 import { DigitalUrbanMapCanvas } from "./DigitalUrbanMapCanvas";
 
 const { Text } = Typography;
@@ -103,7 +109,13 @@ interface UrbanZoneMapProps {
     replayCommArcs?: ReplayCommArc[];
     replayEventBadges?: ReplayEventBadge[];
     followAgentId?: number | null;
+    selectedAgentId?: number | null;
+    simClockHour?: number | null;
+    scientificTruth?: RunScientificTruthSummary | null;
+    speechBubbles?: CanvasSpeechBubble[];
     showCommArcs?: boolean;
+    onSelectAgent?: (agentId: number) => void;
+    onQuickWhisperAgent?: (agent: AgentStatusRow) => void;
     onOpenAgentTimeline?: (agentId: number) => void;
     onMapUpdated?: (hasImage: boolean) => void;
 }
@@ -128,7 +140,13 @@ export const UrbanZoneMap: React.FC<UrbanZoneMapProps> = ({
     replayCommArcs,
     replayEventBadges,
     followAgentId = null,
+    selectedAgentId = null,
+    simClockHour = null,
+    scientificTruth = null,
+    speechBubbles,
     showCommArcs = true,
+    onSelectAgent,
+    onQuickWhisperAgent,
     onOpenAgentTimeline,
     onMapUpdated,
 }) => {
@@ -737,7 +755,13 @@ export const UrbanZoneMap: React.FC<UrbanZoneMapProps> = ({
                                     replayCommArcs={replayCommArcs}
                                     replayEventBadges={replayEventBadges}
                                     followAgentId={followAgentId}
+                                    selectedAgentId={selectedAgentId}
+                                    simClockHour={simClockHour}
+                                    scientificTruth={scientificTruth}
+                                    speechBubbles={speechBubbles}
                                     showCommArcs={showCommArcs}
+                                    onSelectAgent={onSelectAgent}
+                                    onQuickWhisperAgent={onQuickWhisperAgent}
                                     onOpenAgentTimeline={onOpenAgentTimeline}
                                     onRefreshMap={() => onMapUpdated?.(hasZoneMapImage)}
                                     onEditZoneDetails={editableMap ? openZoneModal : undefined}

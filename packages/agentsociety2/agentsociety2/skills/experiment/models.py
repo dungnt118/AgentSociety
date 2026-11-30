@@ -13,6 +13,13 @@ AGENT_CONFIG_KEYS: frozenset[str] = frozenset(
     {
         "max_react_turns",
         "enable_memory",
+        "enable_g2_memory",
+        "enable_iss_l2",
+        "enable_epistemic_map",
+        "enable_3d_retrieval",
+        "enable_reflection",
+        "enable_contradiction_supersession",
+        "reflection_importance_threshold",
         "enable_todo_list",
         "initial_todos",
         "idle_skip_enabled",

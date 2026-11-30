@@ -20,6 +20,17 @@ from agentsociety2.backend.services.urban_sim.db import (
 from agentsociety2.backend.services.urban_sim.reproducibility import (
     evaluate_run_reproducibility,
 )
+from agentsociety2.evaluation.cli import render_single_run_audit_html
+from agentsociety2.evaluation.distortion_audit import (
+    CALIBRATION_UNVERIFIED,
+    audit_run_distortions,
+)
+from agentsociety2.evaluation.reliability import (
+    classify_convergent_divergent,
+    compute_normalized_agreement,
+    compute_tvd,
+)
+from agentsociety2.evaluation.say_do_gap import SayDoGapAuditor
 
 CALIBRATION_DISCLAIMER = "Khám phá kịch bản – chưa hiệu chỉnh dữ liệu thật"
 
@@ -389,11 +400,146 @@ def compare_variants_ab(
     return out
 
 
+def _extract_run_dual_model_and_whispers(
+    run_dir: Path,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Trích xuất thống kê tách tuyến CPU ↔ GPU (Gate G4) từ trace/*.jsonl và lịch sử Whisper."""
+    default_spans = 0
+    behavior_spans = 0
+    react_spans_total = 0
+    react_spans_on_default = 0
+    dual_flag_seen = False
+    models_by_role: dict[str, dict[str, int]] = {"default": {}, "behavior": {}}
+    task_types_by_role: dict[str, dict[str, int]] = {"default": {}, "behavior": {}}
+
+    trace_dir = Path(run_dir) / "trace"
+    if trace_dir.is_dir():
+        for trace_file in sorted(trace_dir.glob("*.jsonl")):
+            try:
+                lines = trace_file.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                continue
+            for ln in lines:
+                raw = ln.strip()
+                if not raw:
+                    continue
+                try:
+                    obj = json.loads(raw)
+                except ValueError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                attrs = obj.get("attributes") if isinstance(obj.get("attributes"), dict) else {}
+                raw_role = attrs.get("llm.role") or attrs.get("llm_role") or obj.get("llm_role")
+                is_llm = obj.get("name") == "llm.completion" or raw_role is not None
+                if not is_llm:
+                    continue
+                role = str(raw_role or "default").strip().lower()
+                if role not in {"default", "behavior"}:
+                    role = "default"
+                model = str(attrs.get("llm.model") or attrs.get("model") or obj.get("model") or "").strip()
+                task_type = str(attrs.get("llm.task_type") or "unknown").strip() or "unknown"
+                if bool(attrs.get("llm.dual_model_active")):
+                    dual_flag_seen = True
+
+                if role == "behavior":
+                    behavior_spans += 1
+                else:
+                    default_spans += 1
+
+                if task_type == "react_tool_execution":
+                    react_spans_total += 1
+                    if role == "default":
+                        react_spans_on_default += 1
+
+                if model:
+                    models_by_role[role][model] = models_by_role[role].get(model, 0) + 1
+                task_types_by_role[role][task_type] = task_types_by_role[role].get(task_type, 0) + 1
+
+    if react_spans_total > 0:
+        cpu_react_default_pct = round(100.0 * react_spans_on_default / react_spans_total, 2)
+    elif default_spans > 0:
+        cpu_react_default_pct = 100.0
+    else:
+        cpu_react_default_pct = 0.0
+
+    whispers_list: list[dict[str, Any]] = []
+    try:
+        from agentsociety2.society.whisper import list_whisper_events
+
+        whispers_list = list_whisper_events(Path(run_dir))
+    except Exception:
+        whispers_list = []
+
+    dual_model_routing: dict[str, Any] = {
+        "dual_model_active": bool(dual_flag_seen or behavior_spans > 0),
+        "default_spans": default_spans,
+        "behavior_spans": behavior_spans,
+        "react_spans_total": react_spans_total,
+        "react_spans_on_default": react_spans_on_default,
+        "cpu_react_default_pct": cpu_react_default_pct,
+        "models_by_role": models_by_role,
+        "task_types_by_role": task_types_by_role,
+    }
+    whispers_summary: dict[str, Any] = {
+        "count": len(whispers_list),
+        "items": whispers_list[-20:],
+    }
+    return dual_model_routing, whispers_summary
+
+
+def build_run_scientific_audit(
+    run_dir: Path,
+    *,
+    run: UrbanSimRun | None = None,
+    force_refresh: bool = False,
+) -> dict[str, Any]:
+    """Chạy & cache bộ kiểm toán Gate G3/G4 (8 dạng méo mó + Say–Do Gap + Dual-Model/Whisper) cho 1 phiên chạy."""
+    run_dir = Path(run_dir)
+    cache_path = run_dir / "scientific_audit_g3.json"
+    if cache_path.is_file() and not force_refresh:
+        cached = _read_json_dict(cache_path)
+        if (
+            cached
+            and isinstance(cached.get("distortion_audit"), dict)
+            and isinstance(cached.get("say_do_gap"), dict)
+            and isinstance(cached.get("dual_model_routing"), dict)
+        ):
+            return cached
+
+    rid = run.id if run is not None else run_dir.name
+    dist = audit_run_distortions(run_dir, run_id=rid)
+    say_do = SayDoGapAuditor().audit_run(run_dir, run_id=rid)
+    dual_model_routing, whispers_summary = _extract_run_dual_model_and_whispers(run_dir)
+    payload: dict[str, Any] = {
+        "schema_version": 1,
+        "charter_id": "AGENTSOCIETY-HUMANITY-CHARTER-V1.1",
+        "run_id": rid,
+        "calibration_label": CALIBRATION_UNVERIFIED,
+        "calibration_disclaimer": CALIBRATION_DISCLAIMER,
+        "distortion_audit": dist.model_dump(mode="json"),
+        "say_do_gap": say_do.model_dump(mode="json"),
+        "dual_model_routing": dual_model_routing,
+        "whispers_summary": whispers_summary,
+    }
+    try:
+        if run_dir.is_dir():
+            cache_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError:
+        pass
+    return payload
+
+
+def render_run_scientific_audit_html(audit_payload: dict[str, Any]) -> str:
+    """Kết xuất HTML tự chứa cho 1 phiên chạy (tái dùng renderer chuẩn CLI G3)."""
+    return render_single_run_audit_html(audit_payload)
+
+
 def build_batch_statistical_report(
     session: Session,
     batch: UrbanSimExperimentBatch,
 ) -> dict[str, Any]:
-    """Assemble multi-seed statistical summary (CI 95%), A/B deltas & reproducibility report for UI/export."""
+    """Assemble multi-seed statistical summary (CI 95%), A/B deltas, G3 reliability & audit summary."""
     runs = list(
         session.exec(
             select(UrbanSimRun)
@@ -411,9 +557,28 @@ def build_batch_statistical_report(
     run_metrics: list[dict[str, Any]] = []
     by_variant: dict[str, list[dict[str, Any]]] = {}
     repro_counts = {"REPRODUCIBLE_STRICT": 0, "STATISTICAL": 0, "NON_REPRODUCIBLE": 0}
+    dist_scores: list[float] = []
+    dist_crit_total = 0
+    say_do_adh_rates: list[float] = []
+    say_do_pairs_total = 0
+
     for r in runs:
-        m = extract_run_research_metrics(Path(r.run_dir), run=r)
+        rdir = Path(r.run_dir)
+        m = extract_run_research_metrics(rdir, run=r)
         m["status"] = r.status
+        audit = build_run_scientific_audit(rdir, run=r) if rdir.is_dir() else {}
+        da = audit.get("distortion_audit") if isinstance(audit.get("distortion_audit"), dict) else {}
+        sd = audit.get("say_do_gap") if isinstance(audit.get("say_do_gap"), dict) else {}
+        if da:
+            dist_scores.append(float(da.get("overall_distortion_score") or 0.0))
+            dist_crit_total += int(da.get("critical_count") or 0)
+            m["distortion_score"] = da.get("overall_distortion_score")
+            m["distortion_critical_count"] = da.get("critical_count")
+        if sd:
+            say_do_pairs_total += int(sd.get("total_pairs_evaluated") or 0)
+            if int(sd.get("observable_pairs_count") or 0) > 0:
+                say_do_adh_rates.append(float(sd.get("behavioral_adherence_rate") or 0.0))
+            m["say_do_adherence_rate"] = sd.get("behavioral_adherence_rate")
         run_metrics.append(m)
         vkey = str(m.get("variant_key") or "default")
         by_variant.setdefault(vkey, []).append(m)
@@ -447,6 +612,7 @@ def build_batch_statistical_report(
         )
 
     comparisons: list[dict[str, Any]] = []
+    tvd_result: dict[str, Any] = {"tvd": None, "band": None, "mode": "single_variant"}
     if len(variant_summaries) >= 2:
         base_v = variant_summaries[0]["variant_key"]
         for treat_sum in variant_summaries[1:]:
@@ -458,6 +624,51 @@ def build_batch_statistical_report(
                     "metrics": compare_variants_ab(by_variant[base_v], by_variant[tkey]),
                 }
             )
+        base_vec = [
+            float(r.get("mean_peak_stress") or r.get("channel_calls_count") or 0.0)
+            for r in by_variant[base_v]
+        ]
+        treat_vec = [
+            float(r.get("mean_peak_stress") or r.get("channel_calls_count") or 0.0)
+            for r in by_variant[variant_summaries[1]["variant_key"]]
+        ]
+        tvd_result = compute_tvd(treat_vec, base_vec, num_bins=5)
+
+    # Gate G3 Reliability: Convergent vs Divergent Classifier
+    rel_vectors = [
+        {
+            "mean_peak_stress": float(m.get("mean_peak_stress") or 0.0),
+            "social_messages_count": float(m.get("social_messages_count") or 0.0),
+            "channel_calls_count": float(m.get("channel_calls_count") or 0.0),
+            "distortion_score": float(m.get("distortion_score") or 0.0),
+        }
+        for m in run_metrics
+    ]
+    rel_cls = classify_convergent_divergent(
+        rel_vectors,
+        run_ids=[str(m.get("run_id") or "") for m in run_metrics],
+        seed=42,
+    )
+    if tvd_result.get("tvd") is None and len(run_metrics) >= 2:
+        # Internal split-half TVD consistency across runs
+        half = max(1, len(run_metrics) // 2)
+        first_vals = [float(m.get("distortion_score") or m.get("mean_peak_stress") or 0.0) for m in run_metrics[:half]]
+        second_vals = [float(m.get("distortion_score") or m.get("mean_peak_stress") or 0.0) for m in run_metrics[half:]]
+        tvd_result = compute_tvd(first_vals, second_vals, num_bins=4)
+
+    norm_agr = compute_normalized_agreement(
+        sim_accuracy=float(statistics.fmean(say_do_adh_rates)) if say_do_adh_rates else 0.0,
+        human_test_retest_ceiling=None,
+    )
+
+    reliability_payload = {
+        **rel_cls,
+        "tvd": tvd_result.get("tvd"),
+        "tvd_band": tvd_result.get("band"),
+        "tvd_mode": tvd_result.get("mode"),
+        "normalized_agreement": norm_agr,
+        "calibration_label": CALIBRATION_UNVERIFIED,
+    }
 
     return {
         "batch_id": batch.id,
@@ -467,9 +678,20 @@ def build_batch_statistical_report(
         "reproducibility_mode": batch.reproducibility_mode,
         "effective_parallel_k": int(batch.effective_parallel_k),
         "admission_reason": batch.admission_reason,
+        "calibration_label": CALIBRATION_UNVERIFIED,
         "calibration_disclaimer": batch.calibration_label or CALIBRATION_DISCLAIMER,
         "is_calibrated_against_real_data": False,
         "reproducibility_summary": repro_counts,
+        "reliability": reliability_payload,
+        "distortion_summary": {
+            "runs_audited": len(dist_scores),
+            "mean_distortion_score": round(statistics.fmean(dist_scores), 2) if dist_scores else 0.0,
+            "total_critical_flags": dist_crit_total,
+        },
+        "say_do_summary": {
+            "total_pairs": say_do_pairs_total,
+            "mean_adherence_rate": round(statistics.fmean(say_do_adh_rates), 4) if say_do_adh_rates else None,
+        },
         "variants": variant_summaries,
         "comparisons": comparisons,
         "runs": run_metrics,
