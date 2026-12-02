@@ -32,10 +32,15 @@ import React, { useCallback, useEffect, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router";
 import {
     BatchStatisticalReport,
+    ResearchDashboardConfig,
     urbanSimApi,
     UrbanSimExperimentBatch,
     UrbanSimProjectSummary,
 } from "../../services/urbanSimApi";
+import {
+    CounterfactualPreReleaseCard,
+    PreReleaseVerdictAndRubricBlock,
+} from "./components/CounterfactualPreReleaseCard";
 import { EmpiricalCalibrationGateCard } from "./components/EmpiricalCalibrationGateCard";
 import { HumanityCharterScorecardPanel } from "./components/HumanityCharterScorecardPanel";
 
@@ -55,6 +60,7 @@ const ExperimentLabPage: React.FC = () => {
 
     const [project, setProject] = useState<UrbanSimProjectSummary | null>(null);
     const [batches, setBatches] = useState<UrbanSimExperimentBatch[]>([]);
+    const [dashboards, setDashboards] = useState<ResearchDashboardConfig[]>([]);
     const [userSelectedBatchId, setUserSelectedBatchId] = useState<string | null>(null);
     const selectedBatchId = initialBatchId ?? userSelectedBatchId;
     const [report, setReport] = useState<BatchStatisticalReport | null>(null);
@@ -67,12 +73,14 @@ const ExperimentLabPage: React.FC = () => {
         if (!projectId) return;
         setLoading(true);
         try {
-            const [proj, list] = await Promise.all([
+            const [proj, list, dashRes] = await Promise.all([
                 urbanSimApi.getProject(projectId),
                 urbanSimApi.listExperimentBatches(projectId),
+                urbanSimApi.listResearchDashboards(projectId).catch(() => ({ dashboards: [], total_active_personas: 0 })),
             ]);
             setProject(proj);
             setBatches(list);
+            setDashboards(dashRes.dashboards || []);
             if (!userSelectedBatchId && !initialBatchId && list.length > 0) {
                 setUserSelectedBatchId(list[0].id);
             }
@@ -143,27 +151,53 @@ const ExperimentLabPage: React.FC = () => {
                 variantBHumanityOverrides.enable_epistemic_map = false;
             }
 
-            const includeVariantB = Boolean(vals.include_ab) || Object.keys(variantBHumanityOverrides).length > 0;
+            const cfWhisperThought = String(vals.b_whisper_thought || "").trim() || null;
+            const cfPolicyNotice = String(vals.b_policy_notice || "").trim() || null;
+            const cfDashIds: string[] = Array.isArray(vals.auto_run_dashboard_ids) ? vals.auto_run_dashboard_ids : [];
+            const cfWhisperTargetMode = String(vals.b_whisper_target_mode || "all");
+            const cfWhisperSelector =
+                cfWhisperTargetMode === "software_access"
+                    ? { mode: "software_access", software_access_only: true }
+                    : cfWhisperTargetMode === "BQL"
+                      ? { mode: "group_type", group_types: ["BQL"] }
+                      : cfWhisperTargetMode === "RESIDENT"
+                        ? { mode: "group_type", group_types: ["RESIDENT"] }
+                        : null;
+
+            const includeVariantB =
+                Boolean(vals.include_ab) ||
+                Object.keys(variantBHumanityOverrides).length > 0 ||
+                Boolean(cfWhisperThought) ||
+                Boolean(cfPolicyNotice);
             const variants = [
                 {
                     variant_key: "baseline",
-                    label: "A · Đối chứng (Cấu hình mặc định Dự án)",
+                    label: "A · Đối chứng (Control — Hiện trạng)",
                     enable_emergency_skills: false,
                     disable_portal_env: Boolean(vals.disable_portal_env),
                     connector_cache_mode_override: vals.connector_cache_mode || null,
                     humanity_overrides: {},
+                    auto_run_dashboard_ids: cfDashIds,
                 },
                 ...(includeVariantB
                     ? [
                           {
-                              variant_key: "treatment_humanity_ab",
-                              label: vals.include_ab
-                                  ? "B · Can thiệp (Skill Khẩn cấp & Tham số Nhân tính)"
-                                  : "B · Can thiệp (Ghi đè Tham số Nhân tính Tầng 3)",
+                              variant_key: cfWhisperThought || cfPolicyNotice ? "counterfactual_b" : "treatment_humanity_ab",
+                              label:
+                                  cfWhisperThought || cfPolicyNotice
+                                      ? "B · Phản thực tế (Counterfactual Whisper / Chính sách)"
+                                      : vals.include_ab
+                                        ? "B · Can thiệp (Skill Khẩn cấp & Tham số Nhân tính)"
+                                        : "B · Can thiệp (Ghi đè Tham số Nhân tính Tầng 3)",
                               enable_emergency_skills: Boolean(vals.include_ab),
                               disable_portal_env: Boolean(vals.disable_portal_env),
                               connector_cache_mode_override: vals.connector_cache_mode || null,
                               humanity_overrides: variantBHumanityOverrides,
+                              whisper_thought: cfWhisperThought,
+                              whisper_target_selector: cfWhisperSelector,
+                              whisper_poignancy: 0.85,
+                              policy_notice: cfPolicyNotice,
+                              auto_run_dashboard_ids: cfDashIds,
                           },
                       ]
                     : []),
@@ -255,6 +289,7 @@ const ExperimentLabPage: React.FC = () => {
 
             {projectId && <HumanityCharterScorecardPanel projectId={projectId} />}
             {projectId && <EmpiricalCalibrationGateCard projectId={projectId} />}
+            {projectId && <CounterfactualPreReleaseCard projectId={projectId} />}
 
             <Alert
                 type="warning"
@@ -538,6 +573,12 @@ const ExperimentLabPage: React.FC = () => {
                                     </Card>
                                 )}
 
+                                <PreReleaseVerdictAndRubricBlock
+                                    verdict={report.pre_release_verdict}
+                                    rubric={report.output_quality_rubric}
+                                    dashboardComparisons={report.dashboard_ab_comparisons}
+                                />
+
                                 {report.comparisons.length > 0 && (
                                     <Card size="small" title="Đối chiếu A/B (Treatment vs Baseline)">
                                         {report.comparisons.map((cmp, idx) => (
@@ -633,6 +674,47 @@ const ExperimentLabPage: React.FC = () => {
                     <Form.Item name="include_ab" label="Bật đối chiếu A/B (Bật/Tắt Skill Khẩn cấp)" valuePropName="checked">
                         <Switch />
                     </Form.Item>
+                    <Card size="small" title="Wave H4 — Can thiệp Phản thực tế cho Biến thể B (Counterfactual & Multi-Dashboard)" style={{ marginTop: 8 }}>
+                        <Form.Item name="b_whisper_thought" label="Thì thầm nội tâm đầu ca (WhisperStep cho Nhánh B)">
+                            <Input.TextArea
+                                rows={2}
+                                placeholder="VD: Tôi nghe tin bản cập nhật QLTN mới đã bỏ lỗi OTP và tải danh sách căn hộ tức thì..."
+                            />
+                        </Form.Item>
+                        <Row gutter={[12, 8]}>
+                            <Col xs={24} sm={12}>
+                                <Form.Item name="b_whisper_target_mode" label="Đối tượng nhận Whisper" initialValue="software_access">
+                                    <Select
+                                        options={[
+                                            { value: "all", label: "Toàn bộ nhân vật" },
+                                            { value: "software_access", label: "Chỉ nhóm BQL dùng phần mềm" },
+                                            { value: "BQL", label: "Toàn bộ nhóm BQL" },
+                                            { value: "RESIDENT", label: "Toàn bộ nhóm Cư dân" },
+                                        ]}
+                                    />
+                                </Form.Item>
+                            </Col>
+                            <Col xs={24} sm={12}>
+                                <Form.Item name="auto_run_dashboard_ids" label="Bộ Research Dashboard tự chấm A vs B">
+                                    <Select
+                                        mode="multiple"
+                                        allowClear
+                                        placeholder="Mặc định chạy tất cả bộ đang bật"
+                                        options={dashboards.map((d) => ({
+                                            value: d.id,
+                                            label: `${d.name} (${d.matched_count} người)`,
+                                        }))}
+                                    />
+                                </Form.Item>
+                            </Col>
+                        </Row>
+                        <Form.Item name="b_policy_notice" label="Thông báo thay đổi chính sách / giao diện giả định (Nhánh B)">
+                            <Input.TextArea
+                                rows={2}
+                                placeholder="VD: Từ sáng nay quy trình duyệt phiếu sự vụ rút gọn còn 1 bước và CSKH phản hồi trực tiếp..."
+                            />
+                        </Form.Item>
+                    </Card>
                     <Card size="small" title="Tầng 3 — Ghi đè Tham số Nhân tính cho Biến thể B (tùy chọn)" style={{ marginTop: 8 }}>
                         <Row gutter={[12, 8]}>
                             <Col xs={24} sm={12}>

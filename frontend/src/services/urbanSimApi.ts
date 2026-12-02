@@ -539,6 +539,27 @@ export interface EmpiricalPackSummary {
     consent_id?: string | null;
 }
 
+export interface EmpiricalDistributionComparison {
+    bin_labels: string[];
+    sim_density: number[];
+    ref_density: number[];
+    sim_n: number;
+    ref_n: number;
+    sim_mean: number;
+    sim_std: number;
+    ref_mean: number;
+    ref_std: number;
+    ks_stat: number;
+    ks_pvalue: number;
+}
+
+export interface EmpiricalQualityRubricItem {
+    key: string;
+    label_vi: string;
+    passed: boolean;
+    detail_vi: string;
+}
+
 export interface EmpiricalCalibrationResultItem {
     charter_id?: string;
     run_id: string;
@@ -561,6 +582,126 @@ export interface EmpiricalCalibrationResultItem {
     notes_vi: string;
     attestation_sha256: string;
     evaluated_at?: string;
+    distribution_comparison?: EmpiricalDistributionComparison;
+    quality_rubric?: EmpiricalQualityRubricItem[];
+    source_meta?: {
+        source_mode?: string;
+        run_id?: string;
+        dashboard_id?: string;
+        dashboard_name?: string;
+        metric_key?: string;
+        sample_n?: number;
+        source_label_vi?: string;
+    };
+}
+
+export interface TestRetestCeilingResult {
+    n_pairs: number;
+    scale_min: number;
+    scale_max: number;
+    test_retest_ceiling: number;
+    ci95_low: number;
+    ci95_high: number;
+    pearson_r: number;
+    pearson_p: number;
+    close_agreement_rate: number;
+    summary_vi: string;
+}
+
+export interface GroundingQualityScore {
+    score_0_100: number;
+    grade: "HIGH" | "MEDIUM" | "LOW" | string;
+    pii_residual_detected: boolean;
+    modules_filled: number;
+    total_modules: number;
+    checks: Array<{
+        key: string;
+        label_vi: string;
+        passed: boolean;
+        detail_vi: string;
+    }>;
+}
+
+export interface GroundingStudioTemplatesResponse {
+    guided_modules: Array<{
+        key: string;
+        title_vi: string;
+        prompt_vi: string;
+        placeholder: string;
+    }>;
+    sample_guided_modules: Record<string, string>;
+    sample_batch_csv: string;
+    sample_behavior_log_jsonl: string;
+    sample_test_retest: {
+        title_vi: string;
+        scale_min: number;
+        scale_max: number;
+        wave1: number[];
+        wave2: number[];
+    };
+}
+
+export interface GuidedInterviewGroundingResponse {
+    success: boolean;
+    applied: boolean;
+    persona_id: string | null;
+    calibration_label: string;
+    audit: {
+        mode: string;
+        consent_id: string;
+        anonymized: boolean;
+        redaction_counts: Record<string, number>;
+        redacted_preview: string;
+    };
+    quality: GroundingQualityScore;
+    identity_spec: Record<string, unknown>;
+}
+
+export interface RealHumanBatchImportItem {
+    row_index: number;
+    ok: boolean;
+    error?: string;
+    matched_persona_db_id?: string | null;
+    agent_id?: number | null;
+    full_name?: string;
+    role_code?: string;
+    consent_id?: string;
+    redaction_counts?: Record<string, number>;
+    redacted_preview?: string;
+    holdout_score?: number | null;
+    quality: GroundingQualityScore;
+}
+
+export interface RealHumanBatchImportResponse {
+    success: boolean;
+    applied: boolean;
+    applied_count: number;
+    total_rows: number;
+    valid_count: number;
+    error_count: number;
+    mean_quality_score: number;
+    total_redactions: Record<string, number>;
+    holdout_distribution: number[];
+    items: RealHumanBatchImportItem[];
+}
+
+export interface BehaviorLogImportResponse {
+    success: boolean;
+    applied: boolean;
+    persona_id: string | null;
+    behavior_profile: {
+        total_events: number;
+        error_rate: number;
+        observed_abandon_rate: number;
+        observed_retry_tolerance: number;
+        preferred_channel: string;
+        known_screens: string[];
+        struggling_screens: string[];
+        recommended_friction_thresholds: Record<string, number>;
+        derived_quirks_vi: string[];
+    };
+    updated_friction_thresholds: Record<string, number>;
+    updated_epistemic_seed: Record<string, unknown>;
 }
 
 export interface DistortionModeItem {
@@ -1494,6 +1635,11 @@ export interface ExperimentVariantConfig {
     disable_portal_env?: boolean | null;
     connector_cache_mode_override?: "live" | "record" | "replay" | "frozen" | null;
     humanity_overrides?: Record<string, unknown>;
+    whisper_thought?: string | null;
+    whisper_target_selector?: Record<string, unknown> | null;
+    whisper_poignancy?: number;
+    policy_notice?: string | null;
+    auto_run_dashboard_ids?: string[];
 }
 
 export interface UrbanSimExperimentBatch {
@@ -1555,6 +1701,83 @@ export interface BatchReliabilityPayload {
     summary_vi: string;
 }
 
+export interface DashboardAbQuoteDiff {
+    agent_id: number;
+    full_name: string;
+    control_happy_pct: number | null;
+    treatment_happy_pct: number | null;
+    control_frustration_pct: number | null;
+    treatment_frustration_pct: number | null;
+    control_quote: string;
+    treatment_quote: string;
+}
+
+export interface DashboardAbComparisonItem {
+    dashboard_id: string;
+    dashboard_name: string;
+    baseline_label: string;
+    treatment_label: string;
+    control_happy_ci95: MetricCi95Summary;
+    treatment_happy_ci95: MetricCi95Summary;
+    control_frustration_ci95: MetricCi95Summary;
+    treatment_frustration_ci95: MetricCi95Summary;
+    control_negative_mean: number | null;
+    treatment_negative_mean: number | null;
+    delta_happy_pct: number | null;
+    delta_frustration_pct: number | null;
+    cohens_d_frustration: number | null;
+    p_value_frustration: number | null;
+    quote_diffs: DashboardAbQuoteDiff[];
+}
+
+export interface PreReleaseVerdictPayload {
+    verdict: "GO" | "CAUTION" | "NO_GO" | string;
+    headline_vi: string;
+    avg_delta_happy_pct: number | null;
+    avg_delta_frustration_pct: number | null;
+    reasons_vi: string[];
+}
+
+export interface OutputQualityRubricPayload {
+    score_0_100: number;
+    grade: "A" | "B" | "C" | "D" | string;
+    checks: Array<{
+        key: string;
+        label_vi: string;
+        status: "PASS" | "WARN" | "FAIL" | string;
+        detail_vi: string;
+    }>;
+}
+
+export interface CounterfactualRunPairComparison {
+    control_run: {
+        id: string;
+        run_number: number;
+        status: string;
+        variant_key?: string | null;
+        total_cost_usd?: number | null;
+        metrics: Record<string, unknown>;
+    };
+    treatment_run: {
+        id: string;
+        run_number: number;
+        status: string;
+        variant_key?: string | null;
+        total_cost_usd?: number | null;
+        metrics: Record<string, unknown>;
+    };
+    operational_deltas: {
+        delta_stress: number;
+        delta_web_errors: number;
+        delta_support_tickets: number;
+        delta_whispers: number;
+        delta_distortion_score: number | null;
+    };
+    dashboard_ab_comparisons: DashboardAbComparisonItem[];
+    pre_release_verdict: PreReleaseVerdictPayload;
+    output_quality_rubric: OutputQualityRubricPayload;
+}
+
 export interface BatchStatisticalReport {
     batch_id: string;
     project_id: string;
@@ -1600,6 +1823,9 @@ export interface BatchStatisticalReport {
             }
         >;
     }>;
+    dashboard_ab_comparisons?: DashboardAbComparisonItem[];
+    pre_release_verdict?: PreReleaseVerdictPayload;
+    output_quality_rubric?: OutputQualityRubricPayload;
     runs: Array<Record<string, unknown>>;
 }
 
@@ -4075,11 +4301,94 @@ export const urbanSimApi = {
             pack_id?: string | null;
             custom_pack?: Record<string, unknown> | null;
             sim_values?: number[] | null;
+            source_mode?: "manual" | "run_research_dashboard" | "run_scientific_features";
+            dashboard_id?: string | null;
+            metric_key?: string;
         }
     ): Promise<{ success: boolean; result: EmpiricalCalibrationResultItem }> => {
         return requestJson(
             `${API_BASE}/projects/${encodeURIComponent(projectId)}/empirical-calibration/evaluate`,
             { method: "POST", body: JSON.stringify(payload) }
+        );
+    },
+    getGroundingStudioTemplates: async (
+        projectId: string
+    ): Promise<GroundingStudioTemplatesResponse> => {
+        return requestJson(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/grounding-studio/templates`
+        );
+    },
+    runGuidedInterviewGrounding: async (
+        projectId: string,
+        payload: {
+            persona_id?: string | null;
+            consent_id: string;
+            modules: Record<string, string>;
+            scrub_apartment_codes?: boolean;
+            has_holdout_answers?: boolean;
+            apply_immediately?: boolean;
+        }
+    ): Promise<GuidedInterviewGroundingResponse> => {
+        return requestJson(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/grounding-studio/guided-interview`,
+            { method: "POST", body: JSON.stringify(payload) }
+        );
+    },
+    runBatchRealHumanImport: async (
+        projectId: string,
+        payload: {
+            format: "csv" | "jsonl";
+            raw_content: string;
+            default_consent_id?: string | null;
+            scrub_apartment_codes?: boolean;
+            apply_immediately?: boolean;
+            seed?: number;
+        }
+    ): Promise<RealHumanBatchImportResponse> => {
+        return requestJson(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/grounding-studio/batch-import`,
+            { method: "POST", body: JSON.stringify(payload) }
+        );
+    },
+    runBehaviorLogImport: async (
+        projectId: string,
+        payload: {
+            persona_id?: string | null;
+            raw_jsonl: string;
+            apply_immediately?: boolean;
+        }
+    ): Promise<BehaviorLogImportResponse> => {
+        return requestJson(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/grounding-studio/behavior-log-import`,
+            { method: "POST", body: JSON.stringify(payload) }
+        );
+    },
+    computeTestRetestCeiling: async (
+        projectId: string,
+        payload: {
+            wave1: number[];
+            wave2: number[];
+            scale_min?: number;
+            scale_max?: number;
+            seed?: number;
+        }
+    ): Promise<{ success: boolean; result: TestRetestCeilingResult }> => {
+        return requestJson(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/empirical-calibration/test-retest-ceiling`,
+            { method: "POST", body: JSON.stringify(payload) }
+        );
+    },
+    compareRunsCounterfactual: async (
+        projectId: string,
+        controlRunId: string,
+        treatmentRunId: string
+    ): Promise<{ success: boolean; comparison: CounterfactualRunPairComparison }> => {
+        const qs = new URLSearchParams({
+            control_run_id: controlRunId,
+            treatment_run_id: treatmentRunId,
+        });
+        return requestJson(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/counterfactual/compare-runs?${qs.toString()}`
         );
     },
     getResearchDashboardTemplates: async (): Promise<

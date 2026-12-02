@@ -81,6 +81,62 @@ class EmpiricalCalibrationResult(BaseModel):
     denial_reasons_vi: list[str] = Field(default_factory=list)
     notes_vi: str = ""
     attestation_sha256: str = ""
+    distribution_comparison: dict[str, Any] = Field(default_factory=dict)
+    quality_rubric: list[dict[str, Any]] = Field(default_factory=list)
+    source_meta: dict[str, Any] = Field(default_factory=dict)
+
+
+def compute_human_test_retest_ceiling(
+    wave1: list[float],
+    wave2: list[float],
+    *,
+    scale_min: float = 0.0,
+    scale_max: float = 1.0,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Tính Trần Tự Nhất Quán Con Người (Human Test–Retest Ceiling) từ khảo sát 2 vòng Wave 1 vs Wave 2."""
+    n = min(len(wave1 or []), len(wave2 or []))
+    if n < 3:
+        raise ValueError("Cần ít nhất 3 cặp dữ liệu Wave 1 & Wave 2 hợp lệ để tính Trần Test–Retest.")
+    w1 = np.asarray([float(x) for x in wave1[:n]], dtype=float)
+    w2 = np.asarray([float(x) for x in wave2[:n]], dtype=float)
+    span = max(1e-6, float(scale_max) - float(scale_min))
+    abs_diffs = np.abs(w1 - w2) / span
+    agreements = np.clip(1.0 - abs_diffs, 0.0, 1.0)
+    ceiling = float(np.mean(agreements))
+    close_rate = float(np.mean(abs_diffs <= 0.15))
+
+    if float(np.std(w1)) > 1e-9 and float(np.std(w2)) > 1e-9:
+        r_val, p_val = stats.pearsonr(w1, w2)
+        pearson_r = round(float(r_val), 4)
+        pearson_p = round(float(p_val), 4)
+    else:
+        pearson_r = 1.0 if float(np.max(abs_diffs)) < 1e-6 else 0.0
+        pearson_p = 1.0
+
+    rng = np.random.default_rng(int(seed))
+    boot = []
+    for _ in range(400):
+        idx = rng.integers(0, n, size=n)
+        boot.append(float(np.mean(agreements[idx])))
+    ci_low = round(float(np.percentile(boot, 2.5)), 4)
+    ci_high = round(float(np.percentile(boot, 97.5)), 4)
+
+    return {
+        "n_pairs": int(n),
+        "scale_min": float(scale_min),
+        "scale_max": float(scale_max),
+        "test_retest_ceiling": round(ceiling, 4),
+        "ci95_low": ci_low,
+        "ci95_high": ci_high,
+        "pearson_r": pearson_r,
+        "pearson_p": pearson_p,
+        "close_agreement_rate": round(close_rate, 4),
+        "summary_vi": (
+            f"Trần tự nhất quán người thật = {ceiling*100:.1f}% (CI 95%: {ci_low*100:.1f}%–{ci_high*100:.1f}%, "
+            f"Pearson r={pearson_r:.2f}, n={n} cặp). Mục tiêu mô phỏng >= 80% trần này ({ceiling*80:.1f}%)."
+        ),
+    }
 
 
 OPEN_EMPIRICAL_PACKS: dict[str, EmpiricalGroundTruthPack] = {
@@ -211,6 +267,7 @@ def evaluate_empirical_calibration(
     run_id: str,
     sim_choices: list[Any] | None = None,
     baseline_distortion_score: float | None = None,
+    source_meta: dict[str, Any] | None = None,
 ) -> EmpiricalCalibrationResult:
     """Kiểm định 1 phiên chạy với tập Holdout người thật và quyết định cấp/từ chối nhãn."""
     if isinstance(pack, dict):
@@ -314,6 +371,65 @@ def evaluate_empirical_calibration(
         json.dumps(canonical_payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
     ).hexdigest()
 
+    # Build 8-bin visual distribution comparison & 4-item Quality Rubric for Web UI verification
+    dist_cmp: dict[str, Any] = {}
+    if sim_arr.size >= 2 and ref_arr.size >= 2:
+        lo = float(min(np.min(sim_arr), np.min(ref_arr)))
+        hi = float(max(np.max(sim_arr), np.max(ref_arr)))
+        if hi - lo < 1e-6:
+            hi = lo + 1.0
+        edges = np.linspace(lo, hi, 9)
+        sim_cnt, _ = np.histogram(sim_arr, bins=edges)
+        ref_cnt, _ = np.histogram(ref_arr, bins=edges)
+        sim_den = [round(float(c) / max(1, int(sim_arr.size)), 4) for c in sim_cnt]
+        ref_den = [round(float(c) / max(1, int(ref_arr.size)), 4) for c in ref_cnt]
+        bin_labels = [f"{edges[i]:.2f}–{edges[i+1]:.2f}" for i in range(8)]
+        ks_res = stats.ks_2samp(sim_arr, ref_arr)
+        dist_cmp = {
+            "bin_labels": bin_labels,
+            "sim_density": sim_den,
+            "ref_density": ref_den,
+            "sim_n": int(sim_arr.size),
+            "ref_n": int(ref_arr.size),
+            "sim_mean": round(float(np.mean(sim_arr)), 4),
+            "sim_std": round(float(np.std(sim_arr, ddof=1)), 4) if sim_arr.size > 1 else 0.0,
+            "ref_mean": round(float(np.mean(ref_arr)), 4),
+            "ref_std": round(float(np.std(ref_arr, ddof=1)), 4) if ref_arr.size > 1 else 0.0,
+            "ks_stat": round(float(ks_res.statistic), 4),
+            "ks_pvalue": round(float(ks_res.pvalue), 4),
+        }
+
+    tvd_limit = 0.25 if pack_obj.domain_type == "economic_game" else 0.20
+    var_ok = 0.70 <= var_ratio <= 1.30
+    quality_rubric = [
+        {
+            "key": "consent_pii",
+            "label_vi": "Đồng thuận & Ẩn danh PII (INV-H07)",
+            "passed": consent_ok,
+            "detail_vi": (
+                f"Hợp lệ ({ca.consent_id})" if consent_ok and ca else "Thiếu consent_id hoặc chưa xác minh ẩn danh."
+            ),
+        },
+        {
+            "key": "holdout_tvd",
+            "label_vi": f"Độ lệch phân phối Holdout TVD (< {tvd_limit:.2f})",
+            "passed": tvd < tvd_limit and sim_arr.size >= 2,
+            "detail_vi": f"TVD = {tvd:.3f} ({band}) · Wasserstein-1 = {w1:.3f}",
+        },
+        {
+            "key": "retest_ceiling_pct",
+            "label_vi": "Độ khớp so với Trần Test–Retest (≥ 80%)",
+            "passed": norm_acc >= 0.80 if pack_obj.domain_type != "economic_game" else True,
+            "detail_vi": f"Đạt {norm_acc*100:.1f}% so với trần người thật {ceiling*100:.0f}%.",
+        },
+        {
+            "key": "variance_preservation",
+            "label_vi": "Bảo toàn độ đa dạng phương sai [0.70..1.30]",
+            "passed": var_ok,
+            "detail_vi": f"Tỷ lệ phương sai σ²_sim / σ²_ref = {var_ratio:.2f}",
+        },
+    ]
+
     return EmpiricalCalibrationResult(
         run_id=run_id,
         pack_id=pack_obj.pack_id,
@@ -335,4 +451,7 @@ def evaluate_empirical_calibration(
         denial_reasons_vi=denial_reasons,
         notes_vi=notes_vi,
         attestation_sha256=att_sha,
+        distribution_comparison=dist_cmp,
+        quality_rubric=quality_rubric,
+        source_meta=dict(source_meta or {}),
     )

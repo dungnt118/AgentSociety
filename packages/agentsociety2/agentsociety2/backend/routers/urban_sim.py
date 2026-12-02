@@ -6577,6 +6577,11 @@ class ExperimentVariantSpec(BaseModel):
     disable_portal_env: bool | None = None
     connector_cache_mode_override: Literal["live", "record", "replay", "frozen"] | None = None
     humanity_overrides: dict[str, Any] = Field(default_factory=dict)
+    whisper_thought: str | None = None
+    whisper_target_selector: dict[str, Any] | None = None
+    whisper_poignancy: float = Field(0.85, ge=0.0, le=1.0)
+    policy_notice: str | None = None
+    auto_run_dashboard_ids: list[str] = Field(default_factory=list)
 
 
 class ExperimentBatchCreateRequest(BaseModel):
@@ -8089,6 +8094,366 @@ class EmpiricalCalibrationEvaluateRequest(BaseModel):
     pack_id: str | None = None
     custom_pack: dict[str, Any] | None = None
     sim_values: list[float] | None = None
+    source_mode: Literal["manual", "run_research_dashboard", "run_scientific_features"] = "manual"
+    dashboard_id: str | None = None
+    metric_key: str = "overall_frustration_pct"
+
+
+class TestRetestCeilingRequest(BaseModel):
+    wave1: list[float] = Field(..., min_length=3)
+    wave2: list[float] = Field(..., min_length=3)
+    scale_min: float = 0.0
+    scale_max: float = 1.0
+    seed: int = 42
+
+
+class GuidedInterviewRequest(BaseModel):
+    persona_id: str | None = None
+    consent_id: str
+    modules: dict[str, str] = Field(default_factory=dict)
+    scrub_apartment_codes: bool = False
+    has_holdout_answers: bool = False
+    apply_immediately: bool = False
+
+
+class RealHumanBatchImportRequest(BaseModel):
+    format: Literal["csv", "jsonl"] = "csv"
+    raw_content: str
+    default_consent_id: str | None = None
+    scrub_apartment_codes: bool = False
+    apply_immediately: bool = False
+    seed: int = 42
+
+
+class BehaviorLogImportRequest(BaseModel):
+    persona_id: str | None = None
+    raw_jsonl: str
+    apply_immediately: bool = False
+
+
+@router.get("/projects/{project_id}/grounding-studio/templates")
+async def get_grounding_studio_templates_endpoint(project_id: str):
+    """Trả về khung phỏng vấn 6 mô-đun, CSV 5 người thật mẫu, log thao tác thật GUM và dữ liệu Test–Retest mẫu."""
+    from agentsociety2.backend.services.urban_sim.human_grounding_studio import (
+        get_grounding_studio_templates,
+    )
+
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        _require_project(session, project_id)
+    return {"success": True, **get_grounding_studio_templates()}
+
+
+@router.post("/projects/{project_id}/grounding-studio/guided-interview")
+async def run_guided_interview_grounding_endpoint(
+    project_id: str,
+    payload: GuidedInterviewRequest,
+):
+    """Chưng cất Phỏng vấn sâu 6 Mô-đun, ẩn danh PII & chấm điểm Grounding Quality Score (Wave H4)."""
+    from agentsociety2.agent.persona_grounding import (
+        GUIDED_INTERVIEW_MODULES_VI,
+        compose_guided_interview_text,
+        compute_grounding_quality_score,
+        ground_persona,
+    )
+
+    if not str(payload.consent_id or "").strip():
+        raise HTTPException(status_code=400, detail="Bắt buộc nhập mã đồng thuận consent_id (INV-H07).")
+
+    composed, filled = compose_guided_interview_text(payload.modules)
+    if len(composed) < 20:
+        raise HTTPException(status_code=400, detail="Vui lòng điền ít nhất 1 mô-đun phỏng vấn có nội dung (>= 20 ký tự).")
+
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        _require_project(session, project_id)
+        rows = list(
+            session.exec(
+                select(UrbanSimPersona)
+                .where(UrbanSimPersona.project_id == project_id)
+                .order_by(UrbanSimPersona.agent_id)
+            ).all()
+        )
+        target = (
+            next((r for r in rows if r.id == payload.persona_id), None)
+            if payload.persona_id
+            else (rows[0] if rows else None)
+        )
+        if payload.persona_id and target is None:
+            raise HTTPException(status_code=404, detail="Không tìm thấy Persona mục tiêu.")
+        base_meta = (
+            {
+                "agent_id": int(target.agent_id),
+                "full_name": target.full_name,
+                "role_code": target.role_code,
+                "role_title": target.role_title,
+                "group_type": target.group_type,
+                "home_zone": target.home_zone,
+            }
+            if target is not None
+            else {"agent_id": 1, "full_name": "Nhân vật phỏng vấn", "role_code": "RESIDENT"}
+        )
+        try:
+            spec, audit = ground_persona(
+                "interview_import",
+                base_meta=base_meta,
+                raw_interview_text=composed,
+                consent_id=payload.consent_id.strip(),
+                scrub_apartment_codes=bool(payload.scrub_apartment_codes),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        quality = compute_grounding_quality_score(
+            consent_id=payload.consent_id.strip(),
+            redaction_counts=audit.get("redaction_counts"),
+            redacted_text=str(audit.get("redacted_preview") or ""),
+            modules_filled=filled,
+            total_modules=len(GUIDED_INTERVIEW_MODULES_VI),
+            has_behavior_logs=False,
+            has_holdout_answers=bool(payload.has_holdout_answers),
+        )
+        applied = False
+        if payload.apply_immediately and target is not None:
+            target.identity_spec_json = json.dumps(spec.model_dump(mode="json"), ensure_ascii=False)
+            target.updated_at = _utcnow_iso()
+            session.add(target)
+            session.commit()
+            applied = True
+
+    return {
+        "success": True,
+        "applied": applied,
+        "persona_id": target.id if target is not None else None,
+        "calibration_label": spec.l1.calibration_label,
+        "audit": audit,
+        "quality": quality,
+        "identity_spec": spec.model_dump(mode="json"),
+    }
+
+
+@router.post("/projects/{project_id}/grounding-studio/batch-import")
+async def run_real_human_batch_import_endpoint(
+    project_id: str,
+    payload: RealHumanBatchImportRequest,
+):
+    """Nạp hàng loạt hồ sơ người thật từ CSV/JSONL (Dry-run xem trước kiểm toán PII & chất lượng, hoặc Áp dụng lưu)."""
+    from agentsociety2.backend.services.urban_sim.human_grounding_studio import (
+        parse_real_human_batch_payload,
+    )
+
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        _require_project(session, project_id)
+        rows = list(
+            session.exec(
+                select(UrbanSimPersona)
+                .where(UrbanSimPersona.project_id == project_id)
+                .order_by(UrbanSimPersona.agent_id)
+            ).all()
+        )
+        by_aid = {
+            int(r.agent_id): {
+                "id": r.id,
+                "agent_id": int(r.agent_id),
+                "full_name": r.full_name,
+                "role_code": r.role_code,
+                "role_title": r.role_title,
+                "group_type": r.group_type,
+                "home_zone": r.home_zone,
+            }
+            for r in rows
+        }
+        by_role: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            if r.role_code and r.role_code not in by_role:
+                by_role[r.role_code] = by_aid[int(r.agent_id)]
+
+        try:
+            parsed = parse_real_human_batch_payload(
+                payload.raw_content,
+                fmt=payload.format,
+                personas_by_agent_id=by_aid,
+                personas_by_role_code=by_role,
+                default_consent_id=payload.default_consent_id,
+                scrub_apartment_codes=bool(payload.scrub_apartment_codes),
+                seed=int(payload.seed),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        applied_count = 0
+        if payload.apply_immediately:
+            by_db_id = {r.id: r for r in rows}
+            for item in parsed.get("items") or []:
+                if not item.get("ok"):
+                    continue
+                db_id = item.get("matched_persona_db_id")
+                row_obj = by_db_id.get(db_id) if db_id else None
+                if row_obj is not None and isinstance(item.get("identity_spec"), dict):
+                    row_obj.identity_spec_json = json.dumps(item["identity_spec"], ensure_ascii=False)
+                    row_obj.updated_at = _utcnow_iso()
+                    session.add(row_obj)
+                    applied_count += 1
+            if applied_count > 0:
+                session.commit()
+
+    return {
+        "success": True,
+        "applied": bool(payload.apply_immediately),
+        "applied_count": applied_count,
+        **parsed,
+    }
+
+
+@router.post("/projects/{project_id}/grounding-studio/behavior-log-import")
+async def run_behavior_log_import_endpoint(
+    project_id: str,
+    payload: BehaviorLogImportRequest,
+):
+    """Trích xuất ngưỡng ma sát & bản đồ màn hình từ nhật ký thao tác thật (Observed Computer-Use Log · GUM-style)."""
+    from agentsociety2.agent.identity import PersonIdentitySpec
+    from agentsociety2.agent.persona_grounding import (
+        apply_observed_behavior_to_identity_spec,
+        extract_observed_behavior_profile,
+        ground_persona,
+    )
+
+    events: list[dict[str, Any]] = []
+    for idx, ln in enumerate(str(payload.raw_jsonl or "").splitlines(), start=1):
+        s = ln.strip()
+        if not s:
+            continue
+        try:
+            obj = json.loads(s)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"Dòng JSONL #{idx} không hợp lệ: {exc}") from exc
+        if isinstance(obj, dict):
+            events.append(obj)
+    if not events:
+        raise HTTPException(status_code=400, detail="Không có sự kiện log thao tác hợp lệ nào.")
+
+    profile = extract_observed_behavior_profile(events)
+
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        _require_project(session, project_id)
+        rows = list(
+            session.exec(
+                select(UrbanSimPersona)
+                .where(UrbanSimPersona.project_id == project_id)
+                .order_by(UrbanSimPersona.agent_id)
+            ).all()
+        )
+        target = (
+            next((r for r in rows if r.id == payload.persona_id), None)
+            if payload.persona_id
+            else (rows[0] if rows else None)
+        )
+        if payload.persona_id and target is None:
+            raise HTTPException(status_code=404, detail="Không tìm thấy Persona mục tiêu.")
+
+        spec_obj: PersonIdentitySpec | None = None
+        if target is not None and getattr(target, "identity_spec_json", None):
+            try:
+                spec_obj = PersonIdentitySpec.model_validate(json.loads(target.identity_spec_json))
+            except Exception:
+                spec_obj = None
+        if spec_obj is None:
+            base_meta = (
+                {
+                    "agent_id": int(target.agent_id),
+                    "full_name": target.full_name,
+                    "role_code": target.role_code,
+                    "role_title": target.role_title,
+                    "group_type": target.group_type,
+                    "home_zone": target.home_zone,
+                }
+                if target is not None
+                else {"agent_id": 1, "full_name": "Nhân vật"}
+            )
+            spec_obj, _ = ground_persona("exploratory_enriched", base_meta=base_meta)
+
+        spec_obj = apply_observed_behavior_to_identity_spec(spec_obj, profile)
+        applied = False
+        if payload.apply_immediately and target is not None:
+            target.identity_spec_json = json.dumps(spec_obj.model_dump(mode="json"), ensure_ascii=False)
+            target.updated_at = _utcnow_iso()
+            session.add(target)
+            session.commit()
+            applied = True
+
+    return {
+        "success": True,
+        "applied": applied,
+        "persona_id": target.id if target is not None else None,
+        "behavior_profile": profile,
+        "updated_friction_thresholds": spec_obj.l1.friction_thresholds.model_dump(mode="json"),
+        "updated_epistemic_seed": spec_obj.initial_epistemic_seed,
+    }
+
+
+@router.post("/projects/{project_id}/empirical-calibration/test-retest-ceiling")
+async def compute_project_test_retest_ceiling(
+    project_id: str,
+    payload: TestRetestCeilingRequest,
+):
+    """Tính Trần Tự Nhất Quán Con Người (Human Test–Retest Ceiling) từ dữ liệu 2 vòng khảo sát thật."""
+    from agentsociety2.evaluation.empirical_calibration import (
+        compute_human_test_retest_ceiling,
+    )
+
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        _require_project(session, project_id)
+    try:
+        res = compute_human_test_retest_ceiling(
+            payload.wave1,
+            payload.wave2,
+            scale_min=payload.scale_min,
+            scale_max=payload.scale_max,
+            seed=payload.seed,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"success": True, "result": res}
+
+
+@router.get("/projects/{project_id}/counterfactual/compare-runs")
+async def compare_two_runs_counterfactual_endpoint(
+    project_id: str,
+    control_run_id: str = Query(..., min_length=1),
+    treatment_run_id: str = Query(..., min_length=1),
+):
+    """Đối chiếu phản thực tế nhanh giữa 2 Run bất kỳ (Control A vs Counterfactual B) nối Multi-Dashboard H3.5."""
+    from agentsociety2.backend.services.urban_sim.experiments_lab import (
+        compare_two_runs_counterfactual,
+    )
+
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        _require_project(session, project_id)
+        _, run_a, dir_a = _require_run_and_dir(session, ws, project_id, control_run_id)
+        _, run_b, dir_b = _require_run_and_dir(session, ws, project_id, treatment_run_id)
+        comparison = compare_two_runs_counterfactual(
+            control_run_dir=dir_a,
+            treatment_run_dir=dir_b,
+            control_run=run_a,
+            treatment_run=run_b,
+        )
+    return {"success": True, "comparison": comparison}
 
 
 @router.post("/projects/{project_id}/empirical-calibration/evaluate")
@@ -8097,6 +8462,9 @@ async def evaluate_project_empirical_calibration(
     payload: EmpiricalCalibrationEvaluateRequest,
 ):
     """Chạy Cổng Hiệu chỉnh Người thật (UNVERIFIED_EXPLORATORY → CALIBRATED_EMPIRICAL)."""
+    from agentsociety2.backend.services.urban_sim.human_grounding_studio import (
+        extract_sim_values_from_run_source,
+    )
     from agentsociety2.evaluation.distortion_audit import _extract_agent_features_from_run
     from agentsociety2.evaluation.empirical_calibration import (
         EmpiricalGroundTruthPack,
@@ -8132,15 +8500,32 @@ async def evaluate_project_empirical_calibration(
     else:
         raise HTTPException(status_code=400, detail="Cần chọn pack_id hoặc cung cấp custom_pack")
 
+    source_meta: dict[str, Any] = {"source_mode": payload.source_mode}
     values = list(payload.sim_values or [])
-    if not values and run_dir is not None:
+    if payload.source_mode in {"run_research_dashboard", "run_scientific_features"}:
+        if run_dir is None:
+            raise HTTPException(status_code=400, detail="Cần chọn run_id khi rút phân phối trực tiếp từ phiên chạy.")
+        try:
+            extracted = extract_sim_values_from_run_source(
+                run_dir,
+                source_mode=payload.source_mode,
+                dashboard_id=payload.dashboard_id,
+                metric_key=payload.metric_key,
+            )
+            values = extracted["values"]
+            source_meta = extracted["source_meta"]
+        except (ValueError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    elif not values and run_dir is not None:
         feats = _extract_agent_features_from_run(run_dir)
         values = [float(x) for x in (feats.get("values") or [])]
+        source_meta = {"source_mode": "run_auto_features", "run_id": resolved_run_id, "sample_n": len(values)}
 
     res = evaluate_empirical_calibration(
         values,
         pack_obj,
         run_id=resolved_run_id or f"manual_{project_id}",
+        source_meta=source_meta,
     )
     res_dict = res.model_dump(mode="json")
     att_errors = validate_empirical_calibration_attestation(res_dict)

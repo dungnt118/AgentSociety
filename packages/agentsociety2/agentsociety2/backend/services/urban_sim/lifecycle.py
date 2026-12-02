@@ -475,21 +475,46 @@ class UrbanSimLifecycleManager:
                 enable_dual=enable_dual,
             )
 
-            for d in active_dashboards:
+            # Honor variant-level auto_run_dashboard_ids if specified in v3_manifest.json
+            manifest_path = run_dir / "init" / "v3_manifest.json"
+            wanted_dash_ids: list[str] = []
+            if manifest_path.is_file():
+                try:
+                    m_obj = json.loads(manifest_path.read_text(encoding="utf-8"))
+                    cf_cfg = m_obj.get("counterfactual_config") if isinstance(m_obj, dict) else None
+                    if isinstance(cf_cfg, dict) and isinstance(cf_cfg.get("auto_run_dashboard_ids"), list):
+                        wanted_dash_ids = [str(x).strip() for x in cf_cfg["auto_run_dashboard_ids"] if str(x).strip()]
+                except Exception:
+                    wanted_dash_ids = []
+
+            dashboards_to_run = (
+                [d for d in active_dashboards if d.get("id") in wanted_dash_ids]
+                if wanted_dash_ids
+                else active_dashboards
+            )
+            if not dashboards_to_run:
+                dashboards_to_run = active_dashboards
+
+            dash_sem = asyncio.Semaphore(2)
+
+            async def _run_dash(d: dict[str, Any]) -> None:
                 sel = ResearchTargetSelector.model_validate(d.get("target_selector") or {})
                 matched = resolve_target_personas(personas, sel)
                 if not matched:
-                    continue
-                await execute_research_dashboard_for_run(
-                    run_dir,
-                    d,
-                    matched,
-                    llm_client=client,
-                    model_name=model_name,
-                    llm_role=llm_role,
-                    fallback_llm_client=fallback_client,
-                    fallback_model_name=fallback_model,
-                )
+                    return
+                async with dash_sem:
+                    await execute_research_dashboard_for_run(
+                        run_dir,
+                        d,
+                        matched,
+                        llm_client=client,
+                        model_name=model_name,
+                        llm_role=llm_role,
+                        fallback_llm_client=fallback_client,
+                        fallback_model_name=fallback_model,
+                    )
+
+            await asyncio.gather(*(_run_dash(d) for d in dashboards_to_run), return_exceptions=True)
         except Exception as exc:
             logger.warning("Auto research dashboards for run %s skipped: %s", run_id, exc)
 
@@ -545,6 +570,7 @@ class UrbanSimLifecycleManager:
         max_parallel_k: int = 1,
         extra_env_overrides: dict[str, str] | None = None,
         humanity_overrides: dict[str, Any] | None = None,
+        counterfactual_config: dict[str, Any] | None = None,
     ) -> UrbanSimRun:
         ws = self._workspace_root()
         engine = get_engine(ws)
@@ -626,6 +652,7 @@ class UrbanSimLifecycleManager:
                         reproducibility_mode=reproducibility_mode,
                         portal_credential_overrides=portal_credential_overrides,
                         humanity_overrides=humanity_overrides,
+                        counterfactual_config=counterfactual_config,
                         run_dir=run_dir,
                         workspace_root=ws,
                     )
@@ -914,6 +941,23 @@ class UrbanSimLifecycleManager:
                             if isinstance(var.get("humanity_overrides"), dict)
                             else None
                         ),
+                        counterfactual_config={
+                            "branch_label": str(var.get("variant_key") or "default"),
+                            "whisper_thought": var.get("whisper_thought"),
+                            "whisper_target_selector": var.get("whisper_target_selector"),
+                            "whisper_poignancy": var.get("whisper_poignancy", 0.85),
+                            "policy_notice": var.get("policy_notice"),
+                            "auto_run_dashboard_ids": var.get("auto_run_dashboard_ids") or [],
+                        }
+                        if any(
+                            var.get(k)
+                            for k in (
+                                "whisper_thought",
+                                "policy_notice",
+                                "auto_run_dashboard_ids",
+                            )
+                        )
+                        else None,
                     )
                     watcher = self._watchers.get(run_row.id)
                     if watcher is not None:

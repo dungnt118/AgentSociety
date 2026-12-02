@@ -332,6 +332,73 @@ def extract_run_research_metrics(
     total_agents = max(1, len(states_map) or (int(run.active_agent_count) if run else 1))
     rumor_ratio = round(min(1.0, max_reach / float(total_agents)), 4)
 
+    # Wave H4: Extract operational metrics (web errors, mood, whisper count) & H3.5 Research Dashboard summaries
+    moods = [float(st["mood"]) for st in states_map.values() if isinstance(st, dict) and st.get("mood") is not None]
+    web_error_count = 0
+    web_success_count = 0
+    support_ticket_count = 0
+    if events_path.is_file():
+        for raw in events_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not raw.strip():
+                continue
+            try:
+                ev = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(ev, dict):
+                continue
+            st_name = str(ev.get("stream") or "").upper()
+            act_name = str(ev.get("action") or "").lower()
+            if st_name == "WEB":
+                if ev.get("ok") is False:
+                    web_error_count += 1
+                elif ev.get("ok") is True:
+                    web_success_count += 1
+            if "atlas" in act_name or "support" in act_name:
+                support_ticket_count += 1
+
+    whisper_count = 0
+    whisper_log = run_dir / "artifacts" / "whisper_events.jsonl"
+    if whisper_log.is_file():
+        whisper_count = sum(1 for ln in whisper_log.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip())
+
+    dashboard_metrics: dict[str, dict[str, Any]] = {}
+    rd_dir = run_dir / "research_dashboards"
+    if rd_dir.is_dir():
+        for rd_file in sorted(rd_dir.glob("*.json")):
+            rd_obj = _read_json_dict(rd_file)
+            if not rd_obj or not rd_obj.get("dashboard_id"):
+                continue
+            did = str(rd_obj["dashboard_id"])
+            kpis = rd_obj.get("overall_kpis") if isinstance(rd_obj.get("overall_kpis"), dict) else {}
+            cmeta = rd_obj.get("cohort_meta") if isinstance(rd_obj.get("cohort_meta"), dict) else {}
+            matrix = rd_obj.get("persona_matrix") if isinstance(rd_obj.get("persona_matrix"), list) else []
+            quotes_by_id: dict[str, dict[str, Any]] = {}
+            for prow in matrix:
+                if isinstance(prow, dict) and prow.get("agent_id") is not None:
+                    quotes_by_id[str(int(prow["agent_id"]))] = {
+                        "agent_id": int(prow["agent_id"]),
+                        "full_name": prow.get("full_name"),
+                        "happy_pct": prow.get("overall_happy_pct"),
+                        "frustration_pct": prow.get("overall_frustration_pct"),
+                        "sentiment": prow.get("overall_sentiment"),
+                        "quote": str(prow.get("headline_quote") or "")[:300],
+                    }
+            dashboard_metrics[did] = {
+                "dashboard_id": did,
+                "dashboard_name": rd_obj.get("dashboard_name") or did,
+                "happy_pct_mean": kpis.get("happy_pct_mean"),
+                "frustration_pct_mean": kpis.get("frustration_pct_mean"),
+                "negative_personas_count": int(kpis.get("negative_personas_count") or 0),
+                "positive_personas_count": int(kpis.get("positive_personas_count") or 0),
+                "mixed_personas_count": int(kpis.get("mixed_personas_count") or 0),
+                "responded_n": int(cmeta.get("responded_n") or len(matrix)),
+                "fallback_count": sum(1 for r in matrix if isinstance(r, dict) and r.get("used_fallback")),
+                "zero_mutation_verified_all": bool(cmeta.get("zero_mutation_verified_all", True)),
+                "model_used": cmeta.get("model_used"),
+                "persona_quotes_by_id": quotes_by_id,
+            }
+
     return {
         "run_id": run.id if run else run_dir.name,
         "variant_key": getattr(run, "variant_key", None) or "default",
@@ -342,6 +409,12 @@ def extract_run_research_metrics(
         "hospitalized_count": hospitalized_cnt,
         "incapacitated_count": incap_cnt,
         "mean_peak_stress": round(statistics.mean(stresses), 4) if stresses else 0.0,
+        "mean_mood": round(statistics.mean(moods), 4) if moods else None,
+        "web_error_count": web_error_count,
+        "web_success_count": web_success_count,
+        "support_ticket_count": support_ticket_count,
+        "whisper_count": whisper_count,
+        "dashboard_metrics": dashboard_metrics,
         "cue_receipt_rate": cue_rate,
         "cue_latency_ticks": cue_lat,
         "rumor_reach_ratio": rumor_ratio,
@@ -544,6 +617,339 @@ def render_run_scientific_audit_html(audit_payload: dict[str, Any]) -> str:
     return render_single_run_audit_html(audit_payload)
 
 
+def _build_dashboard_ab_comparisons(
+    baseline_rows: list[dict[str, Any]],
+    treatment_rows: list[dict[str, Any]],
+    baseline_label: str,
+    treatment_label: str,
+) -> list[dict[str, Any]]:
+    """Đối chiếu Multi-Dashboard H3.5 giữa Nhánh A (Control) và Nhánh B (Counterfactual)."""
+    from scipy import stats as _scipy_stats
+
+    all_dids: dict[str, str] = {}
+    for row in list(baseline_rows) + list(treatment_rows):
+        dm = row.get("dashboard_metrics") or {}
+        for did, meta in dm.items():
+            if did not in all_dids:
+                all_dids[did] = str(meta.get("dashboard_name") or did)
+
+    out: list[dict[str, Any]] = []
+    for did, dname in sorted(all_dids.items()):
+        a_happy = [
+            float(r["dashboard_metrics"][did]["happy_pct_mean"])
+            for r in baseline_rows
+            if did in (r.get("dashboard_metrics") or {}) and r["dashboard_metrics"][did].get("happy_pct_mean") is not None
+        ]
+        b_happy = [
+            float(r["dashboard_metrics"][did]["happy_pct_mean"])
+            for r in treatment_rows
+            if did in (r.get("dashboard_metrics") or {}) and r["dashboard_metrics"][did].get("happy_pct_mean") is not None
+        ]
+        a_frust = [
+            float(r["dashboard_metrics"][did]["frustration_pct_mean"])
+            for r in baseline_rows
+            if did in (r.get("dashboard_metrics") or {}) and r["dashboard_metrics"][did].get("frustration_pct_mean") is not None
+        ]
+        b_frust = [
+            float(r["dashboard_metrics"][did]["frustration_pct_mean"])
+            for r in treatment_rows
+            if did in (r.get("dashboard_metrics") or {}) and r["dashboard_metrics"][did].get("frustration_pct_mean") is not None
+        ]
+        a_neg = [
+            float(r["dashboard_metrics"][did].get("negative_personas_count") or 0)
+            for r in baseline_rows
+            if did in (r.get("dashboard_metrics") or {})
+        ]
+        b_neg = [
+            float(r["dashboard_metrics"][did].get("negative_personas_count") or 0)
+            for r in treatment_rows
+            if did in (r.get("dashboard_metrics") or {})
+        ]
+        if not a_happy and not b_happy:
+            continue
+
+        a_h_ci = compute_ci95(a_happy)
+        b_h_ci = compute_ci95(b_happy)
+        a_f_ci = compute_ci95(a_frust)
+        b_f_ci = compute_ci95(b_frust)
+
+        delta_happy = (
+            round(float(b_h_ci["mean"]) - float(a_h_ci["mean"]), 2)
+            if a_h_ci["mean"] is not None and b_h_ci["mean"] is not None
+            else None
+        )
+        delta_frust = (
+            round(float(b_f_ci["mean"]) - float(a_f_ci["mean"]), 2)
+            if a_f_ci["mean"] is not None and b_f_ci["mean"] is not None
+            else None
+        )
+
+        p_value: float | None = None
+        cohens_d: float | None = None
+        if len(a_frust) >= 2 and len(b_frust) >= 2:
+            try:
+                _, p_val = _scipy_stats.mannwhitneyu(a_frust, b_frust, alternative="two-sided")
+                p_value = round(float(p_val), 4)
+            except Exception:
+                p_value = None
+            va = statistics.variance(a_frust)
+            vb = statistics.variance(b_frust)
+            sp = math.sqrt(max(0.0, ((len(a_frust) - 1) * va + (len(b_frust) - 1) * vb) / max(1, len(a_frust) + len(b_frust) - 2)))
+            cohens_d = round((statistics.mean(b_frust) - statistics.mean(a_frust)) / sp, 3) if sp > 1e-9 else 0.0
+
+        # Paired verbatim quotes for the same persona between latest A & latest B
+        quote_diffs: list[dict[str, Any]] = []
+        last_a = next((r["dashboard_metrics"][did] for r in reversed(baseline_rows) if did in (r.get("dashboard_metrics") or {})), None)
+        last_b = next((r["dashboard_metrics"][did] for r in reversed(treatment_rows) if did in (r.get("dashboard_metrics") or {})), None)
+        if last_a and last_b:
+            qa_map = last_a.get("persona_quotes_by_id") or {}
+            qb_map = last_b.get("persona_quotes_by_id") or {}
+            common_ids = sorted(set(qa_map.keys()) & set(qb_map.keys()), key=lambda x: int(x))
+            for pid in common_ids[:6]:
+                qa = qa_map[pid]
+                qb = qb_map[pid]
+                quote_diffs.append(
+                    {
+                        "agent_id": int(pid),
+                        "full_name": qb.get("full_name") or qa.get("full_name"),
+                        "control_happy_pct": qa.get("happy_pct"),
+                        "treatment_happy_pct": qb.get("happy_pct"),
+                        "control_frustration_pct": qa.get("frustration_pct"),
+                        "treatment_frustration_pct": qb.get("frustration_pct"),
+                        "control_quote": qa.get("quote") or "",
+                        "treatment_quote": qb.get("quote") or "",
+                    }
+                )
+
+        out.append(
+            {
+                "dashboard_id": did,
+                "dashboard_name": dname,
+                "baseline_label": baseline_label,
+                "treatment_label": treatment_label,
+                "control_happy_ci95": a_h_ci,
+                "treatment_happy_ci95": b_h_ci,
+                "control_frustration_ci95": a_f_ci,
+                "treatment_frustration_ci95": b_f_ci,
+                "control_negative_mean": round(statistics.mean(a_neg), 2) if a_neg else None,
+                "treatment_negative_mean": round(statistics.mean(b_neg), 2) if b_neg else None,
+                "delta_happy_pct": delta_happy,
+                "delta_frustration_pct": delta_frust,
+                "cohens_d_frustration": cohens_d,
+                "p_value_frustration": p_value,
+                "quote_diffs": quote_diffs,
+            }
+        )
+    return out
+
+
+def compute_pre_release_verdict_and_quality_rubric(
+    *,
+    run_metrics: list[dict[str, Any]],
+    dashboard_ab_comparisons: list[dict[str, Any]],
+    mean_distortion_score: float,
+    total_critical_flags: int,
+    mean_adherence_rate: float | None,
+    reliability_classification: str | None = None,
+    is_calibrated: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Chấm điểm Quyết định Phát hành (GO / CAUTION / NO_GO) và Thang điểm Chất lượng Đầu ra (0..100)."""
+    n_runs = len(run_metrics)
+    total_dash_runs = 0
+    total_fallbacks = 0
+    zero_mut_all = True
+    for r in run_metrics:
+        for dm in (r.get("dashboard_metrics") or {}).values():
+            total_dash_runs += 1
+            total_fallbacks += int(dm.get("fallback_count") or 0)
+            if not dm.get("zero_mutation_verified_all", True):
+                zero_mut_all = False
+
+    repro_hashes_present = all(bool(r.get("canonical_events_hash")) for r in run_metrics) if run_metrics else False
+
+    # 5-check Output Quality Rubric (0..100)
+    checks: list[dict[str, Any]] = []
+    score = 0
+
+    # 1. Sample power
+    if n_runs >= 6:
+        score += 20
+        checks.append({"key": "sample_power", "label_vi": "Cỡ mẫu & Năng lực Thống kê", "status": "PASS", "detail_vi": f"{n_runs} phiên chạy (đủ tính CI 95% vững)."})
+    elif n_runs >= 2:
+        score += 12
+        checks.append({"key": "sample_power", "label_vi": "Cỡ mẫu & Năng lực Thống kê", "status": "WARN", "detail_vi": f"{n_runs} phiên chạy (khuyến nghị >= 5 seed/nhánh cho kết luận chính thức)."})
+    else:
+        checks.append({"key": "sample_power", "label_vi": "Cỡ mẫu & Năng lực Thống kê", "status": "FAIL", "detail_vi": f"Chỉ có {n_runs} phiên chạy."})
+
+    # 2. 0-Byte & Reproducibility SHA-256
+    if repro_hashes_present and zero_mut_all:
+        score += 25
+        checks.append({"key": "integrity_0byte", "label_vi": "Tái lập SHA-256 & Toàn vẹn 0-Byte (INV-H07)", "status": "PASS", "detail_vi": "100% phiên có canonical hash và phỏng vấn 0-byte biến đổi."})
+    else:
+        score += 10
+        checks.append({"key": "integrity_0byte", "label_vi": "Tái lập SHA-256 & Toàn vẹn 0-Byte (INV-H07)", "status": "WARN", "detail_vi": "Một số phiên chưa có đủ hash hoặc chưa xác nhận 0-byte."})
+
+    # 3. Dashboard LLM Honesty
+    if total_dash_runs > 0 and total_fallbacks == 0:
+        score += 25
+        checks.append({"key": "dashboard_llm_honesty", "label_vi": "Trung thực Phỏng vấn Multi-Dashboard (0 Fallback)", "status": "PASS", "detail_vi": f"0 fallback trên {total_dash_runs} lượt chạy Dashboard (100% LLM thật)."})
+    elif total_dash_runs > 0:
+        score += 10
+        checks.append({"key": "dashboard_llm_honesty", "label_vi": "Trung thực Phỏng vấn Multi-Dashboard (0 Fallback)", "status": "WARN", "detail_vi": f"Phát hiện {total_fallbacks} lượt phải dùng heuristic fallback."})
+    else:
+        checks.append({"key": "dashboard_llm_honesty", "label_vi": "Trung thực Phỏng vấn Multi-Dashboard (0 Fallback)", "status": "WARN", "detail_vi": "Chưa có kết quả Research Dashboard gắn vào các phiên chạy."})
+
+    # 4. Distortion & Say-Do Health
+    if total_critical_flags == 0 and (mean_adherence_rate is None or mean_adherence_rate >= 0.5):
+        score += 20
+        checks.append({"key": "scientific_health", "label_vi": "Sức khỏe 8 Dạng Méo Mó & Say–Do Gap", "status": "PASS", "detail_vi": f"Điểm méo mó TB {mean_distortion_score:.1f}/100 · 0 cờ Đỏ."})
+    elif mean_distortion_score <= 35.0:
+        score += 12
+        checks.append({"key": "scientific_health", "label_vi": "Sức khỏe 8 Dạng Méo Mó & Say–Do Gap", "status": "WARN", "detail_vi": f"Điểm méo mó TB {mean_distortion_score:.1f}/100 ({total_critical_flags} cờ Đỏ)."})
+    else:
+        checks.append({"key": "scientific_health", "label_vi": "Sức khỏe 8 Dạng Méo Mó & Say–Do Gap", "status": "FAIL", "detail_vi": f"Điểm méo mó cao ({mean_distortion_score:.1f}/100, {total_critical_flags} cờ Đỏ)."})
+
+    # 5. Empirical Calibration
+    if is_calibrated:
+        score += 10
+        checks.append({"key": "empirical_calibration", "label_vi": "Hiệu chỉnh Người Thật (INV-H05)", "status": "PASS", "detail_vi": "Đã chứng nhận CALIBRATED_EMPIRICAL."})
+    else:
+        score += 4
+        checks.append({"key": "empirical_calibration", "label_vi": "Hiệu chỉnh Người Thật (INV-H05)", "status": "WARN", "detail_vi": "Đang ở mức UNVERIFIED_EXPLORATORY (chỉ dùng so sánh tương đối A vs B)."})
+
+    grade = "A" if score >= 85 else ("B" if score >= 70 else ("C" if score >= 55 else "D"))
+    rubric = {"score_0_100": min(100, score), "grade": grade, "checks": checks}
+
+    # Pre-Release Verdict (GO / CAUTION / NO_GO)
+    reasons: list[str] = []
+    frust_deltas = [float(c["delta_frustration_pct"]) for c in dashboard_ab_comparisons if c.get("delta_frustration_pct") is not None]
+    happy_deltas = [float(c["delta_happy_pct"]) for c in dashboard_ab_comparisons if c.get("delta_happy_pct") is not None]
+    avg_frust_delta = statistics.mean(frust_deltas) if frust_deltas else None
+    avg_happy_delta = statistics.mean(happy_deltas) if happy_deltas else None
+
+    if avg_frust_delta is not None and avg_frust_delta >= 12.0:
+        verdict = "NO_GO"
+        headline = f"KHÔNG KHUYẾN NGHỊ PHÁT HÀNH (NO-GO): Bực bội tăng mạnh +{avg_frust_delta:.1f}% trên nhánh can thiệp."
+        reasons.append(f"Mức bực bội trung bình trên Multi-Dashboard tăng +{avg_frust_delta:.1f}% ở nhánh B.")
+    elif avg_happy_delta is not None and avg_happy_delta <= -12.0:
+        verdict = "NO_GO"
+        headline = f"KHÔNG KHUYẾN NGHỊ PHÁT HÀNH (NO-GO): Hài lòng giảm sâu {avg_happy_delta:.1f}%."
+        reasons.append(f"Mức hài lòng trung bình giảm {avg_happy_delta:.1f}% trên nhánh can thiệp.")
+    elif (
+        avg_frust_delta is not None
+        and avg_frust_delta <= -5.0
+        and (avg_happy_delta is None or avg_happy_delta >= 3.0)
+        and reliability_classification != "DIVERGENT"
+        and n_runs >= 4
+    ):
+        verdict = "GO"
+        headline = f"ĐẠT CHUẨN KHUYẾN NGHỊ (GO): Bực bội giảm {avg_frust_delta:.1f}%, Hài lòng thay đổi {avg_happy_delta or 0:+.1f}%."
+        reasons.append("Can thiệp cải thiện rõ rệt trải nghiệm trên Multi-Dashboard mà không gây phân kỳ.")
+    else:
+        verdict = "CAUTION"
+        if avg_frust_delta is not None or avg_happy_delta is not None:
+            headline = (
+                f"THẬN TRỌNG (CAUTION): Δ Hài lòng = {avg_happy_delta or 0:+.1f}% · "
+                f"Δ Bực bội = {avg_frust_delta or 0:+.1f}% — cần kiểm tra kỹ theo từng nhóm đối tượng."
+            )
+        else:
+            headline = "THẬN TRỌNG (CAUTION): Chưa đủ dữ liệu Multi-Dashboard A/B để kết luận GO."
+        if n_runs < 4:
+            reasons.append(f"Cỡ mẫu còn nhỏ ({n_runs} phiên chạy); nên tăng >= 5 seed/nhánh để khép CI 95%.")
+        if reliability_classification == "DIVERGENT":
+            reasons.append("Hệ thống phát hiện nhánh tương lai PHÂN KỲ (Divergent) — không dựa vào 1 run đơn lẻ.")
+        if not is_calibrated:
+            reasons.append("Nhãn hiện tại là UNVERIFIED_EXPLORATORY (chỉ dùng so sánh tương đối A vs B).")
+
+    verdict_obj = {
+        "verdict": verdict,
+        "headline_vi": headline,
+        "avg_delta_happy_pct": round(avg_happy_delta, 2) if avg_happy_delta is not None else None,
+        "avg_delta_frustration_pct": round(avg_frust_delta, 2) if avg_frust_delta is not None else None,
+        "reasons_vi": reasons,
+    }
+    return verdict_obj, rubric
+
+
+def compare_two_runs_counterfactual(
+    *,
+    control_run_dir: Path,
+    treatment_run_dir: Path,
+    control_run: UrbanSimRun,
+    treatment_run: UrbanSimRun,
+) -> dict[str, Any]:
+    """Đối chiếu nhanh phản thực tế giữa 2 phiên chạy bất kỳ (Control Run A vs Counterfactual Run B)."""
+    m_a = extract_run_research_metrics(control_run_dir, run=control_run)
+    m_b = extract_run_research_metrics(treatment_run_dir, run=treatment_run)
+    m_a["status"] = control_run.status
+    m_b["status"] = treatment_run.status
+
+    audit_a = build_run_scientific_audit(control_run_dir, run=control_run) if control_run_dir.is_dir() else {}
+    audit_b = build_run_scientific_audit(treatment_run_dir, run=treatment_run) if treatment_run_dir.is_dir() else {}
+
+    da_a = audit_a.get("distortion_audit") or {}
+    da_b = audit_b.get("distortion_audit") or {}
+    sd_a = audit_a.get("say_do_gap") or {}
+    sd_b = audit_b.get("say_do_gap") or {}
+
+    m_a["distortion_score"] = da_a.get("overall_distortion_score")
+    m_b["distortion_score"] = da_b.get("overall_distortion_score")
+    m_a["say_do_adherence_rate"] = sd_a.get("behavioral_adherence_rate")
+    m_b["say_do_adherence_rate"] = sd_b.get("behavioral_adherence_rate")
+
+    dash_cmp = _build_dashboard_ab_comparisons(
+        [m_a],
+        [m_b],
+        baseline_label=f"Run #{control_run.run_number} ({control_run.id})",
+        treatment_label=f"Run #{treatment_run.run_number} ({treatment_run.id})",
+    )
+    dist_scores = [float(x) for x in (m_a.get("distortion_score"), m_b.get("distortion_score")) if x is not None]
+    crit_total = int(da_a.get("critical_count") or 0) + int(da_b.get("critical_count") or 0)
+    adh_rates = [float(x) for x in (m_a.get("say_do_adherence_rate"), m_b.get("say_do_adherence_rate")) if x is not None]
+
+    verdict, rubric = compute_pre_release_verdict_and_quality_rubric(
+        run_metrics=[m_a, m_b],
+        dashboard_ab_comparisons=dash_cmp,
+        mean_distortion_score=statistics.mean(dist_scores) if dist_scores else 0.0,
+        total_critical_flags=crit_total,
+        mean_adherence_rate=statistics.mean(adh_rates) if adh_rates else None,
+        reliability_classification="PAIRWISE_COMPARISON",
+        is_calibrated=False,
+    )
+    return {
+        "control_run": {
+            "id": control_run.id,
+            "run_number": control_run.run_number,
+            "status": control_run.status,
+            "variant_key": control_run.variant_key,
+            "total_cost_usd": control_run.total_cost_usd,
+            "metrics": m_a,
+        },
+        "treatment_run": {
+            "id": treatment_run.id,
+            "run_number": treatment_run.run_number,
+            "status": treatment_run.status,
+            "variant_key": treatment_run.variant_key,
+            "total_cost_usd": treatment_run.total_cost_usd,
+            "metrics": m_b,
+        },
+        "operational_deltas": {
+            "delta_stress": round(float(m_b["mean_peak_stress"]) - float(m_a["mean_peak_stress"]), 4),
+            "delta_web_errors": int(m_b["web_error_count"]) - int(m_a["web_error_count"]),
+            "delta_support_tickets": int(m_b["support_ticket_count"]) - int(m_a["support_ticket_count"]),
+            "delta_whispers": int(m_b["whisper_count"]) - int(m_a["whisper_count"]),
+            "delta_distortion_score": (
+                round(float(m_b["distortion_score"]) - float(m_a["distortion_score"]), 2)
+                if m_a.get("distortion_score") is not None and m_b.get("distortion_score") is not None
+                else None
+            ),
+        },
+        "dashboard_ab_comparisons": dash_cmp,
+        "pre_release_verdict": verdict,
+        "output_quality_rubric": rubric,
+    }
+
+
 def build_batch_statistical_report(
     session: Session,
     batch: UrbanSimExperimentBatch,
@@ -679,6 +1085,33 @@ def build_batch_statistical_report(
         "calibration_label": CALIBRATION_UNVERIFIED,
     }
 
+    dashboard_ab_comparisons: list[dict[str, Any]] = []
+    if len(variant_summaries) >= 2:
+        base_v = variant_summaries[0]["variant_key"]
+        base_lbl = variant_summaries[0]["label"]
+        for treat_sum in variant_summaries[1:]:
+            tkey = treat_sum["variant_key"]
+            dashboard_ab_comparisons.extend(
+                _build_dashboard_ab_comparisons(
+                    by_variant[base_v],
+                    by_variant[tkey],
+                    baseline_label=base_lbl,
+                    treatment_label=treat_sum["label"],
+                )
+            )
+
+    mean_dist_val = round(statistics.fmean(dist_scores), 2) if dist_scores else 0.0
+    mean_adh_val = round(statistics.fmean(say_do_adh_rates), 4) if say_do_adh_rates else None
+    pre_release_verdict, output_quality_rubric = compute_pre_release_verdict_and_quality_rubric(
+        run_metrics=run_metrics,
+        dashboard_ab_comparisons=dashboard_ab_comparisons,
+        mean_distortion_score=mean_dist_val,
+        total_critical_flags=dist_crit_total,
+        mean_adherence_rate=mean_adh_val,
+        reliability_classification=str(rel_cls.get("classification") or ""),
+        is_calibrated=False,
+    )
+
     return {
         "batch_id": batch.id,
         "project_id": batch.project_id,
@@ -694,14 +1127,17 @@ def build_batch_statistical_report(
         "reliability": reliability_payload,
         "distortion_summary": {
             "runs_audited": len(dist_scores),
-            "mean_distortion_score": round(statistics.fmean(dist_scores), 2) if dist_scores else 0.0,
+            "mean_distortion_score": mean_dist_val,
             "total_critical_flags": dist_crit_total,
         },
         "say_do_summary": {
             "total_pairs": say_do_pairs_total,
-            "mean_adherence_rate": round(statistics.fmean(say_do_adh_rates), 4) if say_do_adh_rates else None,
+            "mean_adherence_rate": mean_adh_val,
         },
         "variants": variant_summaries,
         "comparisons": comparisons,
+        "dashboard_ab_comparisons": dashboard_ab_comparisons,
+        "pre_release_verdict": pre_release_verdict,
+        "output_quality_rubric": output_quality_rubric,
         "runs": run_metrics,
     }

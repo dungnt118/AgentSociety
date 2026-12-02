@@ -38,12 +38,56 @@ GroundingMode = Literal["interview_import", "survey_anchored", "exploratory_enri
 _PHONE_RE = re.compile(r"(?<!\d)(?:\+?84|0)(?:[\s.-]?\d){8,10}(?!\d)")
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 _CCCD_RE = re.compile(r"(?<!\d)\d{9,12}(?!\d)")
+_APARTMENT_RE = re.compile(r"\b(?:ZA|ZB|CT\d[A-Z]?|F|T\d)[-\s]?\d{2,4}[A-Z]?\d{0,2}\b")
+
+GUIDED_INTERVIEW_MODULES_VI: list[dict[str, str]] = [
+    {
+        "key": "work_context",
+        "title_vi": "1. Bối cảnh công việc / đời sống hàng ngày",
+        "prompt_vi": "Một ngày làm việc hoặc sinh hoạt điển hình của anh/chị bắt đầu thế nào, những đầu việc nào chiếm nhiều tâm trí nhất?",
+        "placeholder": "VD: Sáng 8h tôi thường rà phản ánh cư dân, nhưng hay bị cắt ngang vì sự cố nước và điện hành lang...",
+    },
+    {
+        "key": "software_habits",
+        "title_vi": "2. Thói quen & thái độ với phần mềm / công cụ số",
+        "prompt_vi": "Khi phải dùng phần mềm QLTN hoặc ứng dụng cư dân mới, anh/chị thường tự mày mò hay hỏi đồng nghiệp/CSKH trước?",
+        "placeholder": "VD: Tôi ngại thao tác nhiều bước, nếu đăng nhập hoặc tải trang quá 2 lần không ra là tôi nhắn thẳng Zalo/bộ đàm...",
+    },
+    {
+        "key": "pain_triggers",
+        "title_vi": "3. Điểm nóng gây bực bội, mất kiên nhẫn hoặc bỏ cuộc",
+        "prompt_vi": "Điều gì trong quy trình hoặc phần mềm khiến anh/chị khó chịu nhất đến mức muốn bỏ qua để làm thủ công?",
+        "placeholder": "VD: Nhắn CSKH mà chỉ nhận hướng dẫn chung chung trong khi cư dân đang đứng chờ ngoài sảnh...",
+    },
+    {
+        "key": "conflict_style",
+        "title_vi": "4. Cách ứng xử khi gặp xung đột, áp lực hoặc bị hối thúc",
+        "prompt_vi": "Khi nhiều việc gấp dồn cùng lúc hoặc có yêu cầu trái quy trình, anh/chị thường nhượng bộ, trì hoãn hay từ chối thẳng?",
+        "placeholder": "VD: Ban đầu tôi nói nhẹ nhàng, nhưng nếu thúc ép thiếu chứng từ thì tôi từ chối ký ngay...",
+    },
+    {
+        "key": "trust_and_support",
+        "title_vi": "5. Niềm tin với tổ chức, đồng nghiệp & kênh hỗ trợ",
+        "prompt_vi": "Anh/chị tin tưởng ai nhất khi gặp sự cố khó, và điều gì làm anh/chị mất niềm tin vào thông báo/hỗ trợ?",
+        "placeholder": "VD: Tôi tin anh Kỹ sư trưởng vì anh kiểm tra hiện trường thật; còn tin đồn nhóm chat cư dân thì tôi chỉ tin nửa chừng...",
+    },
+    {
+        "key": "hypothetical_stance",
+        "title_vi": "6. Phản ứng trước thay đổi quy trình / chính sách mới",
+        "prompt_vi": "Nếu tòa nhà áp dụng quy trình phần mềm mới bắt buộc hoặc thay đổi biểu phí, thái độ thật của anh/chị sẽ thế nào?",
+        "placeholder": "VD: Nếu thấy tiện hơn làm tay thì tôi ủng hộ ngay, còn nếu rườm rà hơn thì tôi sẽ phản đối trong cuộc họp giao ban...",
+    },
+]
 
 
-def anonymize_interview_text(raw_text: str) -> tuple[str, dict[str, int]]:
-    """Phi danh hóa dữ liệu nhạy cảm (SĐT, email, CCCD/CMND) theo INV-H07."""
+def anonymize_interview_text(
+    raw_text: str,
+    *,
+    scrub_apartment_codes: bool = False,
+) -> tuple[str, dict[str, int]]:
+    """Phi danh hóa dữ liệu nhạy cảm (SĐT, email, CCCD/CMND và tùy chọn mã căn hộ) theo INV-H07."""
     text = str(raw_text or "")
-    counts = {"phone": 0, "email": 0, "id_number": 0}
+    counts = {"phone": 0, "email": 0, "id_number": 0, "apartment_code": 0}
 
     def _sub_email(_m: re.Match[str]) -> str:
         counts["email"] += 1
@@ -57,10 +101,233 @@ def anonymize_interview_text(raw_text: str) -> tuple[str, dict[str, int]]:
         counts["id_number"] += 1
         return "[ĐÃ_ẨN_CCCD]"
 
+    def _sub_apt(_m: re.Match[str]) -> str:
+        counts["apartment_code"] += 1
+        return "[ĐÃ_ẨN_CĂN_HỘ]"
+
     text = _EMAIL_RE.sub(_sub_email, text)
     text = _PHONE_RE.sub(_sub_phone, text)
     text = _CCCD_RE.sub(_sub_id, text)
+    if scrub_apartment_codes:
+        text = _APARTMENT_RE.sub(_sub_apt, text)
     return text.strip(), counts
+
+
+def compose_guided_interview_text(modules: dict[str, str]) -> tuple[str, int]:
+    """Ghép 6 mô-đun phỏng vấn có cấu trúc thành văn bản chuẩn và đếm số mô-đun có nội dung."""
+    parts: list[str] = []
+    filled = 0
+    for mod in GUIDED_INTERVIEW_MODULES_VI:
+        key = mod["key"]
+        val = str((modules or {}).get(key) or "").strip()
+        if len(val) >= 5:
+            filled += 1
+            parts.append(f"[{mod['title_vi']}]: {val}")
+    return "\n".join(parts), filled
+
+
+def compute_grounding_quality_score(
+    *,
+    consent_id: str | None,
+    redaction_counts: dict[str, int] | None,
+    redacted_text: str = "",
+    modules_filled: int = 0,
+    total_modules: int = 6,
+    has_behavior_logs: bool = False,
+    has_holdout_answers: bool = False,
+) -> dict[str, Any]:
+    """Chấm điểm chất lượng đầu ra của 1 hồ sơ Grounding người thật (0..100) phục vụ kiểm chứng UI."""
+    clean_consent = str(consent_id or "").strip()
+    residual_pii = bool(
+        _EMAIL_RE.search(redacted_text)
+        or _PHONE_RE.search(redacted_text)
+        or _CCCD_RE.search(redacted_text)
+    )
+    pii_ok = bool(clean_consent) and (not residual_pii)
+    mod_ratio = min(1.0, max(0.0, float(modules_filled) / max(1, int(total_modules))))
+    text_rich_ok = len(str(redacted_text or "").strip()) >= 120
+
+    score = 0
+    if pii_ok:
+        score += 35
+    score += int(round(35 * mod_ratio))
+    if has_behavior_logs:
+        score += 15
+    elif text_rich_ok:
+        score += 8
+    if has_holdout_answers:
+        score += 15
+
+    grade = "HIGH" if score >= 80 else ("MEDIUM" if score >= 55 else "LOW")
+    red = redaction_counts or {}
+    total_redacted = sum(int(v or 0) for v in red.values())
+    checks = [
+        {
+            "key": "consent_and_pii",
+            "label_vi": "Đồng thuận (consent_id) & Sạch PII",
+            "passed": pii_ok,
+            "detail_vi": (
+                f"Hợp lệ ({clean_consent}) · Đã che {total_redacted} trường PII, 0 PII tồn dư."
+                if pii_ok
+                else "Thiếu consent_id hoặc còn dấu vết PII chưa được ẩn."
+            ),
+        },
+        {
+            "key": "interview_depth",
+            "label_vi": "Độ sâu Phỏng vấn 6 Mô-đun",
+            "passed": modules_filled >= 4 or text_rich_ok,
+            "detail_vi": f"Hoàn thiện {modules_filled}/{total_modules} mô-đun ({len(redacted_text)} ký tự).",
+        },
+        {
+            "key": "observed_behavior_log",
+            "label_vi": "Neo Nhật ký Thao tác Thật (GUM)",
+            "passed": bool(has_behavior_logs),
+            "detail_vi": (
+                "Đã trích xuất ngưỡng ma sát & độ quen màn hình từ log thao tác thật."
+                if has_behavior_logs
+                else "Chưa nạp log thao tác thực tế (đang ước lượng từ lời kể phỏng vấn)."
+            ),
+        },
+        {
+            "key": "holdout_split",
+            "label_vi": "Tách Đáp án Holdout Kiểm định Mù",
+            "passed": bool(has_holdout_answers),
+            "detail_vi": (
+                "Có đáp án Holdout tách rời để chấm TVD sau mô phỏng."
+                if has_holdout_answers
+                else "Chưa đính kèm đáp án Holdout kiểm định mù."
+            ),
+        },
+    ]
+    return {
+        "score_0_100": min(100, score),
+        "grade": grade,
+        "pii_residual_detected": residual_pii,
+        "modules_filled": int(modules_filled),
+        "total_modules": int(total_modules),
+        "checks": checks,
+    }
+
+
+def extract_observed_behavior_profile(
+    events: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Trích xuất hồ sơ hành vi từ nhật ký thao tác phần mềm thật (Observed Computer-Use Log — GUM-style)."""
+    clean_events = [e for e in (events or []) if isinstance(e, dict)]
+    if not clean_events:
+        return {
+            "total_events": 0,
+            "error_rate": 0.0,
+            "observed_abandon_rate": 0.0,
+            "observed_retry_tolerance": 2,
+            "preferred_channel": "web",
+            "known_screens": [],
+            "struggling_screens": [],
+            "recommended_friction_thresholds": {
+                "max_web_retries_before_help": 2,
+                "stress_abandon_threshold": 0.72,
+            },
+            "derived_quirks_vi": [],
+        }
+
+    total = len(clean_events)
+    err_cnt = 0
+    abandon_cnt = 0
+    channel_counts: dict[str, int] = {}
+    screen_stats: dict[str, dict[str, int]] = {}
+    consecutive_fails: list[int] = []
+    cur_streak = 0
+
+    for ev in clean_events:
+        ok = bool(ev.get("ok", True))
+        abandoned = bool(ev.get("abandoned", False))
+        ch = str(ev.get("channel") or "web").strip().lower() or "web"
+        channel_counts[ch] = channel_counts.get(ch, 0) + 1
+        scr = str(ev.get("screen") or ev.get("route") or "").strip()
+        if scr:
+            st = screen_stats.setdefault(scr, {"ok": 0, "fail": 0})
+            if ok:
+                st["ok"] += 1
+            else:
+                st["fail"] += 1
+        if not ok:
+            err_cnt += 1
+            cur_streak += 1
+        else:
+            if cur_streak > 0:
+                consecutive_fails.append(cur_streak)
+                cur_streak = 0
+        if abandoned:
+            abandon_cnt += 1
+            if cur_streak > 0:
+                consecutive_fails.append(cur_streak)
+                cur_streak = 0
+    if cur_streak > 0:
+        consecutive_fails.append(cur_streak)
+
+    error_rate = round(err_cnt / total, 3)
+    abandon_rate = round(abandon_cnt / total, 3)
+    retry_tol = max(1, min(5, int(round(sum(consecutive_fails) / len(consecutive_fails))))) if consecutive_fails else 2
+    preferred_channel = max(channel_counts.items(), key=lambda kv: kv[1])[0] if channel_counts else "web"
+
+    known_screens = sorted(
+        scr for scr, st in screen_stats.items() if st["ok"] >= 1 and st["ok"] >= st["fail"]
+    )
+    struggling_screens = sorted(
+        scr for scr, st in screen_stats.items() if st["fail"] >= 1 and st["fail"] > st["ok"]
+    )
+
+    stress_abandon = round(max(0.42, min(0.88, 0.82 - abandon_rate * 0.45 - error_rate * 0.15)), 2)
+    quirks: list[str] = []
+    if struggling_screens:
+        quirks.append(
+            f"Thường vấp lỗi hoặc chuyển kênh sau ~{retry_tol} lần thử tại màn hình {', '.join(struggling_screens[:3])} (tỷ lệ lỗi {error_rate*100:.0f}%)."
+        )
+    if known_screens:
+        quirks.append(f"Thao tác thành thạo trên các màn hình: {', '.join(known_screens[:4])}.")
+    if preferred_channel in {"colleague", "support", "chat"}:
+        quirks.append(f"Có xu hướng chuyển sang kênh '{preferred_channel}' khi gặp vướng mắc thao tác.")
+
+    return {
+        "total_events": total,
+        "error_rate": error_rate,
+        "observed_abandon_rate": abandon_rate,
+        "observed_retry_tolerance": retry_tol,
+        "preferred_channel": preferred_channel,
+        "known_screens": known_screens,
+        "struggling_screens": struggling_screens,
+        "recommended_friction_thresholds": {
+            "max_web_retries_before_help": retry_tol,
+            "stress_abandon_threshold": stress_abandon,
+        },
+        "derived_quirks_vi": quirks,
+    }
+
+
+def apply_observed_behavior_to_identity_spec(
+    spec: PersonIdentitySpec,
+    behavior_profile: dict[str, Any],
+) -> PersonIdentitySpec:
+    """Cập nhật trực tiếp friction_thresholds, quirks và initial_epistemic_seed từ log thao tác thật."""
+    rec_thr = behavior_profile.get("recommended_friction_thresholds") or {}
+    if "max_web_retries_before_help" in rec_thr:
+        spec.l1.friction_thresholds.max_web_retries_before_help = int(rec_thr["max_web_retries_before_help"])
+    if "stress_abandon_threshold" in rec_thr:
+        spec.l1.friction_thresholds.stress_abandon_threshold = float(rec_thr["stress_abandon_threshold"])
+    for q in behavior_profile.get("derived_quirks_vi") or []:
+        if q and q not in spec.l1.quirks:
+            spec.l1.quirks.append(q)
+    spec.l1.quirks = spec.l1.quirks[:6]
+    seed_map = dict(spec.initial_epistemic_seed or {})
+    tool_wf = dict(seed_map.get("tool_workflows") or {})
+    for scr in behavior_profile.get("known_screens") or []:
+        tool_wf[str(scr)] = {"status": "mastered", "confidence": 0.88}
+    for scr in behavior_profile.get("struggling_screens") or []:
+        tool_wf[str(scr)] = {"status": "unknown", "confidence": 0.25}
+    if tool_wf:
+        seed_map["tool_workflows"] = tool_wf
+        spec.initial_epistemic_seed = seed_map
+    return spec
 
 
 _ARCHETYPE_POOL: dict[str, dict[str, Any]] = {
@@ -303,6 +570,7 @@ def ground_persona(
     seed: int = 42,
     existing_psych: dict[str, Any] | None = None,
     experience_hint: str = "auto",
+    scrub_apartment_codes: bool = False,
 ) -> tuple[PersonIdentitySpec, dict[str, Any]]:
     """Tạo ``PersonIdentitySpec`` theo 1 trong 3 chế độ và trả kèm metadata kiểm toán."""
     agent_id = int(base_meta.get("agent_id", base_meta.get("id", 1)) or 1)
@@ -317,7 +585,9 @@ def ground_persona(
         raw_txt = str(raw_interview_text or "").strip()
         if len(raw_txt) < 20:
             raise ValueError("Nội dung phỏng vấn quá ngắn (cần tối thiểu 20 ký tự).")
-        redacted_text, redaction_counts = anonymize_interview_text(raw_txt)
+        redacted_text, redaction_counts = anonymize_interview_text(
+            raw_txt, scrub_apartment_codes=scrub_apartment_codes
+        )
         spec = _extract_interview_cues(redacted_text, base_meta)
         spec.l0.behavioral_economics = sample_behavioral_economics_traits(
             seed=seed,

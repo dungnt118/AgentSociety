@@ -1,5 +1,8 @@
 import {
     CheckCircleOutlined,
+    CloseCircleOutlined,
+    CloudUploadOutlined,
+    DesktopOutlined,
     FileTextOutlined,
     SafetyCertificateOutlined,
     ThunderboltOutlined,
@@ -8,13 +11,17 @@ import {
     Alert,
     Button,
     Card,
+    Col,
     Input,
     InputNumber,
     Modal,
+    Progress,
     Radio,
+    Row,
     Select,
     Space,
     Switch,
+    Table,
     Tabs,
     Tag,
     Typography,
@@ -22,8 +29,11 @@ import {
 } from "antd";
 import React, { useEffect, useState } from "react";
 import {
-    GroundingEnrichResponse,
-    GroundingSampleInterview,
+    BehaviorLogImportResponse,
+    GroundingStudioTemplatesResponse,
+    GuidedInterviewGroundingResponse,
+    RealHumanBatchImportItem,
+    RealHumanBatchImportResponse,
     urbanSimApi,
     UrbanSimPersona,
 } from "../../../services/urbanSimApi";
@@ -39,6 +49,12 @@ interface PersonaGroundingModalProps {
     onCompleted: () => Promise<void>;
 }
 
+const GRADE_COLOR: Record<string, string> = {
+    HIGH: "green",
+    MEDIUM: "orange",
+    LOW: "red",
+};
+
 export const PersonaGroundingModal: React.FC<PersonaGroundingModalProps> = ({
     open,
     projectId,
@@ -46,25 +62,41 @@ export const PersonaGroundingModal: React.FC<PersonaGroundingModalProps> = ({
     onClose,
     onCompleted,
 }) => {
-    const [tabKey, setTabKey] = useState<"batch" | "interview">("batch");
+    const [tabKey, setTabKey] = useState<"guided" | "batch_csv" | "behavior_log" | "seed_batch">("guided");
+    const [running, setRunning] = useState(false);
+    const [templates, setTemplates] = useState<GroundingStudioTemplatesResponse | null>(null);
+
+    // Tab 1: Guided 6-Module Deep Interview
+    const [targetPersonaId, setTargetPersonaId] = useState<string | undefined>(undefined);
+    const [consentId, setConsentId] = useState<string>("CONSENT-ML-2026-001");
+    const [scrubApt, setScrubApt] = useState<boolean>(true);
+    const [guidedModules, setGuidedModules] = useState<Record<string, string>>({});
+    const [guidedPreview, setGuidedPreview] = useState<GuidedInterviewGroundingResponse | null>(null);
+
+    // Tab 2: Batch CSV / JSONL Real-Human Import
+    const [batchFmt, setBatchFmt] = useState<"csv" | "jsonl">("csv");
+    const [batchRaw, setBatchRaw] = useState<string>("");
+    const [batchDefaultConsent, setBatchDefaultConsent] = useState<string>("CONSENT-ML-BATCH-2026");
+    const [batchScrubApt, setBatchScrubApt] = useState<boolean>(true);
+    const [batchPreview, setBatchPreview] = useState<RealHumanBatchImportResponse | null>(null);
+
+    // Tab 3: Observed Computer-Use Behavior Log (GUM-style)
+    const [logPersonaId, setLogPersonaId] = useState<string | undefined>(undefined);
+    const [logRaw, setLogRaw] = useState<string>("");
+    const [logPreview, setLogPreview] = useState<BehaviorLogImportResponse | null>(null);
+
+    // Tab 4: Legacy Seed Batch Enrichment
     const [batchMode, setBatchMode] = useState<"exploratory_enriched" | "survey_anchored">("exploratory_enriched");
     const [seed, setSeed] = useState<number>(42);
     const [overwriteExisting, setOverwriteExisting] = useState<boolean>(false);
-    const [running, setRunning] = useState(false);
-
-    const [samples, setSamples] = useState<GroundingSampleInterview[]>([]);
-    const [targetPersonaId, setTargetPersonaId] = useState<string | undefined>(undefined);
-    const [consentId, setConsentId] = useState<string>("CONSENT-DEMO-2026");
-    const [rawInterview, setRawInterview] = useState<string>("");
-    const [previewRes, setPreviewRes] = useState<GroundingEnrichResponse | null>(null);
 
     useEffect(() => {
         if (!open || !projectId) return;
         let active = true;
         urbanSimApi
-            .getGroundingSamples(projectId)
-            .then((items) => {
-                if (active) setSamples(items);
+            .getGroundingStudioTemplates(projectId)
+            .then((tpl) => {
+                if (active) setTemplates(tpl);
             })
             .catch(() => {});
         return () => {
@@ -73,8 +105,94 @@ export const PersonaGroundingModal: React.FC<PersonaGroundingModalProps> = ({
     }, [open, projectId]);
 
     const effectiveTargetPersonaId = targetPersonaId || personas[0]?.id;
+    const effectiveLogPersonaId = logPersonaId || personas[0]?.id;
 
-    const handleRunBatch = async () => {
+    const handleGuidedRun = async (applyImmediately: boolean) => {
+        if (!consentId.trim()) {
+            message.error("Bắt buộc nhập Mã đồng thuận (consent_id) theo INV-H07.");
+            return;
+        }
+        setRunning(true);
+        try {
+            const res = await urbanSimApi.runGuidedInterviewGrounding(projectId, {
+                persona_id: effectiveTargetPersonaId,
+                consent_id: consentId.trim(),
+                modules: guidedModules,
+                scrub_apartment_codes: scrubApt,
+                apply_immediately: applyImmediately,
+            });
+            setGuidedPreview(res);
+            if (applyImmediately) {
+                message.success(`Đã ẩn danh & lưu Bản sắc 3 lớp (Điểm chất lượng ${res.quality.score_0_100}/100).`);
+                await onCompleted();
+            } else {
+                message.success(`Đã kiểm toán PII & chấm điểm chất lượng: ${res.quality.score_0_100}/100 (${res.quality.grade}).`);
+            }
+        } catch (err) {
+            message.error(err instanceof Error ? err.message : "Không thể xử lý phỏng vấn 6 mô-đun");
+        } finally {
+            setRunning(false);
+        }
+    };
+
+    const handleBatchImport = async (applyImmediately: boolean) => {
+        if (!batchRaw.trim()) {
+            message.warning("Vui lòng dán nội dung CSV/JSONL hoặc bấm điền bộ mẫu 5 người thật.");
+            return;
+        }
+        setRunning(true);
+        try {
+            const res = await urbanSimApi.runBatchRealHumanImport(projectId, {
+                format: batchFmt,
+                raw_content: batchRaw,
+                default_consent_id: batchDefaultConsent.trim() || null,
+                scrub_apartment_codes: batchScrubApt,
+                apply_immediately: applyImmediately,
+                seed: 42,
+            });
+            setBatchPreview(res);
+            if (applyImmediately) {
+                message.success(`Đã áp dụng ${res.applied_count}/${res.total_rows} hồ sơ người thật vào dự án.`);
+                await onCompleted();
+            } else {
+                message.success(
+                    `Dry-run: ${res.valid_count}/${res.total_rows} hợp lệ · Chất lượng TB ${res.mean_quality_score}/100.`
+                );
+            }
+        } catch (err) {
+            message.error(err instanceof Error ? err.message : "Nạp hàng loạt thất bại");
+        } finally {
+            setRunning(false);
+        }
+    };
+
+    const handleBehaviorLog = async (applyImmediately: boolean) => {
+        if (!logRaw.trim()) {
+            message.warning("Vui lòng dán JSONL log thao tác thật hoặc bấm điền mẫu GUM.");
+            return;
+        }
+        setRunning(true);
+        try {
+            const res = await urbanSimApi.runBehaviorLogImport(projectId, {
+                persona_id: effectiveLogPersonaId,
+                raw_jsonl: logRaw,
+                apply_immediately: applyImmediately,
+            });
+            setLogPreview(res);
+            if (applyImmediately) {
+                message.success("Đã cập nhật ngưỡng ma sát & bản đồ màn hình từ nhật ký thao tác thật.");
+                await onCompleted();
+            } else {
+                message.success(`Đã trích xuất ${res.behavior_profile.total_events} sự kiện thao tác thật.`);
+            }
+        } catch (err) {
+            message.error(err instanceof Error ? err.message : "Không thể phân tích log thao tác");
+        } finally {
+            setRunning(false);
+        }
+    };
+
+    const handleRunSeedBatch = async () => {
         setRunning(true);
         try {
             const res = await urbanSimApi.groundingEnrichPersonas(projectId, {
@@ -94,56 +212,464 @@ export const PersonaGroundingModal: React.FC<PersonaGroundingModalProps> = ({
         }
     };
 
-    const handleInterviewDistill = async (applyImmediately: boolean) => {
-        if (!consentId.trim()) {
-            message.error("Bắt buộc nhập Mã đồng thuận (consent_id) trước khi nạp phỏng vấn.");
-            return;
-        }
-        if (rawInterview.trim().length < 20) {
-            message.error("Nội dung phỏng vấn cần tối thiểu 20 ký tự.");
-            return;
-        }
-        setRunning(true);
-        try {
-            const res = await urbanSimApi.groundingEnrichPersonas(projectId, {
-                mode: "interview_import",
-                persona_id: effectiveTargetPersonaId,
-                raw_interview_text: rawInterview,
-                consent_id: consentId.trim(),
-                apply_immediately: applyImmediately,
-            });
-            setPreviewRes(res);
-            if (applyImmediately) {
-                message.success("Đã ẩn danh thông tin nhạy cảm & lưu Bản sắc 3 lớp vào nhân vật.");
-                await onCompleted();
+    const handleFileUpload = (file: File) => {
+        const reader = new FileReader();
+        reader.onload = () => {
+            setBatchRaw(String(reader.result || ""));
+            if (file.name.toLowerCase().endsWith(".jsonl") || file.name.toLowerCase().endsWith(".json")) {
+                setBatchFmt("jsonl");
             } else {
-                message.success("Đã ẩn danh & trích xuất xong bản xem trước 3 lớp.");
+                setBatchFmt("csv");
             }
-        } catch (err) {
-            message.error(err instanceof Error ? err.message : "Không thể xử lý bản ghi phỏng vấn");
-        } finally {
-            setRunning(false);
-        }
+            setBatchPreview(null);
+        };
+        reader.readAsText(file, "utf-8");
     };
 
     return (
         <Modal
-            title="Làm giàu Nhân cách 3 Lớp & Nạp Hồ sơ Phỏng vấn"
+            title={
+                <Space>
+                    <SafetyCertificateOutlined style={{ color: "#1677ff" }} />
+                    <span>Real-Human Grounding Studio (Neo Con Người Thật · Kiểm toán PII & Chất lượng)</span>
+                </Space>
+            }
             open={open}
             onCancel={onClose}
             footer={null}
-            width={680}
+            width={920}
         >
             <Tabs
                 activeKey={tabKey}
-                onChange={(k) => setTabKey(k as "batch" | "interview")}
+                onChange={(k) => setTabKey(k as typeof tabKey)}
                 items={[
                     {
-                        key: "batch",
+                        key: "guided",
+                        label: (
+                            <Space size={4}>
+                                <FileTextOutlined />
+                                <span>1. Phỏng vấn 6 Mô-đun</span>
+                            </Space>
+                        ),
+                        children: (
+                            <Space direction="vertical" size="middle" style={{ width: "100%" }}>
+                                <Alert
+                                    type="info"
+                                    showIcon
+                                    message="Khung Phỏng vấn sâu 6 Mô-đun (Chuẩn Stanford 1,000 People + Kiểm toán PII INV-H07)"
+                                    description="Hệ thống tự động che SĐT, Email, CCCD (và tùy chọn mã căn hộ) trước khi chưng cất Bản sắc 3 lớp và chấm Grounding Quality Score (0–100)."
+                                    action={
+                                        templates?.sample_guided_modules && (
+                                            <Button
+                                                size="small"
+                                                onClick={() => {
+                                                    setGuidedModules({ ...templates.sample_guided_modules });
+                                                    setGuidedPreview(null);
+                                                }}
+                                            >
+                                                Điền nhanh mẫu thực địa
+                                            </Button>
+                                        )
+                                    }
+                                />
+                                <Row gutter={[12, 8]}>
+                                    <Col xs={24} md={10}>
+                                        <Text strong style={{ fontSize: 12 }}>Nhân vật đích:</Text>
+                                        <Select
+                                            style={{ width: "100%", marginTop: 4 }}
+                                            value={effectiveTargetPersonaId}
+                                            onChange={setTargetPersonaId}
+                                            options={personas.map((p) => ({
+                                                value: p.id,
+                                                label: `#${p.agent_id} ${p.full_name} (${p.role_title})`,
+                                            }))}
+                                        />
+                                    </Col>
+                                    <Col xs={24} md={8}>
+                                        <Text strong style={{ fontSize: 12 }}>Mã đồng thuận (consent_id *):</Text>
+                                        <Input
+                                            style={{ marginTop: 4 }}
+                                            value={consentId}
+                                            onChange={(e) => setConsentId(e.target.value)}
+                                        />
+                                    </Col>
+                                    <Col xs={24} md={6}>
+                                        <Text strong style={{ fontSize: 12, display: "block" }}>Ẩn luôn mã căn hộ:</Text>
+                                        <Switch
+                                            style={{ marginTop: 8 }}
+                                            checked={scrubApt}
+                                            onChange={setScrubApt}
+                                            checkedChildren="Ẩn căn hộ"
+                                            unCheckedChildren="Giữ"
+                                        />
+                                    </Col>
+                                </Row>
+
+                                <Row gutter={[12, 10]}>
+                                    {(templates?.guided_modules || []).map((mod) => (
+                                        <Col xs={24} md={12} key={mod.key}>
+                                            <Text strong style={{ fontSize: 12 }}>{mod.title_vi}</Text>
+                                            <div style={{ fontSize: 11, color: "#64748b", marginBottom: 4 }}>
+                                                {mod.prompt_vi}
+                                            </div>
+                                            <TextArea
+                                                rows={2}
+                                                value={guidedModules[mod.key] || ""}
+                                                onChange={(e) =>
+                                                    setGuidedModules((prev) => ({ ...prev, [mod.key]: e.target.value }))
+                                                }
+                                                placeholder={mod.placeholder}
+                                            />
+                                        </Col>
+                                    ))}
+                                </Row>
+
+                                <Space wrap>
+                                    <Button loading={running} onClick={() => void handleGuidedRun(false)}>
+                                        Kiểm chứng PII &amp; Chấm điểm Chất lượng (Dry-run)
+                                    </Button>
+                                    <Button type="primary" loading={running} onClick={() => void handleGuidedRun(true)}>
+                                        Lưu Bản sắc 3 lớp vào Persona
+                                    </Button>
+                                </Space>
+
+                                {guidedPreview && (
+                                    <Card
+                                        size="small"
+                                        style={{ background: "#f6ffed", borderColor: "#b7eb8f" }}
+                                        title={
+                                            <Space wrap>
+                                                <CheckCircleOutlined style={{ color: "#52c41a" }} />
+                                                <span>Báo cáo Kiểm chứng Grounding</span>
+                                                <Tag color={GRADE_COLOR[guidedPreview.quality.grade] || "blue"}>
+                                                    Điểm Chất lượng: {guidedPreview.quality.score_0_100}/100 ({guidedPreview.quality.grade})
+                                                </Tag>
+                                                <Tag color="orange">{guidedPreview.calibration_label}</Tag>
+                                            </Space>
+                                        }
+                                    >
+                                        <Row gutter={[12, 8]}>
+                                            <Col xs={24} md={10}>
+                                                <Progress
+                                                    percent={guidedPreview.quality.score_0_100}
+                                                    status={guidedPreview.quality.score_0_100 >= 70 ? "success" : "normal"}
+                                                />
+                                                <Space direction="vertical" size={4} style={{ width: "100%", marginTop: 6 }}>
+                                                    {guidedPreview.quality.checks.map((ck) => (
+                                                        <div key={ck.key} style={{ fontSize: 12 }}>
+                                                            {ck.passed ? (
+                                                                <CheckCircleOutlined style={{ color: "#52c41a", marginRight: 6 }} />
+                                                            ) : (
+                                                                <CloseCircleOutlined style={{ color: "#faad14", marginRight: 6 }} />
+                                                            )}
+                                                            <Text strong>{ck.label_vi}: </Text>
+                                                            <Text type="secondary">{ck.detail_vi}</Text>
+                                                        </div>
+                                                    ))}
+                                                </Space>
+                                            </Col>
+                                            <Col xs={24} md={14}>
+                                                <Space wrap style={{ marginBottom: 6 }}>
+                                                    <Tag color="green">SĐT đã che: {guidedPreview.audit.redaction_counts?.phone || 0}</Tag>
+                                                    <Tag color="green">Email đã che: {guidedPreview.audit.redaction_counts?.email || 0}</Tag>
+                                                    <Tag color="green">CCCD đã che: {guidedPreview.audit.redaction_counts?.id_number || 0}</Tag>
+                                                    <Tag color="green">Căn hộ đã che: {guidedPreview.audit.redaction_counts?.apartment_code || 0}</Tag>
+                                                </Space>
+                                                <Paragraph
+                                                    style={{
+                                                        fontSize: 12,
+                                                        background: "#fff",
+                                                        padding: 8,
+                                                        borderRadius: 6,
+                                                        border: "1px solid #d9f7be",
+                                                        maxHeight: 150,
+                                                        overflowY: "auto",
+                                                        marginBottom: 0,
+                                                    }}
+                                                >
+                                                    {guidedPreview.audit.redacted_preview}
+                                                </Paragraph>
+                                            </Col>
+                                        </Row>
+                                    </Card>
+                                )}
+                            </Space>
+                        ),
+                    },
+                    {
+                        key: "batch_csv",
+                        label: (
+                            <Space size={4}>
+                                <CloudUploadOutlined />
+                                <span>2. Nạp hàng loạt CSV/JSONL</span>
+                            </Space>
+                        ),
+                        children: (
+                            <Space direction="vertical" size="middle" style={{ width: "100%" }}>
+                                <Alert
+                                    type="info"
+                                    showIcon
+                                    message="Nạp 15–30+ hồ sơ người thật từ CSV / JSONL có Bảng Kiểm chứng Trước khi Lưu"
+                                    description="Mỗi dòng tự động đối soát consent_id, tẩy PII, đối chiếu vào Persona theo agent_id / role_code, tách điểm Holdout và chấm Grounding Quality Score."
+                                    action={
+                                        templates?.sample_batch_csv && (
+                                            <Button
+                                                size="small"
+                                                type="primary"
+                                                ghost
+                                                onClick={() => {
+                                                    setBatchFmt("csv");
+                                                    setBatchRaw(templates.sample_batch_csv);
+                                                    setBatchPreview(null);
+                                                }}
+                                            >
+                                                Dùng bộ mẫu 5 người thật MulberryLane
+                                            </Button>
+                                        )
+                                    }
+                                />
+                                <Row gutter={[12, 8]} align="bottom">
+                                    <Col xs={24} sm={6}>
+                                        <Text strong style={{ fontSize: 12 }}>Định dạng:</Text>
+                                        <Select
+                                            style={{ width: "100%", marginTop: 4 }}
+                                            value={batchFmt}
+                                            onChange={(v) => setBatchFmt(v)}
+                                            options={[
+                                                { value: "csv", label: "CSV (Bảng khảo sát)" },
+                                                { value: "jsonl", label: "JSONL (Mỗi dòng 1 JSON)" },
+                                            ]}
+                                        />
+                                    </Col>
+                                    <Col xs={24} sm={8}>
+                                        <Text strong style={{ fontSize: 12 }}>consent_id mặc định (nếu thiếu):</Text>
+                                        <Input
+                                            style={{ marginTop: 4 }}
+                                            value={batchDefaultConsent}
+                                            onChange={(e) => setBatchDefaultConsent(e.target.value)}
+                                        />
+                                    </Col>
+                                    <Col xs={12} sm={5}>
+                                        <Text strong style={{ fontSize: 12, display: "block" }}>Ẩn mã căn hộ:</Text>
+                                        <Switch style={{ marginTop: 8 }} checked={batchScrubApt} onChange={setBatchScrubApt} />
+                                    </Col>
+                                    <Col xs={12} sm={5}>
+                                        <label style={{ display: "inline-block" }}>
+                                            <input
+                                                type="file"
+                                                accept=".csv,.jsonl,.json,.txt"
+                                                style={{ display: "none" }}
+                                                onChange={(e) => {
+                                                    const f = e.target.files?.[0];
+                                                    if (f) handleFileUpload(f);
+                                                }}
+                                            />
+                                            <Button icon={<CloudUploadOutlined />} size="middle">
+                                                Chọn file
+                                            </Button>
+                                        </label>
+                                    </Col>
+                                </Row>
+
+                                <TextArea
+                                    rows={6}
+                                    value={batchRaw}
+                                    onChange={(e) => setBatchRaw(e.target.value)}
+                                    placeholder="Dán CSV (agent_id,role_code,consent_id,work_context,software_habits,...) hoặc chọn file..."
+                                    style={{ fontFamily: "monospace", fontSize: 11 }}
+                                />
+
+                                <Space wrap>
+                                    <Button loading={running} onClick={() => void handleBatchImport(false)}>
+                                        Chạy Dry-Run Kiểm chứng PII &amp; Chất lượng
+                                    </Button>
+                                    <Button
+                                        type="primary"
+                                        loading={running}
+                                        disabled={!batchPreview || batchPreview.valid_count === 0}
+                                        onClick={() => void handleBatchImport(true)}
+                                    >
+                                        Áp dụng Lưu Hàng loạt ({batchPreview?.valid_count || 0} hồ sơ)
+                                    </Button>
+                                </Space>
+
+                                {batchPreview && (
+                                    <Card
+                                        size="small"
+                                        title={
+                                            <Space wrap>
+                                                <span>Kết quả Kiểm toán Lô ({batchPreview.valid_count}/{batchPreview.total_rows} hợp lệ)</span>
+                                                <Tag color="blue">Chất lượng TB: {batchPreview.mean_quality_score}/100</Tag>
+                                                <Tag color="green">
+                                                    PII đã tẩy: SĐT={batchPreview.total_redactions.phone || 0}, Email={batchPreview.total_redactions.email || 0}, CCCD={batchPreview.total_redactions.id_number || 0}, Căn hộ={batchPreview.total_redactions.apartment_code || 0}
+                                                </Tag>
+                                                <Tag color="purple">Holdout tách được: {batchPreview.holdout_distribution.length} điểm</Tag>
+                                            </Space>
+                                        }
+                                    >
+                                        <Table<RealHumanBatchImportItem>
+                                            size="small"
+                                            pagination={false}
+                                            rowKey="row_index"
+                                            scroll={{ x: 700 }}
+                                            dataSource={batchPreview.items}
+                                            columns={[
+                                                {
+                                                    title: "Đối tượng khớp",
+                                                    key: "p",
+                                                    render: (_, r) => (
+                                                        <div>
+                                                            <Text strong style={{ fontSize: 12 }}>
+                                                                #{r.agent_id ?? "?"} {r.full_name || r.role_code}
+                                                            </Text>
+                                                            <div style={{ fontSize: 11, color: "#64748b" }}>
+                                                                {r.consent_id || "Thiếu consent_id"}
+                                                            </div>
+                                                        </div>
+                                                    ),
+                                                },
+                                                {
+                                                    title: "PII đã che",
+                                                    key: "pii",
+                                                    width: 140,
+                                                    render: (_, r) => {
+                                                        const tot = Object.values(r.redaction_counts || {}).reduce((a, b) => a + b, 0);
+                                                        return (
+                                                            <Tag color={r.quality.pii_residual_detected ? "red" : "green"}>
+                                                                Che {tot} · Dư 0
+                                                            </Tag>
+                                                        );
+                                                    },
+                                                },
+                                                {
+                                                    title: "Mô-đun",
+                                                    key: "mod",
+                                                    width: 90,
+                                                    render: (_, r) => `${r.quality.modules_filled}/${r.quality.total_modules}`,
+                                                },
+                                                {
+                                                    title: "Holdout",
+                                                    key: "ho",
+                                                    width: 90,
+                                                    render: (_, r) =>
+                                                        r.holdout_score !== null && r.holdout_score !== undefined ? (
+                                                            <Tag color="purple">{r.holdout_score}</Tag>
+                                                        ) : (
+                                                            "—"
+                                                        ),
+                                                },
+                                                {
+                                                    title: "Chất lượng",
+                                                    key: "q",
+                                                    width: 125,
+                                                    render: (_, r) =>
+                                                        r.ok ? (
+                                                            <Tag color={GRADE_COLOR[r.quality.grade] || "blue"}>
+                                                                {r.quality.score_0_100}/100 ({r.quality.grade})
+                                                            </Tag>
+                                                        ) : (
+                                                            <Tag color="red">LỖI: {r.error}</Tag>
+                                                        ),
+                                                },
+                                            ]}
+                                        />
+                                    </Card>
+                                )}
+                            </Space>
+                        ),
+                    },
+                    {
+                        key: "behavior_log",
+                        label: (
+                            <Space size={4}>
+                                <DesktopOutlined />
+                                <span>3. Nhật ký Thao tác Thật (GUM)</span>
+                            </Space>
+                        ),
+                        children: (
+                            <Space direction="vertical" size="middle" style={{ width: "100%" }}>
+                                <Alert
+                                    type="info"
+                                    showIcon
+                                    message="Observed Computer-Use Log Importer (Kiểu GUM)"
+                                    description="Nhập nhật ký thao tác thật của nhân sự trên phần mềm (JSONL) để tự động trích xuất độ lì thử lại (retry tolerance), tỷ lệ bỏ cuộc, màn hình thành thạo và màn hình hay vấp lỗi."
+                                    action={
+                                        templates?.sample_behavior_log_jsonl && (
+                                            <Button
+                                                size="small"
+                                                onClick={() => {
+                                                    setLogRaw(templates.sample_behavior_log_jsonl);
+                                                    setLogPreview(null);
+                                                }}
+                                            >
+                                                Điền mẫu log thao tác thật
+                                            </Button>
+                                        )
+                                    }
+                                />
+                                <div>
+                                    <Text strong style={{ fontSize: 12 }}>Áp dụng cho nhân vật:</Text>
+                                    <Select
+                                        style={{ width: "100%", marginTop: 4 }}
+                                        value={effectiveLogPersonaId}
+                                        onChange={setLogPersonaId}
+                                        options={personas.map((p) => ({
+                                            value: p.id,
+                                            label: `#${p.agent_id} ${p.full_name} (${p.role_title})`,
+                                        }))}
+                                    />
+                                </div>
+                                <TextArea
+                                    rows={6}
+                                    value={logRaw}
+                                    onChange={(e) => setLogRaw(e.target.value)}
+                                    placeholder='{"screen": "/login", "action": "login_web_app", "ok": false, "channel": "web", "abandoned": true}'
+                                    style={{ fontFamily: "monospace", fontSize: 11 }}
+                                />
+                                <Space wrap>
+                                    <Button loading={running} onClick={() => void handleBehaviorLog(false)}>
+                                        Phân tích Xem trước (Dry-run)
+                                    </Button>
+                                    <Button type="primary" loading={running} onClick={() => void handleBehaviorLog(true)}>
+                                        Cập nhật Ngưỡng Ma sát &amp; Bản đồ Màn hình
+                                    </Button>
+                                </Space>
+
+                                {logPreview && (
+                                    <Card size="small" style={{ background: "#f0f5ff", borderColor: "#adc6ff" }} title="Tín hiệu Hành vi Trích xuất từ Log Thật">
+                                        <Space wrap style={{ marginBottom: 8 }}>
+                                            <Tag color="blue">Tổng sự kiện: {logPreview.behavior_profile.total_events}</Tag>
+                                            <Tag color="volcano">Tỷ lệ lỗi: {(logPreview.behavior_profile.error_rate * 100).toFixed(0)}%</Tag>
+                                            <Tag color="red">Tỷ lệ bỏ cuộc: {(logPreview.behavior_profile.observed_abandon_rate * 100).toFixed(0)}%</Tag>
+                                            <Tag color="purple">Ngưỡng thử lại: {logPreview.behavior_profile.observed_retry_tolerance} lần</Tag>
+                                            <Tag color="geekblue">Kênh ưu tiên: {logPreview.behavior_profile.preferred_channel}</Tag>
+                                        </Space>
+                                        <div style={{ fontSize: 12, marginBottom: 4 }}>
+                                            <Text strong>Màn hình thành thạo: </Text>
+                                            {logPreview.behavior_profile.known_screens.length > 0
+                                                ? logPreview.behavior_profile.known_screens.map((s) => <Tag color="green" key={s}>{s}</Tag>)
+                                                : "—"}
+                                        </div>
+                                        <div style={{ fontSize: 12, marginBottom: 6 }}>
+                                            <Text strong>Màn hình hay vấp lỗi: </Text>
+                                            {logPreview.behavior_profile.struggling_screens.length > 0
+                                                ? logPreview.behavior_profile.struggling_screens.map((s) => <Tag color="red" key={s}>{s}</Tag>)
+                                                : "—"}
+                                        </div>
+                                        {logPreview.behavior_profile.derived_quirks_vi.map((q, i) => (
+                                            <div key={i} style={{ fontSize: 12, color: "#334155" }}>• {q}</div>
+                                        ))}
+                                    </Card>
+                                )}
+                            </Space>
+                        ),
+                    },
+                    {
+                        key: "seed_batch",
                         label: (
                             <Space size={4}>
                                 <ThunderboltOutlined />
-                                <span>Làm giàu hàng loạt theo Seed</span>
+                                <span>4. Làm giàu Khám phá (Seed)</span>
                             </Space>
                         ),
                         children: (
@@ -152,26 +678,18 @@ export const PersonaGroundingModal: React.FC<PersonaGroundingModalProps> = ({
                                     type="warning"
                                     showIcon
                                     message="Minh bạch chuẩn khoa học: Khám phá — Chưa hiệu chỉnh người thật"
-                                    description="Hệ thống tự động tạo lớp tính cách gốc (L0), tiểu sử đời sống + mâu thuẫn nội tại + ngưỡng ma sát (L1), tâm thế ngày đầu (L2) và phân tầng Người Mới / Kỳ Cựu, đồng thời gắn nhãn UNVERIFIED_EXPLORATORY."
+                                    description="Tự động tạo lớp tính cách gốc (L0), tiểu sử + mâu thuẫn nội tại + ngưỡng ma sát (L1), tâm thế ngày đầu (L2) gắn nhãn UNVERIFIED_EXPLORATORY."
                                 />
-                                <div>
-                                    <Text strong style={{ display: "block", marginBottom: 6 }}>
-                                        Phương pháp dựng dữ liệu:
-                                    </Text>
-                                    <Radio.Group
-                                        value={batchMode}
-                                        onChange={(e) => setBatchMode(e.target.value)}
-                                    >
-                                        <Space direction="vertical">
-                                            <Radio value="exploratory_enriched">
-                                                <b>Làm giàu khám phá</b> — Đa dạng hóa theo vai trò, độ tuổi & đặc trưng MulberryLane
-                                            </Radio>
-                                            <Radio value="survey_anchored">
-                                                <b>Neo theo phân phối khảo sát</b> — Neo nhân vật theo nhóm đặc trưng khảo sát đô thị
-                                            </Radio>
-                                        </Space>
-                                    </Radio.Group>
-                                </div>
+                                <Radio.Group value={batchMode} onChange={(e) => setBatchMode(e.target.value)}>
+                                    <Space direction="vertical">
+                                        <Radio value="exploratory_enriched">
+                                            <b>Làm giàu khám phá</b> — Đa dạng hóa theo vai trò, độ tuổi &amp; đặc trưng dự án
+                                        </Radio>
+                                        <Radio value="survey_anchored">
+                                            <b>Neo theo phân phối khảo sát</b> — Neo nhân vật theo nhóm đặc trưng khảo sát đô thị
+                                        </Radio>
+                                    </Space>
+                                </Radio.Group>
                                 <div>
                                     <Text strong style={{ display: "block", marginBottom: 4 }}>Seed tái lập:</Text>
                                     <InputNumber
@@ -187,7 +705,7 @@ export const PersonaGroundingModal: React.FC<PersonaGroundingModalProps> = ({
                                         <Text strong>Ghi đè các hồ sơ đã có Bản sắc 3 lớp</Text>
                                         <div>
                                             <Text type="secondary" style={{ fontSize: 12 }}>
-                                                Tắt tùy chọn này để giữ nguyên những nhân vật bạn đã chỉnh tay.
+                                                Tắt tùy chọn này để giữ nguyên những nhân vật bạn đã nạp phỏng vấn thật.
                                             </Text>
                                         </div>
                                     </div>
@@ -195,132 +713,10 @@ export const PersonaGroundingModal: React.FC<PersonaGroundingModalProps> = ({
                                 </div>
                                 <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
                                     <Button onClick={onClose}>Đóng</Button>
-                                    <Button type="primary" loading={running} onClick={() => void handleRunBatch()}>
+                                    <Button type="primary" loading={running} onClick={() => void handleRunSeedBatch()}>
                                         Thực hiện Làm giàu
                                     </Button>
                                 </div>
-                            </Space>
-                        ),
-                    },
-                    {
-                        key: "interview",
-                        label: (
-                            <Space size={4}>
-                                <FileTextOutlined />
-                                <span>Nạp Phỏng vấn thật (Ẩn danh)</span>
-                            </Space>
-                        ),
-                        children: (
-                            <Space direction="vertical" size="middle" style={{ width: "100%" }}>
-                                <Alert
-                                    type="info"
-                                    showIcon
-                                    icon={<SafetyCertificateOutlined />}
-                                    message="Bảo vệ riêng tư bắt buộc (Điều khoản INV-H07)"
-                                    description="Mọi bản ghi phỏng vấn bắt buộc có Mã đồng thuận và sẽ được hệ thống tự động che SĐT, Email, số CCCD trước khi trích xuất Bản sắc 3 lớp."
-                                />
-                                {samples.length > 0 && (
-                                    <div>
-                                        <Text strong style={{ fontSize: 12, display: "block", marginBottom: 6 }}>
-                                            Chưa có bản phỏng vấn thật? Bấm để điền nhanh 1 mẫu minh họa:
-                                        </Text>
-                                        <Space wrap>
-                                            {samples.map((sp) => (
-                                                <Button
-                                                    key={sp.id}
-                                                    size="small"
-                                                    onClick={() => {
-                                                        setRawInterview(sp.raw_text);
-                                                        setPreviewRes(null);
-                                                    }}
-                                                >
-                                                    {sp.title}
-                                                </Button>
-                                            ))}
-                                        </Space>
-                                    </div>
-                                )}
-                                <div>
-                                    <Text strong style={{ fontSize: 12 }}>Áp dụng cho nhân vật:</Text>
-                                    <Select
-                                        style={{ width: "100%", marginTop: 4 }}
-                                        value={effectiveTargetPersonaId}
-                                        onChange={setTargetPersonaId}
-                                        options={personas.map((p) => ({
-                                            value: p.id,
-                                            label: `#${p.agent_id} ${p.full_name} (${p.role_title})`,
-                                        }))}
-                                    />
-                                </div>
-                                <div>
-                                    <Text strong style={{ fontSize: 12 }}>Mã đồng thuận người tham gia (consent_id *):</Text>
-                                    <Input
-                                        style={{ marginTop: 4 }}
-                                        value={consentId}
-                                        onChange={(e) => setConsentId(e.target.value)}
-                                        placeholder="vd: CONSENT-2026-001"
-                                    />
-                                </div>
-                                <div>
-                                    <Text strong style={{ fontSize: 12 }}>Nội dung phỏng vấn / chia sẻ đời sống:</Text>
-                                    <TextArea
-                                        rows={4}
-                                        style={{ marginTop: 4 }}
-                                        value={rawInterview}
-                                        onChange={(e) => setRawInterview(e.target.value)}
-                                        placeholder="Dán lời kể của cư dân hoặc nhân sự về thói quen, nỗi bận tâm, mức độ ngại công nghệ..."
-                                    />
-                                </div>
-                                <Space wrap>
-                                    <Button loading={running} onClick={() => void handleInterviewDistill(false)}>
-                                        Xem trước sau Ẩn danh & Chưng cất
-                                    </Button>
-                                    <Button
-                                        type="primary"
-                                        loading={running}
-                                        onClick={() => void handleInterviewDistill(true)}
-                                    >
-                                        Áp dụng Lưu vào Persona
-                                    </Button>
-                                </Space>
-                                {previewRes?.audit && (
-                                    <Card
-                                        size="small"
-                                        style={{ background: "#f6ffed", borderColor: "#b7eb8f" }}
-                                        title={
-                                            <Space>
-                                                <CheckCircleOutlined style={{ color: "#52c41a" }} />
-                                                <span>Kết quả Ẩn danh & Chưng cất 3 lớp</span>
-                                            </Space>
-                                        }
-                                    >
-                                        <Space direction="vertical" size={6} style={{ width: "100%" }}>
-                                            <Space wrap>
-                                                <Tag color="green">
-                                                    Đã che SĐT: {previewRes.audit.redaction_counts?.phone || 0}
-                                                </Tag>
-                                                <Tag color="green">
-                                                    Đã che Email: {previewRes.audit.redaction_counts?.email || 0}
-                                                </Tag>
-                                                <Tag color="green">
-                                                    Đã che CCCD: {previewRes.audit.redaction_counts?.id_number || 0}
-                                                </Tag>
-                                                <Tag color="orange">{previewRes.calibration_label}</Tag>
-                                            </Space>
-                                            <Paragraph style={{ fontSize: 12, marginBottom: 4 }}>
-                                                <b>Văn bản đã ẩn danh:</b> {previewRes.audit.redacted_preview}
-                                            </Paragraph>
-                                            {previewRes.identity_spec && (
-                                                <Paragraph style={{ fontSize: 12, marginBottom: 0 }}>
-                                                    <b>L0 Đặc tính rút ra:</b>{" "}
-                                                    {previewRes.identity_spec.l0.core_traits.join(" · ")}
-                                                    <br />
-                                                    <b>L2 Tâm thế khởi đầu:</b> {previewRes.identity_spec.l2.currently}
-                                                </Paragraph>
-                                            )}
-                                        </Space>
-                                    </Card>
-                                )}
                             </Space>
                         ),
                     },

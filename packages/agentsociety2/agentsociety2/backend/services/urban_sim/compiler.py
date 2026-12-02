@@ -375,6 +375,7 @@ def compile_run_from_db(
     identity_overrides_by_agent: dict[int, dict[str, Any]] | None = None,
     g2_memory_enabled_override: bool | None = None,
     humanity_overrides: dict[str, Any] | None = None,
+    counterfactual_config: dict[str, Any] | None = None,
     run_dir: Path,
     workspace_root: Path | None = None,
 ) -> CompiledRunBundle:
@@ -1080,6 +1081,12 @@ def compile_run_from_db(
                 flags=re.DOTALL,
             ).strip()
         traits_block = _format_profile_traits_block(traits)
+        cf_policy_notice = str((counterfactual_config or {}).get("policy_notice") or "").strip()
+        cf_notice_block = (
+            f"\n[THÔNG BÁO THAY ĐỔI CHÍNH SÁCH / GIAO DIỆN ĐẦU CA (NHÁNH PHẢN THỰC TẾ)]:\n{cf_policy_notice}\n"
+            if cf_policy_notice
+            else ""
+        )
         profile_desc = (
             f"ID={p.agent_id} | {p.full_name} — {p.role_title} ({p.department}) | Group={p.group_type} | Khu vực={p.home_zone}.\n"
             f"Project: {project.name}.\n"
@@ -1087,6 +1094,7 @@ def compile_run_from_db(
             f"{traits_block}\n"
             f"Domain Knowledge & Role Rules:\n{domain_prompt}"
             f"{tasks_block}"
+            f"{cf_notice_block}"
         )
         persona_profile: dict[str, Any] = {
             **{k: v for k, v in traits.items() if v is not None and v != "" and v != []},
@@ -1283,6 +1291,51 @@ def compile_run_from_db(
             }
         )
 
+    cf_whisper_thought = str((counterfactual_config or {}).get("whisper_thought") or "").strip()
+    if cf_whisper_thought:
+        whisper_targets: list[int] | None = None
+        raw_sel = (counterfactual_config or {}).get("whisper_target_selector")
+        if isinstance(raw_sel, dict) and raw_sel:
+            from agentsociety2.backend.services.urban_sim.research_dashboards import (
+                ResearchTargetSelector,
+                resolve_target_personas,
+            )
+
+            persona_dicts = [
+                {
+                    "agent_id": int(p.agent_id),
+                    "full_name": p.full_name,
+                    "role_code": p.role_code,
+                    "role_title": p.role_title,
+                    "department": p.department,
+                    "group_type": p.group_type,
+                    "software_access_enabled": bool(p.software_access_enabled),
+                    "is_active": bool(p.is_active),
+                }
+                for p in active
+            ]
+            sel_obj = ResearchTargetSelector.model_validate(raw_sel)
+            matched = resolve_target_personas(persona_dicts, sel_obj)
+            if matched:
+                whisper_targets = [int(m["agent_id"]) for m in matched]
+        elif isinstance((counterfactual_config or {}).get("whisper_target_agent_ids"), list):
+            ids_clean = [int(x) for x in (counterfactual_config or {})["whisper_target_agent_ids"] if str(x).isdigit()]
+            if ids_clean:
+                whisper_targets = ids_clean
+
+        cf_poignancy = float((counterfactual_config or {}).get("whisper_poignancy") or 0.85)
+        cf_poignancy = max(0.0, min(1.0, cf_poignancy))
+        cf_branch = str((counterfactual_config or {}).get("branch_label") or "counterfactual").strip() or "counterfactual"
+        compiled_steps.append(
+            {
+                "type": "whisper",
+                "target_agent_ids": whisper_targets,
+                "thought": cf_whisper_thought,
+                "poignancy": cf_poignancy,
+                "branch_label": cf_branch,
+            }
+        )
+
     compiled_steps.append(run_step)
 
     # Đặt Phỏng vấn Trải nghiệm Xã hội học Cuối ca NGAY SAU run_step (trước Post-Quiz nếu bật cả hai)
@@ -1425,6 +1478,7 @@ def compile_run_from_db(
         "reproducibility_mode": str(reproducibility_mode or "STATISTICAL").upper(),
         "enable_emergency_skills": eff_emergency_skills,
         "disable_portal_env": bool(disable_portal_env),
+        "counterfactual_config": counterfactual_config or None,
         "web_app_preset_key": web_profile.preset_key,
         "web_app_enabled": bool(web_profile.enabled),
         "web_app_name": web_profile.app_name,
