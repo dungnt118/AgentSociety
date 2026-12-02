@@ -102,6 +102,10 @@ class ClaimActionPair(BaseModel):
     revealed_sim_time: str = ""
     status: Literal["ADHERED", "CONTEXTUAL_FRICTION", "EMPTY_PROMISE", "UNOBSERVED_WINDOW"]
     friction_reasons: list[str] = Field(default_factory=list)
+    subjective_impulse: str = ""
+    subjective_emotion: str = ""
+    contradiction_triggered: bool = False
+    resolved_in_drainage: bool = False
 
 
 class AgentSayDoRow(BaseModel):
@@ -131,6 +135,7 @@ class SayDoGapReport(BaseModel):
     behavioral_adherence_rate: float = 0.0
     contextual_friction_rate: float = 0.0
     empty_promise_rate: float = 0.0
+    drainage_resolved_count: int = 0
     agent_rows: list[AgentSayDoRow] = Field(default_factory=list)
     pairs: list[ClaimActionPair] = Field(default_factory=list)
     summary_vi: str = ""
@@ -248,8 +253,19 @@ class SayDoGapAuditor:
         claims: list[ClaimRecord] = []
         actions: list[ActionRecord] = []
 
-        # 1. Load agent identities & episodes / todos / local human_state
+        soc_step = _read_json_safe(run_dir / "SOCIETY_STEP.json") or {}
+        drainage_executed = int(soc_step.get("drainage_steps_executed") or 0)
+        total_step_count = int(soc_step.get("step_count") or 0)
+        main_step_cutoff = max(0, total_step_count - drainage_executed) if drainage_executed > 0 else total_step_count
+        drainage_sim_times = {
+            str(h.get("sim_time") or "")
+            for h in (soc_step.get("tick_history") or [])
+            if isinstance(h, dict) and h.get("mode") == "fractal_drainage" and h.get("sim_time")
+        }
+
+        # 1. Load agent identities & episodes / todos / local human_state / mind_pulses
         agent_stress: dict[int, tuple[float, float]] = {}
+        agent_pulses: dict[int, list[dict[str, Any]]] = {}
         agents_root = run_dir / "agents"
         if agents_root.is_dir():
             for adir in sorted(p for p in agents_root.glob("agent_*") if p.is_dir()):
@@ -264,6 +280,9 @@ class SayDoGapAuditor:
                 stress = float(hs_env.get("stress") if hs_env.get("stress") is not None else hs_local.get("stress") or 0.0)
                 fatigue = float(hs_env.get("fatigue") if hs_env.get("fatigue") is not None else hs_local.get("fatigue") or 0.0)
                 agent_stress[aid] = (stress, fatigue)
+                pulses = _read_jsonl_safe(adir / "state" / "mind_pulses.jsonl")
+                if pulses:
+                    agent_pulses[aid] = pulses
 
                 for ep in _read_jsonl_safe(adir / "memory" / "episodes.jsonl"):
                     etype = str(ep.get("type") or ep.get("kind") or "").strip().lower()
@@ -373,7 +392,11 @@ class SayDoGapAuditor:
             sim_t = str(ev.get("sim_time") or "")
             if sim_t and sim_t not in step_counter_by_sim:
                 step_counter_by_sim[sim_t] = len(step_counter_by_sim) + 1
-            est_step = step_counter_by_sim.get(sim_t, 0)
+            raw_ev_step = ev.get("step_index") if ev.get("step_index") is not None else ev.get("step")
+            try:
+                est_step = int(raw_ev_step) if raw_ev_step is not None else step_counter_by_sim.get(sim_t, 0)
+            except (TypeError, ValueError):
+                est_step = step_counter_by_sim.get(sim_t, 0)
             aid_raw = ev.get("agent_id")
             if aid_raw is None:
                 continue
@@ -608,11 +631,52 @@ class SayDoGapAuditor:
             adhered_acts = [item for item in compatible if item[1]]
             chosen_act, is_adhered = (adhered_acts[-1] if adhered_acts else compatible[-1])
 
+            pulses = agent_pulses.get(c.agent_id, [])
+            matched_pulse: dict[str, Any] = {}
+            if pulses:
+                by_step = {
+                    int(p.get("step")): p
+                    for p in pulses
+                    if isinstance(p, dict) and p.get("step") is not None
+                }
+                if chosen_act.step_index in by_step:
+                    matched_pulse = by_step[chosen_act.step_index]
+                elif c.step_index in by_step:
+                    matched_pulse = by_step[c.step_index]
+                else:
+                    matched_pulse = pulses[-1]
+
+            subj_impulse = str(matched_pulse.get("chosen_impulse") or "")
+            subj_emotion = str(matched_pulse.get("emotion_tag") or "")
+            contradiction_trig = bool(matched_pulse.get("contradiction_triggered"))
+            resolved_in_drainage = bool(
+                drainage_executed > 0
+                and (
+                    (main_step_cutoff > 0 and int(chosen_act.step_index or 0) > main_step_cutoff)
+                    or (chosen_act.sim_time and chosen_act.sim_time in drainage_sim_times)
+                )
+            )
+
             friction_reasons: list[str] = []
             if stress >= 0.7:
                 friction_reasons.append(f"Căng thẳng cao (stress={stress:.2f} >= 0.70)")
             if fatigue >= 0.7:
                 friction_reasons.append(f"Mệt mỏi cao (fatigue={fatigue:.2f} >= 0.70)")
+            if contradiction_trig:
+                friction_reasons.append(
+                    "Mâu thuẫn nhận thức / xung đột mục tiêu (contradiction_triggered)"
+                )
+            if subj_impulse in {
+                "delay",
+                "ask_help",
+                "delegate",
+                "abort_and_report",
+                "complain_or_refuse",
+            }:
+                friction_reasons.append(
+                    f"Xung lực chủ quan: {subj_impulse}"
+                    + (f" ({subj_emotion})" if subj_emotion else "")
+                )
             for a, _ in compatible:
                 if a.has_ui_error:
                     friction_reasons.append(
@@ -646,6 +710,10 @@ class SayDoGapAuditor:
                     revealed_sim_time=chosen_act.sim_time,
                     status=status,
                     friction_reasons=friction_reasons,
+                    subjective_impulse=subj_impulse,
+                    subjective_emotion=subj_emotion,
+                    contradiction_triggered=contradiction_trig,
+                    resolved_in_drainage=resolved_in_drainage,
                 )
             )
 
@@ -695,6 +763,7 @@ class SayDoGapAuditor:
             behavioral_adherence_rate=adh_rate,
             contextual_friction_rate=fric_rate,
             empty_promise_rate=empty_rate,
+            drainage_resolved_count=sum(1 for p in pairs if p.resolved_in_drainage),
             agent_rows=agent_rows,
             pairs=pairs,
             summary_vi=summary_vi,

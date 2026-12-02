@@ -382,9 +382,116 @@ class UrbanSimLifecycleManager:
                 run.canonical_events_hash = repro.get("canonical_events_hash")
                 session.add(run)
                 session.commit()
+                if run.status in {"COMPLETED", "COMPLETED_WITH_ERRORS"}:
+                    asyncio.create_task(
+                        self._run_auto_research_dashboards(project_id, run_id, run_dir)
+                    )
         finally:
             self._processes.pop(run_id, None)
             self._watchers.pop(run_id, None)
+
+    async def _run_auto_research_dashboards(
+        self,
+        project_id: str,
+        run_id: str,
+        run_dir: Path,
+    ) -> None:
+        """Tự động chạy các Bộ Research Dashboard đang bật khi Run vừa kết thúc (0-byte read-only)."""
+        try:
+            from agentsociety2.backend.services.platform_resources import (
+                resolve_behavior_llm_env_override,
+                resolve_llm_env_override,
+            )
+            from agentsociety2.backend.services.urban_sim.db import (
+                UrbanSimPersona,
+                UrbanSimProject,
+                UrbanSimResearchDashboard,
+            )
+            from agentsociety2.backend.services.urban_sim.research_dashboards import (
+                ResearchTargetSelector,
+                dashboard_row_to_dict,
+                execute_research_dashboard_for_run,
+                resolve_target_personas,
+            )
+            from agentsociety2.config.config import (
+                get_llm_connection,
+                is_behavior_llm_configured,
+            )
+            from agentsociety2.config.llm_dispatcher import LLMClient, ThinkingSettings
+
+            ws = self._workspace_root()
+            engine = get_engine(ws)
+            with Session(engine) as session:
+                proj = session.get(UrbanSimProject, project_id)
+                if proj is None:
+                    return
+                dashboards = list(
+                    session.exec(
+                        select(UrbanSimResearchDashboard)
+                        .where(UrbanSimResearchDashboard.project_id == project_id)
+                        .order_by(UrbanSimResearchDashboard.sort_order, UrbanSimResearchDashboard.created_at)
+                    ).all()
+                )
+                active_dashboards = [
+                    dashboard_row_to_dict(d)
+                    for d in dashboards
+                    if bool(d.enabled) and bool(d.auto_run_post_simulation)
+                ]
+                if not active_dashboards:
+                    return
+                persona_rows = list(
+                    session.exec(
+                        select(UrbanSimPersona)
+                        .where(UrbanSimPersona.project_id == project_id)
+                        .order_by(UrbanSimPersona.agent_id)
+                    ).all()
+                )
+                personas = [
+                    {
+                        "agent_id": int(p.agent_id),
+                        "full_name": p.full_name,
+                        "role_code": p.role_code,
+                        "role_title": p.role_title,
+                        "department": p.department,
+                        "group_type": p.group_type,
+                        "software_access_enabled": bool(p.software_access_enabled),
+                        "is_active": bool(p.is_active),
+                    }
+                    for p in persona_rows
+                ]
+                beh_env = resolve_behavior_llm_env_override(
+                    session, getattr(proj, "behavior_llm_config_id", None), ws
+                )
+                def_env = resolve_llm_env_override(session, proj.llm_config_id, ws)
+                enable_dual = bool(getattr(proj, "enable_dual_model_behavior", True))
+
+            from agentsociety2.backend.services.urban_sim.research_dashboards import (
+                resolve_dashboard_interview_clients,
+            )
+
+            client, model_name, llm_role, fallback_client, fallback_model = resolve_dashboard_interview_clients(
+                beh_env=beh_env,
+                def_env=def_env,
+                enable_dual=enable_dual,
+            )
+
+            for d in active_dashboards:
+                sel = ResearchTargetSelector.model_validate(d.get("target_selector") or {})
+                matched = resolve_target_personas(personas, sel)
+                if not matched:
+                    continue
+                await execute_research_dashboard_for_run(
+                    run_dir,
+                    d,
+                    matched,
+                    llm_client=client,
+                    model_name=model_name,
+                    llm_role=llm_role,
+                    fallback_llm_client=fallback_client,
+                    fallback_model_name=fallback_model,
+                )
+        except Exception as exc:
+            logger.warning("Auto research dashboards for run %s skipped: %s", run_id, exc)
 
     def _assert_no_active_run(
         self,
@@ -437,6 +544,7 @@ class UrbanSimLifecycleManager:
         portal_credential_overrides: dict[str, dict[str, str]] | None = None,
         max_parallel_k: int = 1,
         extra_env_overrides: dict[str, str] | None = None,
+        humanity_overrides: dict[str, Any] | None = None,
     ) -> UrbanSimRun:
         ws = self._workspace_root()
         engine = get_engine(ws)
@@ -517,6 +625,7 @@ class UrbanSimLifecycleManager:
                         connector_quota_divisor=connector_quota_divisor,
                         reproducibility_mode=reproducibility_mode,
                         portal_credential_overrides=portal_credential_overrides,
+                        humanity_overrides=humanity_overrides,
                         run_dir=run_dir,
                         workspace_root=ws,
                     )
@@ -800,6 +909,11 @@ class UrbanSimLifecycleManager:
                         portal_credential_overrides=pool_ov,
                         max_parallel_k=eff_k,
                         extra_env_overrides=extra_env,
+                        humanity_overrides=(
+                            var.get("humanity_overrides")
+                            if isinstance(var.get("humanity_overrides"), dict)
+                            else None
+                        ),
                     )
                     watcher = self._watchers.get(run_row.id)
                     if watcher is not None:
@@ -885,10 +999,14 @@ def derive_execution_phase(
                 steps = [s for s in raw if isinstance(s, dict)]
         except Exception:
             steps = []
+    step_meta = _read_json_safe(run_dir / SOCIETY_STEP_JSON)
+    if (
+        run_status in _ACTIVE_RUN_STATUSES
+        and str(step_meta.get("tick_mode") or "") == "fractal_drainage"
+    ):
+        return "DRAINING"
     if not steps or len(steps) == 1:
         return "SIMULATING" if run_status in _ACTIVE_RUN_STATUSES or step_count < total_steps else "DONE"
-
-    step_meta = _read_json_safe(run_dir / SOCIETY_STEP_JSON)
     completed = int(step_meta.get("completed_step_count", 0) or 0)
     if completed >= len(steps):
         return "DONE"

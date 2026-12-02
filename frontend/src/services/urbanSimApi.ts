@@ -93,6 +93,7 @@ export interface UrbanSimProjectSummary {
     llm_config_id?: string | null;
     behavior_llm_config_id?: string | null;
     enable_dual_model_behavior?: boolean;
+    behavioral_realism_mode?: "authentic" | "strict_qa";
     enable_sociological_debrief?: boolean;
     enable_pre_shift_intention_survey?: boolean;
     enable_competency_prepost_quiz?: boolean;
@@ -100,6 +101,8 @@ export interface UrbanSimProjectSummary {
     map_width_m?: number;
     map_width_m_is_default?: boolean;
     adaptive_tick_enabled?: boolean;
+    fractal_drainage_steps?: number;
+    humanity_mechanics_config?: HumanityMechanicsConfig;
     sim_days?: number;
     enable_emergency_skills?: boolean;
     stats: UrbanSimProjectStats;
@@ -180,10 +183,60 @@ export interface IdentityFrictionThresholds {
     fatigue_disruption_threshold: number;
 }
 
+export interface BehavioralEconomicsTraits {
+    reciprocity: number;
+    inequity_aversion: number;
+    risk_tolerance: number;
+    satisficing: number;
+    present_bias: number;
+    pinned?: boolean;
+}
+
+export interface TraitDistributionSpec {
+    mean: number;
+    std: number;
+}
+
+export interface PopulationTraitPrior {
+    reciprocity: TraitDistributionSpec;
+    inequity_aversion: TraitDistributionSpec;
+    risk_tolerance: TraitDistributionSpec;
+    satisficing: TraitDistributionSpec;
+    present_bias: TraitDistributionSpec;
+}
+
+export type PopulationPriorPresetKey =
+    | "balanced_human"
+    | "high_trust_cooperative"
+    | "pragmatic_cautious"
+    | "custom";
+
+export interface HumanityMechanicsConfig {
+    work_friction_stress_scale: number;
+    emotional_contagion_scale: number;
+    recovery_rate_scale: number;
+    broken_promise_expiry_ticks: number;
+    broken_promise_trust_penalty: number;
+    rumor_drift_min_hop: number;
+    rumor_drift_intensity: number;
+    mundane_chat_affinity: number;
+    fractal_hot_stress_threshold: number;
+    event_tick_seconds: number;
+    night_tick_seconds: number;
+    population_prior_preset: PopulationPriorPresetKey;
+    population_prior: PopulationTraitPrior;
+    enable_iss_l2: boolean;
+    enable_reflection: boolean;
+    enable_epistemic_map: boolean;
+    enable_3d_retrieval: boolean;
+    enable_contradiction_supersession: boolean;
+}
+
 export interface IdentityL0Innate {
     core_traits: string[];
     decision_biases: string[];
     big_five_anchor: Record<string, number>;
+    behavioral_economics?: BehavioralEconomicsTraits;
 }
 
 export interface IdentityL1Learned {
@@ -339,6 +392,21 @@ export interface HumanityCharterQueryExample {
     g2_score?: number | null;
 }
 
+export interface G3AblationStageMetric {
+    metric_name?: string;
+    metric?: string;
+    label_vi?: string;
+    full_mean: number;
+    ablated_mean: number;
+    delta_full_minus_ablated?: number;
+    delta?: number;
+    cohens_d: number;
+    primary_p_value?: number;
+    p_value?: number;
+    statistically_significant?: boolean;
+    passed?: boolean;
+}
+
 export interface G3AblationRow {
     variant_key: string;
     pillar_name_vi: string;
@@ -355,6 +423,12 @@ export interface G3AblationRow {
     primary_p_value: number;
     inv_h04_verdict: string;
     summary_vi?: string;
+    manipulation_check_label_vi?: string;
+    downstream_label_vi?: string;
+    manipulation_check_passed?: boolean | null;
+    tautology_guard_enforced?: boolean;
+    manipulation_check?: G3AblationStageMetric | null;
+    downstream_outcome?: G3AblationStageMetric | null;
 }
 
 export interface G3ReliabilitySuiteSummary {
@@ -400,6 +474,9 @@ export interface HumanityCharterScorecard {
     g4_amendments?: Array<Record<string, unknown>>;
     g4_lora_pipeline_status?: Record<string, unknown> | null;
     g4_project_calibrations?: EmpiricalCalibrationResultItem[];
+    h3_report?: Record<string, unknown> | null;
+    h3_ablation_rows?: G3AblationRow[];
+    h3_behavioral_domains?: Array<Record<string, unknown>>;
     voice_samples: HumanityCharterVoiceSample[];
     g2_query_examples?: HumanityCharterQueryExample[];
     demo_run_id: string | null;
@@ -534,6 +611,10 @@ export interface SayDoClaimActionPair {
     revealed_sim_time: string;
     status: "ADHERED" | "CONTEXTUAL_FRICTION" | "EMPTY_PROMISE" | "UNOBSERVED_WINDOW" | string;
     friction_reasons: string[];
+    subjective_impulse?: string;
+    subjective_emotion?: string;
+    contradiction_triggered?: boolean;
+    resolved_in_drainage?: boolean;
 }
 
 export interface SayDoGapPayload {
@@ -552,6 +633,7 @@ export interface SayDoGapPayload {
     behavioral_adherence_rate: number;
     contextual_friction_rate: number;
     empty_promise_rate: number;
+    drainage_resolved_count?: number;
     agent_rows: Array<{
         agent_id: number;
         agent_name: string;
@@ -571,6 +653,7 @@ export interface RunScientificAuditResponse {
     run_id: string;
     calibration_label: string;
     calibration_disclaimer?: string;
+    humanity_mechanics_config?: HumanityMechanicsConfig | null;
     distortion_audit: DistortionAuditPayload;
     say_do_gap: SayDoGapPayload;
     dual_model_routing?: {
@@ -643,6 +726,14 @@ export interface MemoryRecallTestResponse {
 
 export type LifeState = "ACTIVE" | "SICK" | "INJURED" | "HOSPITALIZED" | "INCAPACITATED";
 
+export interface HumanStateStressPoint {
+    step: number;
+    sim_time?: string;
+    stress: number;
+    mood: number;
+    reason?: string;
+}
+
 export interface HumanStateSnapshot {
     energy: number;
     hunger: number;
@@ -653,6 +744,8 @@ export interface HumanStateSnapshot {
     social_need: number;
     life_state: LifeState;
     life_state_reason?: string;
+    last_friction_reason?: string | null;
+    stress_history?: HumanStateStressPoint[];
 }
 
 export interface UrbanSimSkillOption {
@@ -860,6 +953,20 @@ export interface UrbanSimZone {
     center_y_pct?: number | null;
     polygon_points?: PolygonPoint[] | null;
     fill_color?: string | null;
+    stamp_image_url?: string | null;
+    stamp_angle_urls?: Record<string, string> | null;
+    stamp_scale?: number;
+    stamp_anchor_x?: number;
+    stamp_anchor_y?: number;
+    stamp_source?: string | null;
+    stamp_prompt?: string | null;
+    stamp_model?: string | null;
+    stamp_version?: number;
+    model_3d_spec?: ParametricBuilding3DSpec | null;
+    model_3d_glb_url?: string | null;
+    model_3d_source?: string | null;
+    model_3d_model?: string | null;
+    model_3d_version?: number;
 }
 
 export interface UrbanSimCheckpoint {
@@ -1069,6 +1176,16 @@ export interface SimClockInfo {
     end_sim_time: string | null;
     tick_seconds: number;
     tick_mode?: string;
+    fractal_signal_reason?: string;
+    drainage_steps_executed?: number;
+    pending_drainage_items?: Record<string, number>;
+    tick_history?: Array<{
+        step: number;
+        sim_time: string;
+        tick_seconds: number;
+        mode: string;
+        reason?: string;
+    }>;
     elapsed_seconds?: number;
     tick_started_at?: string | null;
     estimated_tick_wall_seconds?: number | null;
@@ -1192,6 +1309,11 @@ export interface AgentStatusRow {
     thought_source?: "gpu_stance" | "whisper" | "reflection" | "react" | "episode" | null;
     active_llm_role?: string | null;
     active_llm_model?: string | null;
+    chosen_impulse?: string | null;
+    emotion_tag?: string | null;
+    patience_remaining?: number | null;
+    contradiction_triggered?: string | null;
+    behavioral_lane?: "dedicated_gpu" | "calibrated_fallback" | "disabled" | string | null;
     attention_narrowed?: boolean;
     routine_disrupted?: boolean;
     routine_disruption_reason?: string | null;
@@ -1220,6 +1342,19 @@ export interface ZoneTopologyCard {
     center_y_pct?: number | null;
     polygon_points?: PolygonPoint[] | null;
     fill_color?: string | null;
+    stamp_image_url?: string | null;
+    stamp_angle_urls?: Record<string, string> | null;
+    stamp_scale?: number;
+    stamp_anchor_x?: number;
+    stamp_anchor_y?: number;
+    stamp_source?: string | null;
+    stamp_model?: string | null;
+    stamp_version?: number;
+    model_3d_spec?: ParametricBuilding3DSpec | null;
+    model_3d_glb_url?: string | null;
+    model_3d_source?: string | null;
+    model_3d_model?: string | null;
+    model_3d_version?: number;
     open_incident_count?: number;
     agents_here: Array<{
         agent_id: number;
@@ -1358,6 +1493,7 @@ export interface ExperimentVariantConfig {
     enable_emergency_skills: boolean;
     disable_portal_env?: boolean | null;
     connector_cache_mode_override?: "live" | "record" | "replay" | "frozen" | null;
+    humanity_overrides?: Record<string, unknown>;
 }
 
 export interface UrbanSimExperimentBatch {
@@ -1492,6 +1628,39 @@ export interface UrbanSimRunState {
         total_direct_social_messages: number;
         total_households: number;
         evacuating_households: number;
+        avg_trust_score?: number;
+        broken_promises_total?: number;
+        rumor_drift_count?: number;
+        mundane_chats_count?: number;
+        emotional_contagion_events?: number;
+        trust_edges?: Array<{
+            src_id: number;
+            src_name: string;
+            dst_id: number;
+            dst_name: string;
+            relation: string;
+            trust_score: number;
+            emotional_warmth: number;
+            broken_promise_count: number;
+            interaction_count: number;
+            last_sentiment: string;
+        }>;
+        rumor_traces?: Array<{
+            root_item_id: string;
+            topic: string;
+            original_content: string;
+            max_hop: number;
+            max_drift_score: number;
+            hops: Array<{
+                item_id: string;
+                hop_count: number;
+                channel: string;
+                content: string;
+                credibility: number;
+                drift_score: number;
+                drift_markers: string[];
+            }>;
+        }>;
     };
     scientific_truth?: RunScientificTruthSummary | null;
     world_events?: WorldEventsState;
@@ -1667,6 +1836,7 @@ export interface PersonaTodoItem {
     kind?: string;
     status: string;
     priority?: number;
+    blocking_reason?: string | null;
     notes?: string;
 }
 
@@ -1718,6 +1888,215 @@ export interface PersonaTimelineResponse {
     identity_l2_history?: IdentityL2HistoryEntry[];
     epistemic_map?: EpistemicMapSnapshot | null;
     routine_disruptions?: RoutineDisruptionEntry[];
+    mind_pulses?: Array<{
+        step: number;
+        sim_time: string;
+        activity_category: string;
+        activity_label: string;
+        emotion_tag: string;
+        sentiment_valence: "positive" | "neutral" | "negative";
+        satisfaction_pct: number;
+        frustration_pct: number;
+        inner_voice: string;
+    }>;
+    activity_sentiment_summary?: ResearchCategoryBreakdownItem[];
+    debrief_summary?: {
+        metrics?: Record<string, number>;
+        incidents?: Array<Record<string, unknown>>;
+        reflection?: string;
+    } | null;
+    research_dashboard_answers?: Array<{
+        dashboard_id: string;
+        dashboard_name: string;
+        research_topic?: string;
+        generated_at?: string;
+        overall_happy_pct: number;
+        overall_frustration_pct: number;
+        overall_sentiment: "positive" | "mixed" | "negative";
+        headline_quote: string;
+        answers: Array<Record<string, unknown>>;
+    }>;
+}
+
+export interface ResearchTargetSelector {
+    mode: "custom_agents" | "group_type" | "role_codes" | "departments" | "software_access" | "all";
+    agent_ids: number[];
+    group_types: string[];
+    role_codes: string[];
+    departments: string[];
+    software_access_only: boolean | null;
+    exclude_agent_ids: number[];
+}
+
+export interface ResearchActivityCategory {
+    key: string;
+    label: string;
+    description?: string;
+}
+
+export interface ResearchInstrumentQuestion {
+    id: string;
+    label: string;
+    category_key: string;
+    prompt: string;
+    metric_type: "likert_1_7" | "percent_0_100" | "sentiment_choice" | "open_text";
+    scale_min: number;
+    scale_max: number;
+    polarity: "positive_high" | "negative_high" | "neutral";
+    options: string[];
+    require_verbatim_quote: boolean;
+}
+
+export interface ResearchDashboardConfig {
+    id: string;
+    project_id: string;
+    name: string;
+    description: string;
+    research_topic: string;
+    enabled: boolean;
+    auto_run_post_simulation: boolean;
+    tone_mode: "candid_unfiltered" | "balanced_professional";
+    target_selector: ResearchTargetSelector;
+    activity_categories: ResearchActivityCategory[];
+    questions: ResearchInstrumentQuestion[];
+    sort_order: number;
+    created_at?: string;
+    updated_at?: string;
+    matched_count?: number;
+    matched_agent_ids?: number[];
+    matched_preview_names?: string[];
+}
+
+export interface ResearchDashboardConfigInput {
+    name: string;
+    description: string;
+    research_topic: string;
+    enabled: boolean;
+    auto_run_post_simulation: boolean;
+    tone_mode: "candid_unfiltered" | "balanced_professional";
+    target_selector: ResearchTargetSelector;
+    activity_categories: ResearchActivityCategory[];
+    questions: ResearchInstrumentQuestion[];
+    sort_order?: number;
+}
+
+export interface ResearchCategoryBreakdownItem {
+    category_key: string;
+    category_label: string;
+    responses_count?: number;
+    live_pulses_count?: number;
+    pulses_count?: number;
+    happy_pct_mean: number;
+    frustration_pct_mean: number;
+    positive_pct: number;
+    mixed_pct?: number;
+    neutral_pct?: number;
+    negative_pct: number;
+    top_negative_quote?: { agent_id?: number; full_name?: string; frustration_pct?: number; quote: string } | null;
+    top_positive_quote?: { agent_id?: number; full_name?: string; happy_pct?: number; quote: string } | null;
+}
+
+export interface ResearchDashboardRunResult {
+    schema_version: number;
+    dashboard_id: string;
+    dashboard_name: string;
+    research_topic: string;
+    tone_mode: string;
+    cohort_meta: {
+        matched_n: number;
+        responded_n: number;
+        target_agent_ids: number[];
+        target_selector: ResearchTargetSelector;
+        target_summary_vi: string;
+        zero_mutation_verified_all: boolean;
+        model_used: string;
+        llm_role: string;
+        generated_at: string;
+    };
+    overall_kpis: {
+        happy_pct_mean: number | null;
+        frustration_pct_mean: number | null;
+        negative_personas_count: number;
+        positive_personas_count: number;
+        mixed_personas_count: number;
+    };
+    category_breakdown: ResearchCategoryBreakdownItem[];
+    question_summaries: Array<{
+        question_id: string;
+        label: string;
+        category_key: string;
+        category_label: string;
+        metric_type: string;
+        scale_min: number;
+        scale_max: number;
+        polarity: string;
+        respondents_n: number;
+        score_mean: number | null;
+        score_median: number | null;
+        score_min: number | null;
+        score_max: number | null;
+        happy_pct_mean: number | null;
+        frustration_pct_mean: number | null;
+        positive_pct: number;
+        mixed_pct: number;
+        negative_pct: number;
+    }>;
+    notable_quotes: {
+        most_frustrated: Array<{
+            agent_id: number;
+            full_name: string;
+            role_title?: string;
+            happy_pct: number;
+            frustration_pct: number;
+            quote: string;
+        }>;
+        most_satisfied: Array<{
+            agent_id: number;
+            full_name: string;
+            role_title?: string;
+            happy_pct: number;
+            frustration_pct: number;
+            quote: string;
+        }>;
+    };
+    persona_matrix: Array<{
+        agent_id: number;
+        full_name: string;
+        role_code: string;
+        role_title: string;
+        department: string;
+        overall_happy_pct: number;
+        overall_frustration_pct: number;
+        overall_sentiment: "positive" | "mixed" | "negative";
+        headline_quote: string;
+        zero_mutation_verified: boolean;
+        workspace_sha256?: string;
+        used_fallback?: boolean;
+        answers: Array<{
+            question_id: string;
+            category_key: string;
+            score: number | null;
+            happy_pct: number;
+            frustration_pct: number;
+            sentiment_label: "positive" | "mixed" | "negative";
+            emotion_tags: string[];
+            candid_thought: string;
+            cited_evidence: string[];
+        }>;
+    }>;
+    live_activity_sentiments?: {
+        total_pulses: number;
+        categories: ResearchCategoryBreakdownItem[];
+    };
+}
+
+export interface RunResearchDashboardEntry {
+    dashboard: ResearchDashboardConfig;
+    result: ResearchDashboardRunResult | null;
+    live_activity_sentiments: {
+        total_pulses: number;
+        categories: ResearchCategoryBreakdownItem[];
+    };
 }
 
 export interface NullableMetric {
@@ -2104,6 +2483,169 @@ export interface LlmConfigListItem {
     }>;
 }
 
+export interface StampPresetItem {
+    id: string;
+    label: string;
+    description: string;
+    zone_types: string[];
+    recommended_scale: number;
+    anchor_x: number;
+    anchor_y: number;
+    preview_svg_data_url: string;
+}
+
+export type Model3DArchetype =
+    | "residential_tower"
+    | "lobby_pavilion"
+    | "office_block"
+    | "security_gate"
+    | "technical_house"
+    | "utility_complex"
+    | "commercial_plaza";
+
+export type Model3DRoofStyle =
+    | "flat_parapet"
+    | "hip_tile"
+    | "gable_tile"
+    | "sloped_metal"
+    | "glass_skylight"
+    | "garden_terrace";
+
+export type Model3DWindowStyle =
+    | "punched_blue"
+    | "curtain_glass"
+    | "ribbon_horizontal"
+    | "warm_residential";
+
+export interface Model3DCustomBlock {
+    shape: "box" | "cylinder" | "prism";
+    x: number;
+    y: number;
+    z: number;
+    w: number;
+    h: number;
+    d: number;
+    color: string;
+}
+
+export interface ParametricBuilding3DSpec {
+    schema_version: number;
+    archetype: Model3DArchetype | string;
+    footprint_ratio: { w: number; d: number };
+    podium: {
+        enabled: boolean;
+        floors: number;
+        width_scale: number;
+        color: string;
+        glass_lobby: boolean;
+    };
+    tower: {
+        floors: number;
+        floor_height: number;
+        body_color: string;
+        trim_color: string;
+        accent_band_every: number;
+        setback_top_floors: number;
+    };
+    roof: {
+        style: Model3DRoofStyle | string;
+        color: string;
+        height: number;
+        props: string[];
+    };
+    facade: {
+        window_cols: number;
+        window_style: Model3DWindowStyle | string;
+        window_color: string;
+        balconies: {
+            enabled: boolean;
+            depth: number;
+            railing_color: string;
+        };
+        entrance_canopy: {
+            enabled: boolean;
+            side: "south" | "north" | "east" | "west" | string;
+            color: string;
+        };
+    };
+    custom_blocks: Model3DCustomBlock[];
+    style_notes: string;
+}
+
+export interface Model3DPresetSpec {
+    id: string;
+    label: string;
+    description: string;
+    zone_types: string[];
+    spec: ParametricBuilding3DSpec;
+}
+
+export interface Model3DGenerateResponse {
+    success?: boolean;
+    spec: ParametricBuilding3DSpec;
+    model_used: string;
+    provider: string;
+    used_reference_image: boolean;
+    vision_notes?: string | null;
+    raw_warning?: string | null;
+    zone?: UrbanSimZone;
+}
+
+export interface StampCatalogResponse {
+    success?: boolean;
+    stamp_llm_config_id: string | null;
+    stamp_model_override: string | null;
+    presets: StampPresetItem[];
+    presets_3d?: Model3DPresetSpec[];
+    providers: LlmConfigListItem[];
+}
+
+export interface StampProviderModelsResponse {
+    success?: boolean;
+    config_id: string | null;
+    config_name: string;
+    provider: string;
+    base_url: string;
+    default_model: string;
+    live_fetched: boolean;
+    fetch_error: string | null;
+    image_models: string[];
+    llm_svg_models: string[];
+}
+
+export interface StampGenerateResponse {
+    success?: boolean;
+    preview_data_url: string;
+    mime_type: string;
+    ext: string;
+    width: number;
+    height: number;
+    generation_mode: "ai_raster" | "ai_svg" | "ai_raster_ref" | "ai_svg_ref" | string;
+    reference_strategy_used?: string;
+    vision_notes?: string | null;
+    model_used: string;
+    provider: string;
+    prompt_used: string;
+}
+
+export interface StampReferenceAnalyzeResponse {
+    success?: boolean;
+    architectural_summary: string;
+    model_used: string;
+    provider: string;
+    width: number;
+    height: number;
+}
+
+export interface StampGenerate4AnglesResponse {
+    success?: boolean;
+    zone: UrbanSimZone;
+    generated_angles: number[];
+    failed_angles: Record<string, string>;
+    model_used: string;
+    provider: string;
+}
+
 export interface PlaybackMapMeta {
     has_digital_map: boolean;
     has_map_image: boolean;
@@ -2121,6 +2663,20 @@ export interface PlaybackZoneItem {
     center_y_pct?: number | null;
     polygon_points?: PolygonPoint[] | null;
     fill_color?: string | null;
+    stamp_image_url?: string | null;
+    stamp_angle_urls?: Record<string, string> | null;
+    stamp_scale?: number;
+    stamp_anchor_x?: number;
+    stamp_anchor_y?: number;
+    stamp_source?: string | null;
+    stamp_prompt?: string | null;
+    stamp_model?: string | null;
+    stamp_version?: number;
+    model_3d_spec?: ParametricBuilding3DSpec | null;
+    model_3d_glb_url?: string | null;
+    model_3d_source?: string | null;
+    model_3d_model?: string | null;
+    model_3d_version?: number;
 }
 
 export interface PlaybackAgentMeta {
@@ -2155,6 +2711,11 @@ export interface PlaybackTickAgentState {
     thought_source?: "gpu_stance" | "whisper" | "reflection" | "react" | "episode" | null;
     active_llm_role?: string | null;
     active_llm_model?: string | null;
+    chosen_impulse?: string | null;
+    emotion_tag?: string | null;
+    patience_remaining?: number | null;
+    contradiction_triggered?: string | null;
+    behavioral_lane?: "dedicated_gpu" | "calibrated_fallback" | "disabled" | string | null;
     attention_narrowed?: boolean;
     routine_disrupted?: boolean;
     routine_disruption_reason?: string | null;
@@ -2342,7 +2903,12 @@ export const urbanSimApi = {
         const res = await requestJson<{ project: UrbanSimProjectSummary }>(`${API_BASE}/projects/${encodeURIComponent(projectId)}`);
         return res.project;
     },
-    updateProject: async (projectId: string, payload: Partial<UrbanSimProjectSummary>): Promise<UrbanSimProjectSummary> => {
+    updateProject: async (
+        projectId: string,
+        payload: Partial<Omit<UrbanSimProjectSummary, "humanity_mechanics_config">> & {
+            humanity_mechanics_config?: Partial<HumanityMechanicsConfig> | null;
+        }
+    ): Promise<UrbanSimProjectSummary> => {
         const res = await requestJson<{ project: UrbanSimProjectSummary }>(`${API_BASE}/projects/${encodeURIComponent(projectId)}`, {
             method: "PATCH",
             body: JSON.stringify(payload),
@@ -2541,6 +3107,218 @@ export const urbanSimApi = {
         await requestJson(`${API_BASE}/projects/${encodeURIComponent(projectId)}/zones/map-image${qs}`, {
             method: "DELETE",
         });
+    },
+    getStampCatalog: async (projectId: string): Promise<StampCatalogResponse> => {
+        return requestJson<StampCatalogResponse>(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/stamps/catalog`
+        );
+    },
+    getStampProviderModels: async (
+        projectId: string,
+        llmConfigId?: string | null
+    ): Promise<StampProviderModelsResponse> => {
+        const qs = llmConfigId ? `?llm_config_id=${encodeURIComponent(llmConfigId)}` : "";
+        return requestJson<StampProviderModelsResponse>(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/stamps/provider-models${qs}`
+        );
+    },
+    updateProjectStampSettings: async (
+        projectId: string,
+        payload: { stamp_llm_config_id?: string | null; stamp_model_override?: string | null }
+    ): Promise<{ stamp_llm_config_id: string | null; stamp_model_override: string | null }> => {
+        return requestJson(`${API_BASE}/projects/${encodeURIComponent(projectId)}/stamps/settings`, {
+            method: "PATCH",
+            body: JSON.stringify(payload),
+        });
+    },
+    analyzeZoneStampReference: async (
+        projectId: string,
+        zoneId: string,
+        payload: {
+            llm_config_id?: string | null;
+            model_override?: string | null;
+            reference_image_data_url: string;
+        }
+    ): Promise<StampReferenceAnalyzeResponse> => {
+        return requestJson<StampReferenceAnalyzeResponse>(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/zones/${encodeURIComponent(zoneId)}/stamp/analyze-reference`,
+            {
+                method: "POST",
+                body: JSON.stringify(payload),
+            }
+        );
+    },
+    generateZoneStampPreview: async (
+        projectId: string,
+        zoneId: string,
+        payload: {
+            llm_config_id?: string | null;
+            model_override?: string | null;
+            generation_mode?: "auto" | "raster" | "svg";
+            art_style?: "simile_pixel" | "illustrated_25d";
+            custom_prompt?: string;
+            reference_image_data_url?: string | null;
+            reference_fidelity?: "balanced" | "strict" | "creative";
+        }
+    ): Promise<StampGenerateResponse> => {
+        return requestJson<StampGenerateResponse>(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/zones/${encodeURIComponent(zoneId)}/stamp/generate`,
+            {
+                method: "POST",
+                body: JSON.stringify(payload),
+            }
+        );
+    },
+    generateZoneStamp4Angles: async (
+        projectId: string,
+        zoneId: string,
+        payload: {
+            llm_config_id?: string | null;
+            model_override?: string | null;
+            art_style?: "simile_pixel" | "illustrated_25d";
+            angles?: Array<90 | 180 | 270>;
+        }
+    ): Promise<StampGenerate4AnglesResponse> => {
+        return requestJson<StampGenerate4AnglesResponse>(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/zones/${encodeURIComponent(zoneId)}/stamp/generate-4-angles`,
+            {
+                method: "POST",
+                body: JSON.stringify(payload),
+            }
+        );
+    },
+    uploadZoneStamp: async (
+        projectId: string,
+        zoneId: string,
+        file: Blob,
+        filename: string,
+        meta?: {
+            angle?: 0 | 90 | 180 | 270;
+            stamp_scale?: number;
+            stamp_anchor_x?: number;
+            stamp_anchor_y?: number;
+            stamp_source?: string;
+            stamp_prompt?: string;
+            stamp_model?: string;
+        }
+    ): Promise<{ zone: UrbanSimZone }> => {
+        const form = new FormData();
+        form.append("file", file, filename);
+        if (meta?.angle !== undefined) form.append("angle", String(meta.angle));
+        if (meta?.stamp_scale !== undefined) form.append("stamp_scale", String(meta.stamp_scale));
+        if (meta?.stamp_anchor_x !== undefined) form.append("stamp_anchor_x", String(meta.stamp_anchor_x));
+        if (meta?.stamp_anchor_y !== undefined) form.append("stamp_anchor_y", String(meta.stamp_anchor_y));
+        if (meta?.stamp_source) form.append("stamp_source", meta.stamp_source);
+        if (meta?.stamp_prompt) form.append("stamp_prompt", meta.stamp_prompt);
+        if (meta?.stamp_model) form.append("stamp_model", meta.stamp_model);
+        return requestJson<{ zone: UrbanSimZone }>(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/zones/${encodeURIComponent(zoneId)}/stamp/upload`,
+            {
+                method: "POST",
+                body: form,
+            }
+        );
+    },
+    applyZoneStampPreset: async (
+        projectId: string,
+        zoneId: string,
+        payload: {
+            preset_id: string;
+            stamp_scale?: number;
+            stamp_anchor_x?: number;
+            stamp_anchor_y?: number;
+        }
+    ): Promise<{ zone: UrbanSimZone }> => {
+        return requestJson<{ zone: UrbanSimZone }>(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/zones/${encodeURIComponent(zoneId)}/stamp/preset`,
+            {
+                method: "POST",
+                body: JSON.stringify(payload),
+            }
+        );
+    },
+    updateZoneStampTransform: async (
+        projectId: string,
+        zoneId: string,
+        payload: { stamp_scale?: number; stamp_anchor_x?: number; stamp_anchor_y?: number }
+    ): Promise<{ zone: UrbanSimZone }> => {
+        return requestJson<{ zone: UrbanSimZone }>(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/zones/${encodeURIComponent(zoneId)}/stamp`,
+            {
+                method: "PATCH",
+                body: JSON.stringify(payload),
+            }
+        );
+    },
+    deleteZoneStamp: async (projectId: string, zoneId: string): Promise<{ zone: UrbanSimZone }> => {
+        return requestJson<{ zone: UrbanSimZone }>(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/zones/${encodeURIComponent(zoneId)}/stamp`,
+            {
+                method: "DELETE",
+            }
+        );
+    },
+    generateZone3DBlueprint: async (
+        projectId: string,
+        zoneId: string,
+        payload: {
+            prompt?: string;
+            llm_config_id?: string | null;
+            model?: string | null;
+            reference_image_base64?: string | null;
+            use_existing_stamp_as_reference?: boolean;
+            auto_save?: boolean;
+        }
+    ): Promise<Model3DGenerateResponse> => {
+        return requestJson<Model3DGenerateResponse>(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/zones/${encodeURIComponent(zoneId)}/model-3d/generate`,
+            {
+                method: "POST",
+                body: JSON.stringify(payload),
+            }
+        );
+    },
+    saveZone3DSpec: async (
+        projectId: string,
+        zoneId: string,
+        payload: {
+            spec?: ParametricBuilding3DSpec;
+            preset_id?: string;
+            model_3d_source?: string;
+            model_3d_model?: string;
+        }
+    ): Promise<{ zone: UrbanSimZone; spec?: ParametricBuilding3DSpec }> => {
+        return requestJson<{ zone: UrbanSimZone; spec?: ParametricBuilding3DSpec }>(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/zones/${encodeURIComponent(zoneId)}/model-3d/spec`,
+            {
+                method: "PUT",
+                body: JSON.stringify(payload),
+            }
+        );
+    },
+    uploadZone3DGlb: async (
+        projectId: string,
+        zoneId: string,
+        file: File | Blob,
+        filename = "model.glb"
+    ): Promise<{ zone: UrbanSimZone }> => {
+        const form = new FormData();
+        form.append("file", file, filename);
+        return requestJson<{ zone: UrbanSimZone }>(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/zones/${encodeURIComponent(zoneId)}/model-3d/upload-glb`,
+            {
+                method: "POST",
+                body: form,
+            }
+        );
+    },
+    deleteZone3DModel: async (projectId: string, zoneId: string): Promise<{ zone: UrbanSimZone }> => {
+        return requestJson<{ zone: UrbanSimZone }>(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/zones/${encodeURIComponent(zoneId)}/model-3d`,
+            {
+                method: "DELETE",
+            }
+        );
     },
     updateDigitalMapMeta: async (
         projectId: string,
@@ -3180,6 +3958,37 @@ export const urbanSimApi = {
             `${API_BASE}/projects/${encodeURIComponent(projectId)}/humanity-charter/scorecard`
         );
     },
+    getHumanityPresets: async (): Promise<{
+        success: boolean;
+        presets: Record<string, { label_vi: string; description_vi: string; prior: PopulationTraitPrior }>;
+        defaults: HumanityMechanicsConfig;
+    }> => {
+        return requestJson(`${API_BASE}/humanity-presets`);
+    },
+    applyPopulationPrior: async (
+        projectId: string,
+        payload: {
+            preset?: PopulationPriorPresetKey;
+            population_prior?: Partial<PopulationTraitPrior>;
+            seed?: number;
+            respect_pinned?: boolean;
+            also_save_project_prior?: boolean;
+            persona_ids?: string[];
+        }
+    ): Promise<{
+        success: boolean;
+        seed: number;
+        preset: string;
+        respect_pinned: boolean;
+        updated_count: number;
+        skipped_pinned_count: number;
+        personas: UrbanSimPersona[];
+    }> => {
+        return requestJson(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/personas/apply-population-prior`,
+            { method: "POST", body: JSON.stringify(payload) }
+        );
+    },
     testAgentMemoryRecall: async (
         projectId: string,
         runId: string,
@@ -3273,4 +4082,72 @@ export const urbanSimApi = {
             { method: "POST", body: JSON.stringify(payload) }
         );
     },
+    getResearchDashboardTemplates: async (): Promise<
+        Array<Omit<ResearchDashboardConfigInput, "enabled" | "auto_run_post_simulation"> & { template_id: string }>
+    > => {
+        const res = await requestJson<{
+            templates: Array<Omit<ResearchDashboardConfigInput, "enabled" | "auto_run_post_simulation"> & { template_id: string }>;
+        }>(`${API_BASE}/research-dashboard-templates`);
+        return res.templates || [];
+    },
+    listResearchDashboards: async (
+        projectId: string
+    ): Promise<{ dashboards: ResearchDashboardConfig[]; total_active_personas: number }> => {
+        return requestJson(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/research-dashboards`
+        );
+    },
+    createResearchDashboard: async (
+        projectId: string,
+        payload: ResearchDashboardConfigInput
+    ): Promise<{ success: boolean; dashboard: ResearchDashboardConfig }> => {
+        return requestJson(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/research-dashboards`,
+            { method: "POST", body: JSON.stringify(payload) }
+        );
+    },
+    updateResearchDashboard: async (
+        projectId: string,
+        dashboardId: string,
+        payload: ResearchDashboardConfigInput
+    ): Promise<{ success: boolean; dashboard: ResearchDashboardConfig }> => {
+        return requestJson(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/research-dashboards/${encodeURIComponent(dashboardId)}`,
+            { method: "PUT", body: JSON.stringify(payload) }
+        );
+    },
+    deleteResearchDashboard: async (
+        projectId: string,
+        dashboardId: string
+    ): Promise<{ success: boolean; deleted_id: string }> => {
+        return requestJson(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/research-dashboards/${encodeURIComponent(dashboardId)}`,
+            { method: "DELETE" }
+        );
+    },
+    getRunResearchDashboards: async (
+        projectId: string,
+        runId: string
+    ): Promise<{ dashboards: RunResearchDashboardEntry[] }> => {
+        return requestJson(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/runs/${encodeURIComponent(runId)}/research-dashboards`
+        );
+    },
+    runResearchDashboard: async (
+        projectId: string,
+        runId: string,
+        dashboardId: string
+    ): Promise<{ success: boolean; result: ResearchDashboardRunResult }> => {
+        return requestJson(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/runs/${encodeURIComponent(runId)}/research-dashboards/${encodeURIComponent(dashboardId)}/run`,
+            { method: "POST" }
+        );
+    },
+    getResearchDashboardExportUrl: (
+        projectId: string,
+        runId: string,
+        dashboardId: string,
+        format: "csv" | "json" = "csv"
+    ): string =>
+        `${API_BASE}/projects/${encodeURIComponent(projectId)}/runs/${encodeURIComponent(runId)}/research-dashboards/${encodeURIComponent(dashboardId)}/export?format=${format}`,
 };

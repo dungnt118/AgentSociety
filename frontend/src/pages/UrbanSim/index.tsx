@@ -44,7 +44,9 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { useNavigate, useSearchParams } from "react-router";
 import {
     DigitalMapMeta,
+    HumanityMechanicsConfig,
     PreflightReport,
+    ResearchDashboardConfig,
     urbanSimApi,
     UrbanSimCheckpoint,
     UrbanSimPersona,
@@ -55,6 +57,7 @@ import {
 } from "../../services/urbanSimApi";
 import { UrbanZoneMap } from "./components/UrbanZoneMap";
 import { RubricJsonEditor } from "./components/RubricJsonEditor";
+import { ResearchDashboardEditorModal } from "./components/ResearchDashboardEditorModal";
 import { MarkdownRichTextEditor } from "../../components/MarkdownRichTextEditor";
 
 const { Title, Text } = Typography;
@@ -85,6 +88,10 @@ interface ProjectFormValues {
     llm_config_id?: string | null;
     behavior_llm_config_id?: string | null;
     enable_dual_model_behavior?: boolean;
+    behavioral_realism_mode?: "authentic" | "strict_qa";
+    adaptive_tick_enabled?: boolean;
+    fractal_drainage_steps?: number;
+    humanity_mechanics_config?: Partial<HumanityMechanicsConfig>;
     enable_sociological_debrief?: boolean;
     enable_pre_shift_intention_survey?: boolean;
     enable_competency_prepost_quiz?: boolean;
@@ -247,6 +254,9 @@ export default function UrbanSimConsolePage() {
     const [digitalMapMeta, setDigitalMapMeta] = useState<DigitalMapMeta | undefined>(undefined);
     const [hasDigitalMap, setHasDigitalMap] = useState<boolean>(false);
     const [personas, setPersonas] = useState<UrbanSimPersona[]>([]);
+    const [researchDashboards, setResearchDashboards] = useState<ResearchDashboardConfig[]>([]);
+    const [rdEditorOpen, setRdEditorOpen] = useState(false);
+    const [editingRd, setEditingRd] = useState<ResearchDashboardConfig | null>(null);
     const [llmConfigs, setLlmConfigs] = useState<Array<{ id: string; name: string; modelLabel: string }>>([]);
     const [saving, setSaving] = useState(false);
     const [actionLoading, setActionLoading] = useState(false);
@@ -324,19 +334,21 @@ export default function UrbanSimConsolePage() {
     }, []);
 
     const loadProjectDetails = useCallback(async (projectId: string) => {
-        const [projDetail, pf, runList, zoneRes, cpRes, personaList] = await Promise.all([
+        const [projDetail, pf, runList, zoneRes, cpRes, personaList, rdRes] = await Promise.all([
             urbanSimApi.getProject(projectId),
             urbanSimApi.getPreflight(projectId),
             urbanSimApi.listRuns(projectId),
             urbanSimApi.listZones(projectId),
             urbanSimApi.listCheckpoints(projectId).catch(() => ({ has_digital_map: false, items: [] })),
             urbanSimApi.listPersonas(projectId).catch(() => []),
+            urbanSimApi.listResearchDashboards(projectId).catch(() => ({ dashboards: [], total_active_personas: 0 })),
         ]);
         setProjects((prev) => prev.map((p) => (p.id === projectId ? projDetail : p)));
         setPreflight(pf);
         setRuns(runList);
         setZones(zoneRes.items || []);
         setCheckpoints(cpRes.items || []);
+        setResearchDashboards(rdRes.dashboards || []);
         const resolvedHasDigitalMap = Boolean(
             zoneRes.has_digital_map ?? cpRes.has_digital_map ?? projDetail.has_digital_map
         );
@@ -365,6 +377,10 @@ export default function UrbanSimConsolePage() {
             llm_config_id: projDetail.llm_config_id ?? undefined,
             behavior_llm_config_id: projDetail.behavior_llm_config_id ?? undefined,
             enable_dual_model_behavior: projDetail.enable_dual_model_behavior ?? true,
+            behavioral_realism_mode: projDetail.behavioral_realism_mode ?? "authentic",
+            adaptive_tick_enabled: Boolean(projDetail.adaptive_tick_enabled),
+            fractal_drainage_steps: projDetail.fractal_drainage_steps ?? 2,
+            humanity_mechanics_config: projDetail.humanity_mechanics_config,
             enable_sociological_debrief: projDetail.enable_sociological_debrief ?? true,
             enable_pre_shift_intention_survey: projDetail.enable_pre_shift_intention_survey ?? true,
             enable_competency_prepost_quiz: Boolean(projDetail.enable_competency_prepost_quiz),
@@ -456,6 +472,15 @@ export default function UrbanSimConsolePage() {
                 llm_config_id: values.llm_config_id ?? null,
                 behavior_llm_config_id: values.behavior_llm_config_id ?? null,
                 enable_dual_model_behavior: values.enable_dual_model_behavior ?? true,
+                behavioral_realism_mode: values.behavioral_realism_mode ?? "authentic",
+                adaptive_tick_enabled: Boolean(values.adaptive_tick_enabled),
+                fractal_drainage_steps: values.fractal_drainage_steps ?? 2,
+                humanity_mechanics_config: values.humanity_mechanics_config
+                    ? {
+                          ...(selectedProject?.humanity_mechanics_config || {}),
+                          ...values.humanity_mechanics_config,
+                      }
+                    : selectedProject?.humanity_mechanics_config,
                 enable_sociological_debrief: values.enable_sociological_debrief ?? true,
                 enable_pre_shift_intention_survey: values.enable_pre_shift_intention_survey ?? true,
                 enable_competency_prepost_quiz: Boolean(values.enable_competency_prepost_quiz),
@@ -1066,6 +1091,39 @@ export default function UrbanSimConsolePage() {
                                     </Col>
                                     <Col xs={24} md={12}>
                                         <Form.Item
+                                            name="behavioral_realism_mode"
+                                            label="Chế độ chân thực hành vi (Wave H1 · INV-H09)"
+                                            extra="Chế độ Chân thực cho phép nhân vật ngập ngừng, hỏi đồng nghiệp hoặc tạm dừng khi quá tải thay vì cưỡng chế QA-bot."
+                                        >
+                                            <Select
+                                                options={[
+                                                    { value: "authentic", label: "Chân thực như người thật (Khuyến nghị)" },
+                                                    { value: "strict_qa", label: "Kiểm thử QA nghiêm ngặt" },
+                                                ]}
+                                            />
+                                        </Form.Item>
+                                    </Col>
+                                    <Col xs={24} md={12}>
+                                        <Form.Item
+                                            name="adaptive_tick_enabled"
+                                            label="Nhịp Thời Gian Fractal (Wave H2)"
+                                            valuePropName="checked"
+                                            extra="Tự động thu gọn bước 120s khi có sự cố/phiếu CSKH nóng, 300s ban ngày và giãn 1800s ban đêm tĩnh."
+                                        >
+                                            <Switch checkedChildren="Fractal (120s/300s/1800s)" unCheckedChildren="Tick cố định" />
+                                        </Form.Item>
+                                    </Col>
+                                    <Col xs={24} md={12}>
+                                        <Form.Item
+                                            name="fractal_drainage_steps"
+                                            label="Bước hạ cánh cuối Run (Drainage Window · Wave H2)"
+                                            extra="Tối đa số bước 120s chạy bù cuối Run để xử lý nốt phiếu CSKH hoặc lời hứa đang treo (0..6)."
+                                        >
+                                            <InputNumber min={0} max={6} style={{ width: "100%" }} />
+                                        </Form.Item>
+                                    </Col>
+                                    <Col xs={24} md={12}>
+                                        <Form.Item
                                             name="start_time_iso"
                                             label={
                                                 <span>
@@ -1268,6 +1326,128 @@ export default function UrbanSimConsolePage() {
                                                         </Row>
                                                     ),
                                                 },
+                                                {
+                                                    key: "humanity_mechanics",
+                                                    label: "Cấu hình Khoa học Đặc tính Con người (Tầng 1 · Wave H3)",
+                                                    children: (
+                                                        <Row gutter={[16, 8]}>
+                                                            <Col xs={24} md={8}>
+                                                                <Form.Item
+                                                                    name={["humanity_mechanics_config", "population_prior_preset"]}
+                                                                    label="Phân phối tâm lý–hành vi dân số"
+                                                                >
+                                                                    <Select
+                                                                        options={[
+                                                                            { value: "balanced_human", label: "Balanced Human (Cân bằng chuẩn)" },
+                                                                            { value: "high_trust_cooperative", label: "High Trust Cooperative (Hợp tác cao)" },
+                                                                            { value: "pragmatic_cautious", label: "Pragmatic Cautious (Thực dụng thận trọng)" },
+                                                                            { value: "custom", label: "Tùy chỉnh" },
+                                                                        ]}
+                                                                    />
+                                                                </Form.Item>
+                                                            </Col>
+                                                            <Col xs={12} md={8}>
+                                                                <Form.Item
+                                                                    name={["humanity_mechanics_config", "work_friction_stress_scale"]}
+                                                                    label="Hệ số Stress ma sát công việc (0..2.5)"
+                                                                >
+                                                                    <InputNumber min={0} max={2.5} step={0.1} style={{ width: "100%" }} />
+                                                                </Form.Item>
+                                                            </Col>
+                                                            <Col xs={12} md={8}>
+                                                                <Form.Item
+                                                                    name={["humanity_mechanics_config", "emotional_contagion_scale"]}
+                                                                    label="Hệ số Lây lan cảm xúc (0..2.5)"
+                                                                >
+                                                                    <InputNumber min={0} max={2.5} step={0.1} style={{ width: "100%" }} />
+                                                                </Form.Item>
+                                                            </Col>
+                                                            <Col xs={12} md={8}>
+                                                                <Form.Item
+                                                                    name={["humanity_mechanics_config", "recovery_rate_scale"]}
+                                                                    label="Tốc độ hồi phục stress/mệt mỏi (0.2..2.5)"
+                                                                >
+                                                                    <InputNumber min={0.2} max={2.5} step={0.1} style={{ width: "100%" }} />
+                                                                </Form.Item>
+                                                            </Col>
+                                                            <Col xs={12} md={8}>
+                                                                <Form.Item
+                                                                    name={["humanity_mechanics_config", "broken_promise_expiry_ticks"]}
+                                                                    label="Số tick quá hạn lời hứa (1..12)"
+                                                                >
+                                                                    <InputNumber min={1} max={12} step={1} style={{ width: "100%" }} />
+                                                                </Form.Item>
+                                                            </Col>
+                                                            <Col xs={12} md={8}>
+                                                                <Form.Item
+                                                                    name={["humanity_mechanics_config", "broken_promise_trust_penalty"]}
+                                                                    label="Phạt tin cậy khi thất hứa (0..0.5)"
+                                                                >
+                                                                    <InputNumber min={0} max={0.5} step={0.02} style={{ width: "100%" }} />
+                                                                </Form.Item>
+                                                            </Col>
+                                                            <Col xs={12} md={8}>
+                                                                <Form.Item
+                                                                    name={["humanity_mechanics_config", "rumor_drift_min_hop"]}
+                                                                    label="Hop tối thiểu tam sao thất bản (1..5)"
+                                                                >
+                                                                    <InputNumber min={1} max={5} step={1} style={{ width: "100%" }} />
+                                                                </Form.Item>
+                                                            </Col>
+                                                            <Col xs={12} md={8}>
+                                                                <Form.Item
+                                                                    name={["humanity_mechanics_config", "rumor_drift_intensity"]}
+                                                                    label="Cường độ tam sao thất bản (0..2.0)"
+                                                                >
+                                                                    <InputNumber min={0} max={2.0} step={0.1} style={{ width: "100%" }} />
+                                                                </Form.Item>
+                                                            </Col>
+                                                            <Col xs={12} md={8}>
+                                                                <Form.Item
+                                                                    name={["humanity_mechanics_config", "mundane_chat_affinity"]}
+                                                                    label="Tần suất trò chuyện đời thường (0..2.0)"
+                                                                >
+                                                                    <InputNumber min={0} max={2.0} step={0.1} style={{ width: "100%" }} />
+                                                                </Form.Item>
+                                                            </Col>
+                                                            <Col xs={12} md={8}>
+                                                                <Form.Item
+                                                                    name={["humanity_mechanics_config", "fractal_hot_stress_threshold"]}
+                                                                    label="Ngưỡng stress thu gọn 120s Fractal (0.4..0.95)"
+                                                                >
+                                                                    <InputNumber min={0.4} max={0.95} step={0.02} style={{ width: "100%" }} />
+                                                                </Form.Item>
+                                                            </Col>
+                                                            <Col xs={12} md={8}>
+                                                                <Form.Item
+                                                                    name={["humanity_mechanics_config", "enable_iss_l2"]}
+                                                                    label="Bật Tâm thế Ngày (ISS L2)"
+                                                                    valuePropName="checked"
+                                                                >
+                                                                    <Switch />
+                                                                </Form.Item>
+                                                            </Col>
+                                                            <Col xs={12} md={8}>
+                                                                <Form.Item
+                                                                    name={["humanity_mechanics_config", "enable_reflection"]}
+                                                                    label="Bật Suy ngẫm Phân tầng (Reflection)"
+                                                                    valuePropName="checked"
+                                                                >
+                                                                    <Switch />
+                                                                </Form.Item>
+                                                            </Col>
+                                                            <Col xs={12} md={8}>
+                                                                <Form.Item
+                                                                    name={["humanity_mechanics_config", "enable_epistemic_map"]}
+                                                                    label="Bật Bản đồ Tri thức (Epistemic Map)"
+                                                                    valuePropName="checked"
+                                                                >
+                                                                    <Switch />
+                                                                </Form.Item>
+                                                            </Col>
+                                                        </Row>
+                                                    ),
+                                                },
                                             ]}
                                         />
                                     </Col>
@@ -1277,6 +1457,105 @@ export default function UrbanSimConsolePage() {
                                 </Button>
                             </Form>
                         </Card>
+
+                        <Card
+                            size="small"
+                            title={
+                                <Space size={8}>
+                                    <ExperimentOutlined style={{ color: "#1d4ed8" }} />
+                                    <span>
+                                        Thiết kế Nhiều Bộ Dashboard Nghiên cứu (Wave H3.5 · {researchDashboards.length})
+                                    </span>
+                                </Space>
+                            }
+                            extra={
+                                <Button
+                                    type="primary"
+                                    ghost
+                                    size="small"
+                                    icon={<PlusOutlined />}
+                                    onClick={() => {
+                                        setEditingRd(null);
+                                        setRdEditorOpen(true);
+                                    }}
+                                >
+                                    Tạo Bộ Dashboard mới
+                                </Button>
+                            }
+                        >
+                            <Space direction="vertical" size="small" style={{ width: "100%" }}>
+                                <Text type="secondary" style={{ fontSize: 12 }}>
+                                    Mỗi Bộ Dashboard có tập đối tượng chọn riêng (đích danh persona, nhóm BQL/Cư dân, vai trò hoặc phòng ban) và tự động thu hoạch báo cáo sau khi Run kết thúc ở chế độ 0-Byte Read-Only.
+                                </Text>
+                                <Row gutter={[10, 10]}>
+                                    {researchDashboards.map((rd) => (
+                                        <Col xs={24} md={12} key={rd.id}>
+                                            <Card
+                                                size="small"
+                                                title={rd.name}
+                                                extra={
+                                                    <Space size={4}>
+                                                        <Button
+                                                            size="small"
+                                                            onClick={() => {
+                                                                setEditingRd(rd);
+                                                                setRdEditorOpen(true);
+                                                            }}
+                                                        >
+                                                            Chỉnh sửa
+                                                        </Button>
+                                                        <Popconfirm
+                                                            title="Xóa Bộ Dashboard này?"
+                                                            onConfirm={async () => {
+                                                                await urbanSimApi.deleteResearchDashboard(
+                                                                    selectedProject.id,
+                                                                    rd.id
+                                                                );
+                                                                void loadProjectDetails(selectedProject.id);
+                                                            }}
+                                                        >
+                                                            <Button size="small" danger icon={<DeleteOutlined />} />
+                                                        </Popconfirm>
+                                                    </Space>
+                                                }
+                                            >
+                                                <Space wrap size={4}>
+                                                    <Tag color={(rd.matched_count ?? 0) > 0 ? "blue" : "warning"}>
+                                                        Khớp {rd.matched_count ?? 0} đối tượng
+                                                    </Tag>
+                                                    <Tag>{rd.questions.length} câu hỏi</Tag>
+                                                    <Tag color={rd.auto_run_post_simulation ? "green" : "default"}>
+                                                        {rd.auto_run_post_simulation ? "Tự chạy cuối Run" : "Chạy thủ công"}
+                                                    </Tag>
+                                                </Space>
+                                                {rd.matched_preview_names && rd.matched_preview_names.length > 0 && (
+                                                    <div style={{ marginTop: 6, fontSize: 11, color: "#475569" }}>
+                                                        Đối tượng: {rd.matched_preview_names.join(", ")}
+                                                    </div>
+                                                )}
+                                            </Card>
+                                        </Col>
+                                    ))}
+                                </Row>
+                            </Space>
+                        </Card>
+
+                        <ResearchDashboardEditorModal
+                            open={rdEditorOpen}
+                            projectId={selectedProject.id}
+                            initialDashboard={editingRd}
+                            personas={personas.map((p) => ({
+                                agent_id: p.agent_id,
+                                full_name: p.full_name,
+                                role_code: p.role_code,
+                                role_title: p.role_title,
+                                department: p.department,
+                                group_type: p.group_type,
+                                software_access_enabled: p.software_access_enabled,
+                            }))}
+                            onClose={() => setRdEditorOpen(false)}
+                            onSaved={() => void loadProjectDetails(selectedProject.id)}
+                        />
 
                         <div ref={mapSectionRef}>
                             <UrbanZoneMap

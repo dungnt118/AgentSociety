@@ -40,6 +40,7 @@ import type { ColumnsType } from "antd/es/table";
 import React, { useCallback, useEffect, useState } from "react";
 import { useNavigate, useParams } from "react-router";
 import {
+    PopulationPriorPresetKey,
     PersonaProfileTraits,
     PersonaPsychConfig,
     PersonaSocialHouseholdConfig,
@@ -269,6 +270,11 @@ export default function PersonaMatrixPage() {
     const [sampleSeed, setSampleSeed] = useState<number>(42);
     const [sampleOverwriteManual, setSampleOverwriteManual] = useState(false);
     const [samplingPsych, setSamplingPsych] = useState(false);
+    const [priorModalOpen, setPriorModalOpen] = useState(false);
+    const [priorPreset, setPriorPreset] = useState<PopulationPriorPresetKey>("balanced_human");
+    const [priorSeed, setPriorSeed] = useState<number>(42);
+    const [priorRespectPinned, setPriorRespectPinned] = useState(true);
+    const [applyingPrior, setApplyingPrior] = useState(false);
     const [drawerPsych, setDrawerPsych] = useState<PersonaPsychConfig>(defaultPsychConfig());
     const [psychTouched, setPsychTouched] = useState(false);
     const [drawerHousehold, setDrawerHousehold] = useState<PersonaSocialHouseholdConfig>(defaultSocialHouseholdConfig());
@@ -544,6 +550,31 @@ export default function PersonaMatrixPage() {
         }
     };
 
+    const handleApplyPopulationPrior = async () => {
+        if (!projectId) return;
+        setApplyingPrior(true);
+        try {
+            const res = await urbanSimApi.applyPopulationPrior(projectId, {
+                preset: priorPreset,
+                seed: Number.isFinite(priorSeed) ? priorSeed : 42,
+                respect_pinned: priorRespectPinned,
+                also_save_project_prior: true,
+            });
+            message.success(
+                `Đã áp phân phối "${res.preset}" (seed ${res.seed}) cho ${res.updated_count} nhân vật` +
+                    (res.skipped_pinned_count > 0
+                        ? ` · Giữ nguyên ${res.skipped_pinned_count} nhân vật khóa tay (Pinned).`
+                        : ".")
+            );
+            setPriorModalOpen(false);
+            await reloadData();
+        } catch (err) {
+            message.error(err instanceof Error ? err.message : "Áp phân phối dân số thất bại");
+        } finally {
+            setApplyingPrior(false);
+        }
+    };
+
     const handleSyncAccountingPersona = async () => {
         if (!projectId) return;
         setSyncingAccounting(true);
@@ -760,6 +791,9 @@ export default function PersonaMatrixPage() {
                                 <Button icon={<ThunderboltOutlined />} onClick={() => setSampleModalOpen(true)}>
                                     Sinh tâm lý theo Seed
                                 </Button>
+                                <Button icon={<UserSwitchOutlined />} onClick={() => setPriorModalOpen(true)}>
+                                    Áp Phân phối Dân số (Seed)
+                                </Button>
                                 <Button type="primary" icon={<PlusOutlined />} onClick={() => openEditDrawer(null)}>
                                     Thêm Persona
                                 </Button>
@@ -945,7 +979,14 @@ export default function PersonaMatrixPage() {
                                         name="login_password"
                                         label="Mật khẩu (để trống nếu giữ nguyên mật khẩu cũ)"
                                     >
-                                        <Input.Password autoComplete="new-password" placeholder={editing?.has_password ? "•••••• (đã lưu)" : "Nhập mật khẩu"} />
+                                        <Input.Password
+                                            autoComplete="new-password"
+                                            placeholder={
+                                                editing?.has_password
+                                                    ? `${editing.password_masked || "••••••"} (đã lưu)`
+                                                    : "Nhập mật khẩu"
+                                            }
+                                        />
                                     </Form.Item>
                                     {editing?.has_password && (
                                         <Form.Item name="clear_password" valuePropName="checked" style={{ marginBottom: 0 }}>
@@ -1543,6 +1584,53 @@ export default function PersonaMatrixPage() {
                             onChange={(keepManual) => setSampleOverwriteManual(!keepManual)}
                         />
                     </div>
+                </Space>
+            </Modal>
+
+            <Modal
+                title="Áp Phân phối Dân số 5 Trục Kinh tế–Hành vi (Wave H3)"
+                open={priorModalOpen}
+                onCancel={() => setPriorModalOpen(false)}
+                onOk={() => void handleApplyPopulationPrior()}
+                confirmLoading={applyingPrior}
+                okText="Áp phân phối theo Seed"
+                cancelText="Hủy"
+            >
+                <Space direction="vertical" size="middle" style={{ width: "100%" }}>
+                    <Alert
+                        type="info"
+                        showIcon
+                        message="Gieo giá trị 5 trục tâm lý–hành vi cho toàn bộ nhân vật theo seed xác định, tôn trọng khóa tay Pinned."
+                    />
+                    <div>
+                        <Text strong>Bộ phân phối quần thể:</Text>
+                        <Select
+                            value={priorPreset}
+                            onChange={(v) => setPriorPreset(v)}
+                            style={{ width: "100%", marginTop: 6 }}
+                            options={[
+                                { value: "balanced_human", label: "Dân số cân bằng chuẩn (Balanced Human)" },
+                                { value: "high_trust_cooperative", label: "Cộng đồng hợp tác & tin cậy cao (High Trust)" },
+                                { value: "pragmatic_cautious", label: "Cộng đồng thực dụng & thận trọng (Pragmatic)" },
+                            ]}
+                        />
+                    </div>
+                    <div>
+                        <Text strong>Seed lấy mẫu:</Text>
+                        <InputNumber
+                            min={0}
+                            max={2147483647}
+                            value={priorSeed}
+                            onChange={(v) => setPriorSeed(typeof v === "number" ? v : 42)}
+                            style={{ width: "100%", marginTop: 6 }}
+                        />
+                    </div>
+                    <Checkbox
+                        checked={priorRespectPinned}
+                        onChange={(e) => setPriorRespectPinned(e.target.checked)}
+                    >
+                        Giữ nguyên các nhân vật đã bật Khóa tay (Pinned)
+                    </Checkbox>
                 </Space>
             </Modal>
         </div>

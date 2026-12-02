@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from agentsociety2.agent.base import AgentBase
+from agentsociety2.agent.humanity_config import render_behavioral_framing_block
 
 
 class TrustGameAgent(AgentBase):
@@ -306,30 +307,47 @@ Both roles aim to maximize cumulative coins while considering trust and reciproc
         """Update agent's history with current round summary"""
         self.history.append(round_summary)
 
+    def _behavioral_framing_block(self) -> str:
+        """Render optional Wave H3 human behavioral-economics decision framing."""
+        if not bool((self._config or {}).get("behavioral_framing_enabled", True)):
+            return ""
+        prof = self._profile if isinstance(self._profile, dict) else {}
+        iss = prof.get("identity_spec") if isinstance(prof.get("identity_spec"), dict) else {}
+        l0 = iss.get("l0") if isinstance(iss.get("l0"), dict) else {}
+        be = prof.get("behavioral_economics") or l0.get("behavioral_economics")
+        return render_behavioral_framing_block(be, language="en") if be else ""
+
     def _build_profile_string(self) -> str:
         """Build profile string with complete game rules matching baseline"""
         if isinstance(self._profile, dict):
             name = self._profile.get("name", f"Agent {self.id}")
         else:
             name = self._name
+        framing = self._behavioral_framing_block()
+        goal_line = (
+            "Goal: Balance personal reward, trust, fairness, and reciprocity naturally as this person."
+            if framing
+            else "Goal: Maximize cumulative coins."
+        )
 
         if self._role == "Trustor":
-            return (
+            base = (
                 f"You are {name}, Trustor in a {self.num_rounds}-round Trust Game.\n"
-                f"Goal: Maximize cumulative coins.\n"
+                f"{goal_line}\n"
                 f"Rules: Start with {self.initial_funds} coins/round.\n"
                 f"Send 0-{self.initial_funds} coins (×{self.multiplication_factor} for Trustee).\n"
                 f"Trustee returns some coins. Your payoff: {self.initial_funds} - sent + returned.\n"
                 "Consider past Trustee behavior."
             )
         else:
-            return (
+            base = (
                 f"You are {name}, Trustee in a {self.num_rounds}-round Trust Game.\n"
-                f"Goal: Maximize cumulative coins.\n"
+                f"{goal_line}\n"
                 f"Rules: Receive (sent amount)×{self.multiplication_factor} coins from Trustor.\n"
                 "Return 0-received coins. Your payoff: received - returned.\n"
                 "Consider past Trustor behavior."
             )
+        return f"{base}\n{framing}" if framing else base
 
     def _parse_round_history(self, env_result: Any, response: str) -> list:
         """Parse round history from environment response"""
@@ -446,12 +464,19 @@ Both roles aim to maximize cumulative coins while considering trust and reciproc
         history_str: str,
     ) -> str:
         """Build prompt for Trustor"""
+        framing = self._behavioral_framing_block()
+        goal_line = (
+            f"Decision mindset: Weigh interpersonal trust, social reciprocity, fairness, and payoff ({initial_funds} - sent + returned) naturally as this person."
+            if framing
+            else f"Your goal: Maximize total coins (payoff = {initial_funds} - sent + returned)"
+        )
         return (
             f"Round {round_num} of {num_rounds}\n"
             f"Current funds: {current_funds}\n"
             f"Send 0-{initial_funds} coins to Trustee (amount × {multiplication_factor} for them)\n"
-            f"Your goal: Maximize total coins (payoff = {initial_funds} - sent + returned)\n\n"
-            f"{history_str}\n\n"
+            f"{goal_line}\n"
+            + (f"{framing}\n" if framing else "")
+            + f"\n{history_str}\n\n"
             "Decision format:\n"
             "Amount: [0-10]\n"
             "Explanation: [brief strategic reason]"
@@ -467,12 +492,19 @@ Both roles aim to maximize cumulative coins while considering trust and reciproc
         history_str: str,
     ) -> str:
         """Build prompt for Trustee"""
+        framing = self._behavioral_framing_block()
+        goal_line = (
+            f"Decision mindset: Weigh reciprocity toward the Trustor, fairness, and payoff ({current_funds} - returned) naturally as this person."
+            if framing
+            else f"Your goal: Maximize total coins (payoff = {current_funds} - returned)"
+        )
         return (
             f"Round {round_num} of {num_rounds}\n"
             f"Received: {current_funds} coins (Trustor sent {current_funds / multiplication_factor})\n"
             f"Return 0-{current_funds} coins to Trustor\n"
-            f"Your goal: Maximize total coins (payoff = {current_funds} - returned)\n\n"
-            f"{history_str}\n\n"
+            f"{goal_line}\n"
+            + (f"{framing}\n" if framing else "")
+            + f"\n{history_str}\n\n"
             "Decision format:\n"
             f"Amount: [0-{current_funds}]\n"
             "Explanation: [brief strategic reason]"

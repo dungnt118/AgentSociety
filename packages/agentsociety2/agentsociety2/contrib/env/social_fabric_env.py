@@ -22,10 +22,97 @@ from agentsociety2.storage.workspace_state import atomic_write_text
 _STATE_REL = "state/ENV_STATE.json"
 _BLOCKED_LIFE_STATES = frozenset({"HOSPITALIZED", "INCAPACITATED"})
 
+_WARM_TONE_TOKENS = (
+    "cảm ơn",
+    "cám ơn",
+    "giúp",
+    "hỗ trợ",
+    "vui",
+    "ổn",
+    "tốt",
+    "chào",
+    "mời",
+    "cà phê",
+    "uống nước",
+    "nghỉ ngơi",
+    "yên tâm",
+    "chu đáo",
+    "nhiệt tình",
+    "rõ rồi",
+    "xong ngay",
+)
+_HARSH_OR_ANXIOUS_TOKENS = (
+    "bực",
+    "khó chịu",
+    "tức",
+    "chậm",
+    "quá tải",
+    "lỗi",
+    "hỏng",
+    "nguy",
+    "khẩn",
+    "vỡ",
+    "kẹt",
+    "phàn nàn",
+    "khiếu nại",
+    "mất nước",
+    "mất điện",
+    "cháy",
+    "ngập",
+    "không được",
+    "thất vọng",
+    "vô trách nhiệm",
+)
+_PROMISE_TOKENS = (
+    "sẽ ",
+    "hứa",
+    "lát nữa",
+    "chút nữa",
+    "tý nữa",
+    "ngày mai",
+    "để tôi",
+    "để em",
+    "để anh",
+    "để chị",
+    "xử lý ngay",
+    "kiểm tra ngay",
+    "gửi lại sau",
+)
+
 
 def _derive_seed_int(*parts: Any) -> int:
     digest = hashlib.sha256("|".join(str(p) for p in parts).encode("utf-8")).digest()
     return int.from_bytes(digest[:8], "big", signed=False)
+
+
+def _clamp(val: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, float(val)))
+
+
+def _analyze_social_tone(text: str, author_stress: float = 0.25) -> tuple[float, float, bool]:
+    """Ước lượng sắc thái xã hội (-1..+1), tín hiệu lo âu (0..1) và phát hiện lời hứa."""
+    low = f" {' '.join(str(text or '').lower().split())} "
+    warm_hits = sum(1 for tok in _WARM_TONE_TOKENS if tok in low)
+    harsh_hits = sum(1 for tok in _HARSH_OR_ANXIOUS_TOKENS if tok in low)
+    excl = min(3, low.count("!"))
+    valence = _clamp((warm_hits * 0.28) - (harsh_hits * 0.30) - (0.08 * excl if harsh_hits else 0.0), -1.0, 1.0)
+    anxiety_signal = _clamp(
+        harsh_hits * 0.24 + 0.12 * excl + max(0.0, float(author_stress) - 0.50) * 0.45,
+        0.0,
+        1.0,
+    )
+    has_promise = any(tok in low for tok in _PROMISE_TOKENS) and ("?" not in low or "sẽ " in low or "hứa" in low)
+    return round(valence, 3), round(anxiety_signal, 3), has_promise
+
+
+def _token_jaccard(a: str, b: str) -> float:
+    ta = {w.strip(".,!?:;\"'()[]{}") for w in str(a or "").lower().split() if w.strip()}
+    tb = {w.strip(".,!?:;\"'()[]{}") for w in str(b or "").lower().split() if w.strip()}
+    if not ta and not tb:
+        return 1.0
+    if not ta or not tb:
+        return 0.0
+    return len(ta & tb) / max(1, len(ta | tb))
 
 
 class SocialFabricEnv(EnvBase):
@@ -39,6 +126,7 @@ class SocialFabricEnv(EnvBase):
             "post_building_chat",
             "read_building_chat",
             "share_information_item",
+            "socialize_mundane",
         }
     )
 
@@ -76,10 +164,22 @@ class SocialFabricEnv(EnvBase):
         run_dir: str | None = None,
         run_seed: int = 42,
         social_cooldown_minutes: int = 30,
+        broken_promise_expiry_ticks: int = 3,
+        broken_promise_trust_penalty: float = 0.14,
+        rumor_drift_min_hop: int = 2,
+        rumor_drift_intensity: float = 1.0,
+        emotional_contagion_scale: float = 1.0,
+        mundane_chat_affinity: float = 1.0,
         **_: Any,
     ) -> None:
         super().__init__()
         self._social_cooldown_minutes = max(0, int(social_cooldown_minutes or 0))
+        self._broken_promise_expiry_ticks = max(1, min(12, int(broken_promise_expiry_ticks if broken_promise_expiry_ticks is not None else 3)))
+        self._broken_promise_trust_penalty = max(0.0, min(0.5, float(broken_promise_trust_penalty if broken_promise_trust_penalty is not None else 0.14)))
+        self._rumor_drift_min_hop = max(1, min(5, int(rumor_drift_min_hop if rumor_drift_min_hop is not None else 2)))
+        self._rumor_drift_intensity = max(0.0, min(2.0, float(rumor_drift_intensity if rumor_drift_intensity is not None else 1.0)))
+        self._emotional_contagion_scale = max(0.0, min(2.5, float(emotional_contagion_scale if emotional_contagion_scale is not None else 1.0)))
+        self._mundane_chat_affinity = max(0.0, min(2.0, float(mundane_chat_affinity if mundane_chat_affinity is not None else 1.0)))
         self._personas: dict[int, dict[str, Any]] = {
             int(p["agent_id"]): dict(p)
             for p in (personas or [])
@@ -120,6 +220,11 @@ class SocialFabricEnv(EnvBase):
         self._info_items: dict[str, dict[str, Any]] = {}
         self._agent_locations_override: dict[int, dict[str, Any]] = {}
         self._pair_last_contact: dict[str, dict[str, Any]] = {}
+        self._pending_social_commitments: list[dict[str, Any]] = []
+        self._step_contagion_buffer: dict[int, dict[str, Any]] = {}
+        self._emotional_contagion_count: int = 0
+        self._rumor_drift_count: int = 0
+        self._mundane_chats_count: int = 0
 
         self._build_initial_graph_and_groups()
 
@@ -179,14 +284,257 @@ class SocialFabricEnv(EnvBase):
             "dm_seq": int(dm_seq),
         }
 
+    def _default_edge_trust(self, src: int, relation: str, strength: float) -> float:
+        base_map = {
+            "household": 0.88,
+            "friend": 0.72,
+            "colleague": 0.68,
+            "neighbor": 0.56,
+            "acquaintance": 0.45,
+        }
+        base = base_map.get(str(relation or "").lower(), max(0.35, min(0.85, float(strength))))
+        psych = self._psych.get(int(src)) or {}
+        agree = float((psych.get("big_five") or {}).get("agreeableness", 0.55) or 0.55)
+        trust_base = psych.get("trust_baseline")
+        adj = ((float(trust_base) - 0.5) * 0.16) if trust_base is not None else ((agree - 0.5) * 0.12)
+        return round(_clamp(base + adj, 0.10, 0.98), 3)
+
+    def _ensure_edge_fields(self, src: int, rel: dict[str, Any]) -> dict[str, Any]:
+        relation = str(rel.get("relation") or "acquaintance")
+        strength = float(rel.get("strength") or 0.5)
+        if rel.get("trust_score") is None:
+            rel["trust_score"] = self._default_edge_trust(src, relation, strength)
+        if rel.get("emotional_warmth") is None:
+            rel["emotional_warmth"] = round(_clamp((float(rel["trust_score"]) - 0.45) * 0.9, -0.6, 0.85), 3)
+        rel.setdefault("interaction_count", 0)
+        rel.setdefault("broken_promise_count", 0)
+        rel.setdefault("last_interaction_tick", 0)
+        rel.setdefault("last_sentiment", "neutral")
+        return rel
+
+    def _find_or_create_edge(self, src: int, dst: int, relation: str = "acquaintance") -> dict[str, Any] | None:
+        if src == dst or int(dst) not in self._personas:
+            return None
+        cur = self._relationships[int(src)]
+        for existing in cur:
+            if int(existing["target_agent_id"]) == int(dst):
+                return self._ensure_edge_fields(int(src), existing)
+        edge = {
+            "target_agent_id": int(dst),
+            "relation": relation,
+            "strength": 0.45,
+        }
+        self._ensure_edge_fields(int(src), edge)
+        cur.append(edge)
+        return edge
+
+    def _update_relationship_edge(
+        self,
+        observer_id: int,
+        peer_id: int,
+        *,
+        trust_delta: float,
+        warmth_delta: float,
+        sentiment: str | None = None,
+        broken_promise_inc: int = 0,
+        reason: str = "",
+    ) -> dict[str, Any] | None:
+        edge = self._find_or_create_edge(observer_id, peer_id)
+        if edge is None:
+            return None
+        old_trust = float(edge["trust_score"])
+        edge["trust_score"] = round(_clamp(old_trust + trust_delta, 0.05, 1.0), 3)
+        edge["emotional_warmth"] = round(
+            _clamp(float(edge["emotional_warmth"]) + warmth_delta, -1.0, 1.0), 3
+        )
+        edge["interaction_count"] = int(edge.get("interaction_count") or 0) + 1
+        edge["last_interaction_tick"] = int(self._step_idx)
+        edge["broken_promise_count"] = int(edge.get("broken_promise_count") or 0) + int(broken_promise_inc)
+        if sentiment:
+            edge["last_sentiment"] = sentiment
+        # Đồng bộ strength để các phần đọc strength cũ cũng phản ánh sự ấm/lạnh thật
+        edge["strength"] = round(_clamp(0.4 * float(edge["strength"]) + 0.6 * float(edge["trust_score"]), 0.08, 1.0), 2)
+        if abs(edge["trust_score"] - old_trust) >= 0.025:
+            pname, _ = self._persona_label(peer_id)
+            self._emit_social_event(
+                aid=observer_id,
+                action="broken_promise_trust_decay" if broken_promise_inc > 0 else "relationship_trust_shift",
+                summary=(
+                    f"Niềm tin với {pname} (#{peer_id}) đổi {old_trust:.2f} -> {edge['trust_score']:.2f}"
+                    + (f" ({reason})" if reason else "")
+                ),
+                details={
+                    "peer_agent_id": int(peer_id),
+                    "trust_before": old_trust,
+                    "trust_after": edge["trust_score"],
+                    "emotional_warmth": edge["emotional_warmth"],
+                    "broken_promise_count": edge["broken_promise_count"],
+                    "last_sentiment": edge["last_sentiment"],
+                    "reason": reason,
+                },
+            )
+        return edge
+
+    def _buffer_contagion(
+        self,
+        aid: int,
+        *,
+        stress_delta: float,
+        mood_delta: float,
+        reason: str,
+        source_agent_id: int | None = None,
+    ) -> None:
+        if self._emotional_contagion_scale <= 0.0:
+            return
+        stress_delta = round(float(stress_delta) * self._emotional_contagion_scale, 4)
+        mood_delta = round(float(mood_delta) * self._emotional_contagion_scale, 4)
+        if abs(stress_delta) < 0.005 and abs(mood_delta) < 0.005:
+            return
+        buf = self._step_contagion_buffer.setdefault(
+            int(aid), {"stress_delta": 0.0, "mood_delta": 0.0, "reasons": [], "sources": []}
+        )
+        buf["stress_delta"] = round(_clamp(float(buf["stress_delta"]) + stress_delta, -0.18, 0.25), 4)
+        buf["mood_delta"] = round(_clamp(float(buf["mood_delta"]) + mood_delta, -0.22, 0.20), 4)
+        if reason and reason not in buf["reasons"] and len(buf["reasons"]) < 3:
+            buf["reasons"].append(reason)
+        if source_agent_id is not None and int(source_agent_id) not in buf["sources"]:
+            buf["sources"].append(int(source_agent_id))
+        self._emotional_contagion_count += 1
+        self._emit_social_event(
+            aid=int(aid),
+            action="emotional_contagion",
+            summary=f"Lây lan cảm xúc ({reason}): stress {stress_delta:+.2f}, mood {mood_delta:+.2f}",
+            details={
+                "source_agent_id": source_agent_id,
+                "stress_delta": round(stress_delta, 4),
+                "mood_delta": round(mood_delta, 4),
+                "reason": reason,
+            },
+        )
+
+    def _apply_perspective_rumor_drift(
+        self,
+        *,
+        actor_id: int,
+        parent_item: dict[str, Any],
+        source_channel: str,
+    ) -> tuple[str, list[str], float]:
+        """Biến tấu tin đồn tự nhiên khi truyền qua >= 2 bước (hop >= 2) theo tính cách & căng thẳng."""
+        orig_text = str(parent_item.get("original_content") or parent_item.get("content") or "").strip()
+        cur_text = str(parent_item.get("content") or orig_text).strip()
+        hop = int(parent_item.get("hop_count") or 0) + 1
+        if hop < self._rumor_drift_min_hop or self._rumor_drift_intensity <= 0.0 or not cur_text:
+            return cur_text, [], round(1.0 - _token_jaccard(orig_text, cur_text), 3)
+
+        psych = self._psych.get(int(actor_id)) or {}
+        bf = psych.get("big_five") if isinstance(psych.get("big_five"), dict) else {}
+        neuro = float(bf.get("neuroticism", 0.5) or 0.5)
+        consc = float(bf.get("conscientiousness", 0.55) or 0.55)
+        agree = float(bf.get("agreeableness", 0.55) or 0.55)
+        _, stress = self._read_agent_life_and_stress(int(actor_id))
+
+        root_id = str(parent_item.get("root_item_id") or parent_item.get("item_id") or "")
+        rng = random.Random(_derive_seed_int(self._run_seed, "rumor_drift", root_id, hop, int(actor_id)))
+        markers: list[str] = list(parent_item.get("drift_markers") or [])
+        drifted = cur_text
+        inten = self._rumor_drift_intensity
+
+        # Căng thẳng hoặc nhạy cảm cao -> phóng đại mức độ lo âu khi kể lại
+        if (neuro >= 0.62 or stress >= 0.60) and rng.random() < min(1.0, 0.78 * inten):
+            markers.append("alarmist_amplification")
+            drifted = f"Nghe đâu tình hình hơi căng: {drifted.rstrip('.')} — thấy mọi người bảo nên để ý gấp kẻo kéo dài."
+        # Thiếu tỉ mỉ -> rơi bớt chi tiết cuối câu / số liệu chính xác
+        elif consc < 0.52 and len(drifted) > 45 and rng.random() < min(1.0, 0.72 * inten):
+            markers.append("detail_erosion")
+            clauses = [c.strip() for c in drifted.split(",") if c.strip()]
+            if len(clauses) >= 2:
+                drifted = ", ".join(clauses[:-1]) + " (chi tiết cụ thể hình như đang cập nhật thêm)."
+            else:
+                drifted = drifted[: max(32, int(len(drifted) * 0.72))].rstrip() + "... (nghe kể lại sơ qua vậy)."
+        # Dễ mến & bình tĩnh -> làm dịu giọng đồn đoán
+        elif agree >= 0.60 and stress < 0.55 and rng.random() < min(1.0, 0.65 * inten):
+            markers.append("reassuring_softening")
+            drifted = f"Mình mới nghe truyền tai lại rằng {drifted[0].lower() + drifted[1:] if len(drifted) > 1 else drifted} Nhưng chắc cũng chưa nghiêm trọng quá đâu."
+        elif inten >= 0.4 or rng.random() < inten:
+            markers.append("relay_paraphrase")
+            drifted = f"Theo tin mới chuyền lại qua {source_channel}: {drifted}"
+        else:
+            return cur_text, markers, round(1.0 - _token_jaccard(orig_text, cur_text), 3)
+
+        drift_score = round(1.0 - _token_jaccard(orig_text, drifted), 3)
+        self._rumor_drift_count += 1
+        self._emit_social_event(
+            aid=int(actor_id),
+            action="rumor_perspective_drift",
+            summary=f"[{root_id} · Hop {hop}] Tin truyền miệng biến đổi (drift={drift_score:.2f}, {', '.join(markers[-2:])})",
+            details={
+                "root_item_id": root_id,
+                "parent_item_id": parent_item.get("item_id"),
+                "hop_count": hop,
+                "drift_score": drift_score,
+                "drift_markers": markers,
+                "original_content": orig_text[:180],
+                "drifted_content": drifted[:220],
+            },
+        )
+        return drifted, markers, drift_score
+
+    def _mundane_social_opportunities(self, aid: int) -> list[dict[str, Any]]:
+        """Đề xuất cơ hội trò chuyện đời thường dựa trên vị trí đồng khu vực & mức độ thân quen."""
+        if self._mundane_chat_affinity <= 0.0:
+            return []
+        cur_t = getattr(self, "t", None)
+        hour = cur_t.hour if isinstance(cur_t, datetime) else 10
+        if hour >= 22 or hour < 6:
+            return []
+        locs = self._get_agent_locations()
+        my_zone = str((locs.get(aid) or {}).get("zone_key") or "")
+        rels = [self._ensure_edge_fields(aid, r) for r in self._relationships.get(aid, [])]
+        rel_by_id = {int(r["target_agent_id"]): r for r in rels}
+        min_trust = 0.60 if self._mundane_chat_affinity < 0.6 else (0.35 if self._mundane_chat_affinity >= 1.3 else 0.45)
+        opps: list[dict[str, Any]] = []
+        for pid, ploc in sorted(locs.items()):
+            if pid == aid:
+                continue
+            pls, _ = self._read_agent_life_and_stress(pid)
+            if pls in _BLOCKED_LIFE_STATES:
+                continue
+            if str(ploc.get("zone_key") or "") != my_zone:
+                continue
+            r = rel_by_id.get(pid)
+            trust = float(r["trust_score"]) if r else 0.5
+            if trust >= min_trust:
+                pname, prole = self._persona_label(pid)
+                cue = (
+                    "nghỉ giải lao trưa"
+                    if 11 <= hour <= 13
+                    else ("hỏi thăm đầu ca / cà phê sáng" if hour < 10 else "trao đổi ngắn giữa ca")
+                )
+                opps.append(
+                    {
+                        "peer_agent_id": pid,
+                        "peer_name": pname,
+                        "peer_role": prole,
+                        "zone_key": my_zone,
+                        "trust_score": trust,
+                        "suggested_moment": cue,
+                    }
+                )
+        opps.sort(key=lambda x: -float(x["trust_score"]))
+        return opps[:3]
+
     def _build_pre_chat_recall(self, aid: int, peer_ids: list[int]) -> list[dict[str, Any]]:
         rel_map = {
-            int(r["target_agent_id"]): r
+            int(r["target_agent_id"]): self._ensure_edge_fields(aid, r)
             for r in self._relationships.get(aid, [])
             if r.get("target_agent_id") is not None
         }
+        ordered_peers = sorted(
+            peer_ids,
+            key=lambda pid: -float((rel_map.get(int(pid)) or {}).get("trust_score", 0.45)),
+        )
         recalls: list[dict[str, Any]] = []
-        for pid in peer_ids[:5]:
+        for pid in ordered_peers[:5]:
             pname, prole = self._persona_label(pid)
             rel = rel_map.get(int(pid))
             history_msgs: list[dict[str, Any]] = []
@@ -208,6 +556,10 @@ class SocialFabricEnv(EnvBase):
                     "peer_role": prole,
                     "relation": str(rel.get("relation")) if rel else "acquaintance",
                     "strength": float(rel.get("strength")) if rel else 0.5,
+                    "trust_score": float(rel.get("trust_score")) if rel else 0.45,
+                    "emotional_warmth": float(rel.get("emotional_warmth")) if rel else 0.0,
+                    "broken_promise_count": int(rel.get("broken_promise_count") or 0) if rel else 0,
+                    "last_sentiment": str(rel.get("last_sentiment") or "neutral") if rel else "neutral",
                     "recent_exchanges": history_msgs[-2:],
                 }
             )
@@ -225,14 +577,15 @@ class SocialFabricEnv(EnvBase):
         cur = self._relationships[src]
         for existing in cur:
             if int(existing["target_agent_id"]) == dst and existing["relation"] == relation:
+                self._ensure_edge_fields(src, existing)
                 return
-        cur.append(
-            {
-                "target_agent_id": int(dst),
-                "relation": relation,
-                "strength": round(max(0.1, min(1.0, float(strength))), 2),
-            }
-        )
+        edge = {
+            "target_agent_id": int(dst),
+            "relation": relation,
+            "strength": round(max(0.1, min(1.0, float(strength))), 2),
+        }
+        self._ensure_edge_fields(src, edge)
+        cur.append(edge)
 
     def _build_initial_graph_and_groups(self) -> None:
         by_zone: dict[str, list[int]] = defaultdict(list)
@@ -422,15 +775,29 @@ class SocialFabricEnv(EnvBase):
         if clean_parent and clean_parent in self._info_items:
             parent = self._info_items[clean_parent]
             root_id = str(parent.get("root_item_id") or clean_parent)
+            orig_content = str(parent.get("original_content") or parent.get("content") or "")
             origin_id = int(parent["origin_agent_id"])
             hop = int(parent["hop_count"]) + 1
-            cred = round(max(0.25, float(parent["credibility"]) * (0.94 if source_channel != "building_chat" else 0.96)), 3)
+            cred = round(max(0.20, float(parent["credibility"]) * (0.91 if source_channel != "building_chat" else 0.94)), 3)
             fresh = float(parent["freshness"])
             chain = list(parent.get("provenance_chain") or []) + [
                 {"agent_id": int(actor_id), "channel": source_channel, "tick": self._step_idx}
             ]
             resolved_topic = topic.strip() or str(parent.get("topic") or "Thông tin khu đô thị")
-            resolved_content = content.strip() or str(parent.get("content") or "")
+            explicit_new = content.strip()
+            parent_text = str(parent.get("content") or "")
+            if hop >= 2 and (not explicit_new or explicit_new == parent_text):
+                resolved_content, drift_markers, drift_score = self._apply_perspective_rumor_drift(
+                    actor_id=int(actor_id),
+                    parent_item=parent,
+                    source_channel=source_channel,
+                )
+            else:
+                resolved_content = explicit_new or parent_text
+                drift_markers = list(parent.get("drift_markers") or [])
+                drift_score = round(1.0 - _token_jaccard(orig_content, resolved_content), 3)
+                if drift_score > 0.12 and "paraphrased_by_actor" not in drift_markers:
+                    drift_markers.append("paraphrased_by_actor")
             resolved_urgency = float(parent.get("urgency") or urgency)
         else:
             origin_id = int(actor_id)
@@ -441,6 +808,9 @@ class SocialFabricEnv(EnvBase):
             chain = [{"agent_id": int(actor_id), "channel": source_channel, "tick": self._step_idx}]
             resolved_topic = topic.strip() or "Tin tức nội khu"
             resolved_content = content.strip()
+            orig_content = resolved_content
+            drift_markers = []
+            drift_score = 0.0
             resolved_urgency = float(urgency)
 
         item_id = f"INFO-{self._next_item_seq:04d}"
@@ -455,7 +825,10 @@ class SocialFabricEnv(EnvBase):
             "parent_item_id": clean_parent or None,
             "source_channel": source_channel,
             "topic": resolved_topic,
+            "original_content": orig_content,
             "content": resolved_content,
+            "drift_score": drift_score,
+            "drift_markers": drift_markers,
             "credibility": cred,
             "freshness": round(fresh, 3),
             "urgency": round(resolved_urgency, 3),
@@ -594,10 +967,30 @@ class SocialFabricEnv(EnvBase):
         if mark_read:
             for row in top5:
                 it_id = str(row.get("item_id") or "")
+                author_id = int(row.get("author_id") or 0)
                 if it_id in self._info_items:
                     self._mark_agent_informed(
-                        self._info_items[it_id], aid, "building_chat", int(row["author_id"])
+                        self._info_items[it_id], aid, "building_chat", author_id
                     )
+                if author_id and author_id != aid:
+                    _, author_stress = self._read_agent_life_and_stress(author_id)
+                    val, anx, _ = _analyze_social_tone(str(row.get("content") or ""), author_stress)
+                    if anx >= 0.35 or val <= -0.20:
+                        self._buffer_contagion(
+                            aid,
+                            stress_delta=round(min(0.08, 0.04 + 0.05 * anx), 4),
+                            mood_delta=round(-min(0.08, 0.04 + 0.04 * anx), 4),
+                            reason="căng thẳng từ nhóm chat tòa nhà",
+                            source_agent_id=author_id,
+                        )
+                    elif val >= 0.28:
+                        self._buffer_contagion(
+                            aid,
+                            stress_delta=-0.03,
+                            mood_delta=0.04,
+                            reason="không khí tích cực trên nhóm chat",
+                            source_agent_id=author_id,
+                        )
             for gid, mx in max_seq_by_gid.items():
                 cursors[gid] = max(cursors.get(gid, 0), mx)
 
@@ -628,6 +1021,10 @@ class SocialFabricEnv(EnvBase):
             for it in self._info_items.values()
             if str(aid) in (it.get("known_by") or {})
         ][-8:]
+        sorted_rels = sorted(
+            [self._ensure_edge_fields(aid, r) for r in self._relationships.get(aid, [])],
+            key=lambda r: -float(r.get("trust_score") or 0.5),
+        )
         return {
             "ok": True,
             "agent_id": aid,
@@ -635,14 +1032,124 @@ class SocialFabricEnv(EnvBase):
             "digest_top_5": digest_top5,
             "remaining_unread_count": remaining,
             "direct_messages_recent": recent_dms,
-            "relationships_count": len(self._relationships.get(aid, [])),
+            "relationships_count": len(sorted_rels),
             "relationships_preview": self._build_pre_chat_recall(
                 aid,
-                [int(r["target_agent_id"]) for r in self._relationships.get(aid, [])[:5]],
+                [int(r["target_agent_id"]) for r in sorted_rels[:5]],
             ),
+            "mundane_social_opportunities": self._mundane_social_opportunities(aid),
             "known_items_count": len(known_items),
             "known_items_recent": known_items,
         }
+
+    def _record_social_interaction_effects(
+        self,
+        sender_id: int,
+        recipient_ids: list[int],
+        content: str,
+        channel: str,
+    ) -> None:
+        """Cập nhật niềm tin/ấm áp, lời hứa đang mở và lây lan cảm xúc cho người nhận."""
+        _, sender_stress = self._read_agent_life_and_stress(sender_id)
+        valence, anxiety, has_promise = _analyze_social_tone(content, sender_stress)
+        sname, _ = self._persona_label(sender_id)
+
+        # Kiểm tra xem tin nhắn này có hoàn tất lời hứa trước đó từ sender_id tới recipient nào không
+        if self._pending_social_commitments:
+            still_pending: list[dict[str, Any]] = []
+            for cm in self._pending_social_commitments:
+                if (
+                    cm.get("status") == "open"
+                    and int(cm.get("promiser_id") or -1) == int(sender_id)
+                    and int(cm.get("recipient_id") or -1) in recipient_ids
+                ):
+                    rid_match = int(cm["recipient_id"])
+                    self._update_relationship_edge(
+                        rid_match,
+                        sender_id,
+                        trust_delta=0.07,
+                        warmth_delta=0.10,
+                        sentiment="warm",
+                        reason="giữ lời hứa trao đổi lại",
+                    )
+                    self._emit_social_event(
+                        aid=sender_id,
+                        action="social_promise_fulfilled",
+                        summary=f"{sname} phản hồi lại theo đúng lời hứa với #{rid_match}",
+                        details={"recipient_id": rid_match, "promised_tick": cm.get("promised_tick")},
+                    )
+                else:
+                    still_pending.append(cm)
+            self._pending_social_commitments = still_pending
+
+        for rid in recipient_ids:
+            # Phát hiện hội thoại 2 chiều
+            rev_rec = self._pair_last_contact.get(self._pair_key(rid, sender_id))
+            is_reciprocal = bool(
+                rev_rec and int(self._step_idx) - int(rev_rec.get("step_idx") or 0) <= 3
+            )
+            if valence <= -0.18:
+                trust_d = -0.08
+                warmth_d = -0.14
+                sent = "tense"
+                rsn = "trao đổi căng thẳng"
+            elif valence >= 0.15 or is_reciprocal:
+                trust_d = 0.05 if is_reciprocal else 0.035
+                warmth_d = 0.09 if is_reciprocal else 0.06
+                sent = "warm"
+                rsn = "tương tác 2 chiều hợp tác" if is_reciprocal else "trao đổi thiện chí"
+            else:
+                trust_d = 0.015
+                warmth_d = 0.02
+                sent = "neutral"
+                rsn = f"tương tác qua {channel}"
+
+            self._update_relationship_edge(
+                rid,
+                sender_id,
+                trust_delta=trust_d,
+                warmth_delta=warmth_d,
+                sentiment=sent,
+                reason=rsn,
+            )
+            self._update_relationship_edge(
+                sender_id,
+                rid,
+                trust_delta=round(trust_d * 0.7, 3),
+                warmth_delta=round(warmth_d * 0.7, 3),
+                sentiment=sent,
+                reason=rsn,
+            )
+
+            # Lây lan cảm xúc cho người nhận
+            if anxiety >= 0.35 or valence <= -0.20:
+                self._buffer_contagion(
+                    rid,
+                    stress_delta=round(min(0.11, 0.04 + 0.07 * anxiety), 4),
+                    mood_delta=round(-min(0.10, 0.04 + 0.06 * anxiety), 4),
+                    reason=f"nhận tin lo âu/gay gắt từ {sname}",
+                    source_agent_id=sender_id,
+                )
+            elif valence >= 0.25:
+                self._buffer_contagion(
+                    rid,
+                    stress_delta=-0.035,
+                    mood_delta=0.05,
+                    reason=f"nhận tin nhắn thân thiện từ {sname}",
+                    source_agent_id=sender_id,
+                )
+
+            if has_promise:
+                self._pending_social_commitments.append(
+                    {
+                        "promiser_id": int(sender_id),
+                        "recipient_id": int(rid),
+                        "promised_tick": int(self._step_idx),
+                        "due_tick": int(self._step_idx) + self._broken_promise_expiry_ticks,
+                        "snippet": str(content or "")[:120],
+                        "status": "open",
+                    }
+                )
 
     @tool(readonly=False)
     async def talk_to_nearby(
@@ -717,6 +1224,7 @@ class SocialFabricEnv(EnvBase):
             self._next_dm_seq += 1
             self._record_pair_contact(aid, rid, dm_seq)
 
+        self._record_social_interaction_effects(aid, eligible_ids, item["content"], "co_located")
         self._emit_social_event(
             aid=aid,
             action="talk_to_nearby",
@@ -784,6 +1292,7 @@ class SocialFabricEnv(EnvBase):
             }
         )
         self._record_pair_contact(aid, rid, dm_id)
+        self._record_social_interaction_effects(aid, [rid], item["content"], "direct_contact")
         self._emit_social_event(
             aid=aid,
             action="message_contact",
@@ -932,6 +1441,104 @@ class SocialFabricEnv(EnvBase):
                 parent_item_id=item["item_id"],
             )
         return {"ok": False, "code": "INVALID_CHANNEL", "error": f"Kênh '{channel}' không hợp lệ."}
+
+    @tool(readonly=False)
+    async def socialize_mundane(
+        self,
+        agent_id: int,
+        content: str,
+        target_agent_id: int = 0,
+        group_id: str = "",
+    ) -> dict[str, Any]:
+        """Trò chuyện đời thường (hỏi thăm, rủ cà phê, nghỉ ngơi ngắn) để làm ấm quan hệ và giải tỏa stress."""
+        aid = effective_caller_agent_id(agent_id)
+        blocked = self._check_life_gate_error(aid, "socialize_mundane")
+        if blocked is not None:
+            return blocked
+        clean_content = str(content or "").strip() or "Hỏi thăm ngắn giữa ca làm việc, mọi người ổn chứ?"
+        self._mundane_chats_count += 1
+        recipients: list[int] = []
+
+        if int(target_agent_id or 0) > 0 and int(target_agent_id) in self._personas and int(target_agent_id) != aid:
+            rid = int(target_agent_id)
+            recipients.append(rid)
+            dm_id = self._next_dm_seq
+            self._next_dm_seq += 1
+            self._direct_messages[rid].append(
+                {
+                    "dm_id": dm_id,
+                    "channel": "mundane_social",
+                    "sender_id": aid,
+                    "recipient_id": rid,
+                    "content": clean_content,
+                    "tick": self._step_idx,
+                }
+            )
+            self._record_pair_contact(aid, rid, dm_id)
+        elif str(group_id or "").strip() and str(group_id).strip() in self._groups:
+            gid = str(group_id).strip()
+            pseq = self._next_post_seq
+            self._next_post_seq += 1
+            aname, _ = self._persona_label(aid)
+            self._group_posts[gid].append(
+                {
+                    "post_seq": pseq,
+                    "group_id": gid,
+                    "zone_key": self._groups[gid].get("zone_key"),
+                    "author_id": aid,
+                    "author_name": aname,
+                    "topic": "Chuyện đời thường",
+                    "content": clean_content,
+                    "credibility": 0.9,
+                    "freshness": 1.0,
+                    "urgency": 0.15,
+                    "created_tick": self._step_idx,
+                }
+            )
+        else:
+            opps = self._mundane_social_opportunities(aid)
+            for op in opps[:2]:
+                rid = int(op["peer_agent_id"])
+                recipients.append(rid)
+                dm_id = self._next_dm_seq
+                self._next_dm_seq += 1
+                self._direct_messages[rid].append(
+                    {
+                        "dm_id": dm_id,
+                        "channel": "mundane_social",
+                        "sender_id": aid,
+                        "recipient_id": rid,
+                        "content": clean_content,
+                        "tick": self._step_idx,
+                    }
+                )
+                self._record_pair_contact(aid, rid, dm_id)
+
+        for rid in recipients:
+            self._update_relationship_edge(
+                rid, aid, trust_delta=0.03, warmth_delta=0.08, sentiment="warm", reason="trò chuyện đời thường"
+            )
+            self._update_relationship_edge(
+                aid, rid, trust_delta=0.03, warmth_delta=0.08, sentiment="warm", reason="trò chuyện đời thường"
+            )
+            self._buffer_contagion(
+                rid, stress_delta=-0.04, mood_delta=0.05, reason="chuyện trò giải tỏa cùng đồng nghiệp", source_agent_id=aid
+            )
+        self._buffer_contagion(
+            aid, stress_delta=-0.05, mood_delta=0.06, reason="giải tỏa stress nhờ giao lưu đời thường", source_agent_id=aid
+        )
+        self._emit_social_event(
+            aid=aid,
+            action="socialize_mundane",
+            summary=f"Trò chuyện đời thường với {len(recipients) or 'nhóm'} người: {clean_content[:110]}",
+            details={"recipients": recipients, "group_id": group_id, "channel": "mundane_social"},
+        )
+        return {
+            "ok": True,
+            "channel": "mundane_social",
+            "recipients": recipients,
+            "warmed_relationships": len(recipients),
+        }
 
     async def step(self, tick: int, t: datetime) -> None:
         self.t = t
@@ -1190,6 +1797,47 @@ class SocialFabricEnv(EnvBase):
                 if rng.random() <= read_prob * max(0.5, 1.0 - 0.3 * stress):
                     self._build_unread_digest(aid, mark_read=True)
 
+        # 2b. Đánh giá lời hứa xã hội quá hạn (>= broken_promise_expiry_ticks chưa hồi âm) -> suy giảm niềm tin (broken_promise_trust_decay)
+        if self._pending_social_commitments:
+            updated_cms: list[dict[str, Any]] = []
+            for cm in self._pending_social_commitments:
+                if cm.get("status") == "open" and int(self._step_idx) >= int(cm.get("due_tick") or (self._step_idx + self._broken_promise_expiry_ticks)):
+                    promiser_id = int(cm.get("promiser_id") or 0)
+                    recipient_id = int(cm.get("recipient_id") or 0)
+                    if promiser_id and recipient_id:
+                        self._update_relationship_edge(
+                            recipient_id,
+                            promiser_id,
+                            trust_delta=-float(self._broken_promise_trust_penalty),
+                            warmth_delta=-round(min(0.4, float(self._broken_promise_trust_penalty) * 1.25), 3),
+                            sentiment="resentful",
+                            broken_promise_inc=1,
+                            reason="không phản hồi sau khi đã hứa",
+                        )
+                    cm = {**cm, "status": "broken", "broken_tick": int(self._step_idx)}
+                updated_cms.append(cm)
+            self._pending_social_commitments = updated_cms[-60:]
+
+        # 2c. Ghi social_contagion_feedback.json cho HumanStateEnv tiêu thụ ở bước tiếp theo
+        if rdir is not None and self._step_contagion_buffer:
+            for cid, cpayload in list(self._step_contagion_buffer.items()):
+                ag_state_dir = rdir / "agents" / f"agent_{int(cid):04d}" / "state"
+                if (rdir / "agents" / f"agent_{int(cid):04d}").is_dir():
+                    ag_state_dir.mkdir(parents=True, exist_ok=True)
+                    fb_out = {
+                        "step_count": int(self._step_idx),
+                        "sim_time": t.isoformat() if isinstance(t, datetime) else str(t),
+                        "stress_delta": float(cpayload.get("stress_delta") or 0.0),
+                        "mood_delta": float(cpayload.get("mood_delta") or 0.0),
+                        "reasons": list(cpayload.get("reasons") or []),
+                        "sources": list(cpayload.get("sources") or []),
+                    }
+                    atomic_write_text(
+                        ag_state_dir / "social_contagion_feedback.json",
+                        json.dumps(fb_out, ensure_ascii=False, indent=2),
+                    )
+            self._step_contagion_buffer.clear()
+
         # 3. Record agent & env state telemetry
         records: list[dict[str, Any]] = []
         for aid in sorted(self._personas):
@@ -1215,6 +1863,8 @@ class SocialFabricEnv(EnvBase):
             total_group_posts=total_posts,
             total_direct_social_messages=total_dms,
         )
+        if self._workspace_root is not None:
+            await self.to_workspace()
 
     async def to_workspace(self, workspace_path=None) -> None:
         if workspace_path is not None:
@@ -1224,6 +1874,12 @@ class SocialFabricEnv(EnvBase):
         payload = {
             "step_idx": int(self._step_idx),
             "run_seed": int(self._run_seed),
+            "broken_promise_expiry_ticks": int(self._broken_promise_expiry_ticks),
+            "broken_promise_trust_penalty": float(self._broken_promise_trust_penalty),
+            "rumor_drift_min_hop": int(self._rumor_drift_min_hop),
+            "rumor_drift_intensity": float(self._rumor_drift_intensity),
+            "emotional_contagion_scale": float(self._emotional_contagion_scale),
+            "mundane_chat_affinity": float(self._mundane_chat_affinity),
             "next_item_seq": int(self._next_item_seq),
             "next_post_seq": int(self._next_post_seq),
             "next_dm_seq": int(self._next_dm_seq),
@@ -1236,6 +1892,10 @@ class SocialFabricEnv(EnvBase):
             "delivered_hazard_cues": sorted(getattr(self, "_delivered_hazard_cues", set())),
             "delivered_warning_ids": sorted(getattr(self, "_delivered_warning_ids", set())),
             "pair_last_contact": self._pair_last_contact,
+            "pending_social_commitments": self._pending_social_commitments,
+            "emotional_contagion_count": int(self._emotional_contagion_count),
+            "rumor_drift_count": int(self._rumor_drift_count),
+            "mundane_chats_count": int(self._mundane_chats_count),
         }
         atomic_write_text(
             self._workspace_root / _STATE_REL,
@@ -1251,11 +1911,27 @@ class SocialFabricEnv(EnvBase):
         self._step_idx = int(data.get("step_idx") or 0)
         if data.get("run_seed") is not None:
             self._run_seed = int(data["run_seed"])
+        if data.get("broken_promise_expiry_ticks") is not None:
+            self._broken_promise_expiry_ticks = int(data["broken_promise_expiry_ticks"])
+        if data.get("broken_promise_trust_penalty") is not None:
+            self._broken_promise_trust_penalty = float(data["broken_promise_trust_penalty"])
+        if data.get("rumor_drift_min_hop") is not None:
+            self._rumor_drift_min_hop = int(data["rumor_drift_min_hop"])
+        if data.get("rumor_drift_intensity") is not None:
+            self._rumor_drift_intensity = float(data["rumor_drift_intensity"])
+        if data.get("emotional_contagion_scale") is not None:
+            self._emotional_contagion_scale = float(data["emotional_contagion_scale"])
+        if data.get("mundane_chat_affinity") is not None:
+            self._mundane_chat_affinity = float(data["mundane_chat_affinity"])
         self._next_item_seq = int(data.get("next_item_seq") or 1)
         self._next_post_seq = int(data.get("next_post_seq") or 1)
         self._next_dm_seq = int(data.get("next_dm_seq") or 1)
         self._relationships = defaultdict(
-            list, {int(k): list(v) for k, v in (data.get("relationships") or {}).items()}
+            list,
+            {
+                int(k): [self._ensure_edge_fields(int(k), dict(edge)) for edge in list(v)]
+                for k, v in (data.get("relationships") or {}).items()
+            },
         )
         self._groups = dict(data.get("groups") or self._groups)
         self._group_posts = defaultdict(
@@ -1271,4 +1947,8 @@ class SocialFabricEnv(EnvBase):
         self._delivered_hazard_cues = {str(x) for x in (data.get("delivered_hazard_cues") or [])}
         self._delivered_warning_ids = {str(x) for x in (data.get("delivered_warning_ids") or [])}
         self._pair_last_contact = dict(data.get("pair_last_contact") or {})
+        self._pending_social_commitments = list(data.get("pending_social_commitments") or [])
+        self._emotional_contagion_count = int(data.get("emotional_contagion_count") or 0)
+        self._rumor_drift_count = int(data.get("rumor_drift_count") or 0)
+        self._mundane_chats_count = int(data.get("mundane_chats_count") or 0)
         return True

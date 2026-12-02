@@ -1,4 +1,5 @@
 import {
+    AimOutlined,
     BulbOutlined,
     CloseOutlined,
     CommentOutlined,
@@ -47,6 +48,8 @@ export interface DockedMindXRayPanelProps {
     webAppEnabled?: boolean;
     webAppName?: string;
     onSelectAgent: (agentId: number) => void;
+    followAgentId?: number | null;
+    onToggleFollowAgent?: (agentId: number | null) => void;
     onQuickWhisper?: (agent: AgentStatusRow) => void;
     onOpenFullTimeline: (agentId: number) => void;
     onOpenLightbox?: (filename: string, caption: string) => void;
@@ -87,6 +90,58 @@ const THOUGHT_SOURCE_META: Record<string, { label: string; color: string; bg: st
     },
 };
 
+const IMPULSE_LABELS_VI: Record<string, { label: string; color: string }> = {
+    act_direct: { label: "Hành động trực tiếp", color: "blue" },
+    hesitate_and_verify: { label: "Thử thận trọng", color: "geekblue" },
+    ask_colleague: { label: "Hỏi đồng nghiệp", color: "cyan" },
+    ask_support: { label: "Hỏi CSKH", color: "purple" },
+    defer_later: { label: "Tạm hoãn", color: "orange" },
+    abandon_task: { label: "Tạm dừng / Bỏ dở", color: "red" },
+    refuse_request: { label: "Từ chối / Phản biện", color: "volcano" },
+    socialize_mundane: { label: "Trò chuyện đời thường", color: "green" },
+};
+
+const EMOTION_LABELS_VI: Record<string, string> = {
+    calm: "Bình tĩnh",
+    focused: "Tập trung",
+    hesitant: "Ngập ngừng",
+    annoyed: "Sốt ruột",
+    overwhelmed: "Quá tải",
+    skeptical: "Hoài nghi",
+    empathetic: "Đồng cảm",
+};
+
+function renderMiniStressSparkline(
+    pts: Array<{ step: number; stress: number; mood: number }>
+): React.ReactNode {
+    if (!pts || pts.length < 2) return null;
+    const w = 220;
+    const h = 28;
+    const pad = 2;
+    const n = pts.length;
+    const toPoints = (getter: (p: { stress: number; mood: number }) => number) =>
+        pts
+            .map((p, idx) => {
+                const x = pad + (idx / Math.max(1, n - 1)) * (w - pad * 2);
+                const val = Math.max(0, Math.min(1, Number(getter(p) ?? 0)));
+                const y = h - pad - val * (h - pad * 2);
+                return `${x.toFixed(1)},${y.toFixed(1)}`;
+            })
+            .join(" ");
+    return (
+        <div style={{ marginTop: 6 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", fontSize: 10.5, color: "#64748b", marginBottom: 2 }}>
+                <span>Diễn biến Stress (đỏ) ↔ Tâm trạng (xanh)</span>
+                <span>{n} bước</span>
+            </div>
+            <svg width="100%" height={h} viewBox={`0 0 ${w} ${h}`} preserveAspectRatio="none" style={{ display: "block", background: "#ffffff", borderRadius: 4, border: "1px solid #e2e8f0" }}>
+                <polyline fill="none" stroke="#10b981" strokeWidth="1.5" strokeDasharray="3,2" points={toPoints((p) => p.mood)} />
+                <polyline fill="none" stroke="#ef4444" strokeWidth="1.8" points={toPoints((p) => p.stress)} />
+            </svg>
+        </div>
+    );
+}
+
 function extractShotName(url: string | null | undefined): string | null {
     if (!url) return null;
     const clean = url.split("?")[0];
@@ -108,6 +163,8 @@ export const DockedMindXRayPanel: React.FC<DockedMindXRayPanelProps> = ({
     webAppEnabled = true,
     webAppName = "Ứng dụng Web",
     onSelectAgent,
+    followAgentId = null,
+    onToggleFollowAgent,
     onQuickWhisper,
     onOpenFullTimeline,
     onOpenLightbox,
@@ -200,7 +257,20 @@ export const DockedMindXRayPanel: React.FC<DockedMindXRayPanelProps> = ({
     const hs = agent.human_state;
     const iconEmoji = resolveAgentIconFE(agent);
     const thoughtMeta = THOUGHT_SOURCE_META[agent.thought_source || "episode"] || THOUGHT_SOURCE_META.episode;
-    const isGpu = agent.active_llm_role === "behavior";
+    const isGpu = agent.behavioral_lane === "dedicated_gpu" || agent.active_llm_role === "behavior";
+    const isCalibratedFallback = !isGpu && agent.behavioral_lane === "calibrated_fallback";
+    const laneTagLabel = isGpu
+        ? "GPU Hành vi"
+        : isCalibratedFallback
+          ? "Hiệu chuẩn Dự phòng"
+          : "CPU Công cụ";
+    const laneTagColor = isGpu ? "purple" : isCalibratedFallback ? "magenta" : "geekblue";
+    const impulseMeta = agent.chosen_impulse
+        ? IMPULSE_LABELS_VI[agent.chosen_impulse] || { label: agent.chosen_impulse, color: "default" }
+        : null;
+    const emotionLabel = agent.emotion_tag
+        ? EMOTION_LABELS_VI[agent.emotion_tag] || agent.emotion_tag
+        : null;
     const resolvedShotUrl =
         mode === "replay"
             ? pipImgUrl
@@ -229,7 +299,22 @@ export const DockedMindXRayPanel: React.FC<DockedMindXRayPanelProps> = ({
                 </Space>
             }
             extra={
-                <Space size={4}>
+                <Space size={4} wrap>
+                    {onToggleFollowAgent && (
+                        <Button
+                            size="small"
+                            type={followAgentId === agent.agent_id ? "primary" : "default"}
+                            data-testid="xray-follow-toggle-btn"
+                            icon={<AimOutlined />}
+                            onClick={() =>
+                                onToggleFollowAgent(
+                                    followAgentId === agent.agent_id ? null : agent.agent_id
+                                )
+                            }
+                        >
+                            {followAgentId === agent.agent_id ? "Đang theo chân" : "Theo chân"}
+                        </Button>
+                    )}
                     {onQuickWhisper && (
                         <Button
                             size="small"
@@ -280,12 +365,12 @@ export const DockedMindXRayPanel: React.FC<DockedMindXRayPanelProps> = ({
                         <Tag color={agent.group_type === "BQL" ? "blue" : "purple"} style={{ marginInlineEnd: 0 }}>
                             {agent.role_title || agent.group_type}
                         </Tag>
-                        {agent.active_llm_role && (
+                        {(agent.active_llm_role || agent.behavioral_lane) && (
                             <Tag
-                                color={isGpu ? "purple" : "geekblue"}
+                                color={laneTagColor}
                                 style={{ marginInlineEnd: 0, fontSize: 11 }}
                             >
-                                {isGpu ? "GPU Hành vi" : "CPU Công cụ"}
+                                {laneTagLabel}
                                 {agent.active_llm_model ? ` · ${agent.active_llm_model}` : ""}
                             </Tag>
                         )}
@@ -329,52 +414,60 @@ export const DockedMindXRayPanel: React.FC<DockedMindXRayPanelProps> = ({
                                             )}
                                         </Space>
                                         {hs && (
-                                            <div
-                                                style={{
-                                                    display: "grid",
-                                                    gridTemplateColumns: "repeat(3, minmax(0, 1fr))",
-                                                    gap: 8,
-                                                }}
-                                            >
-                                                <div>
-                                                    <Text style={{ fontSize: 11 }}>
-                                                        Sức khỏe {Math.round(hs.health * 100)}%
-                                                    </Text>
-                                                    <Progress
-                                                        percent={Math.round(hs.health * 100)}
-                                                        showInfo={false}
-                                                        size="small"
-                                                        strokeColor="#10b981"
-                                                    />
+                                            <>
+                                                <div
+                                                    style={{
+                                                        display: "grid",
+                                                        gridTemplateColumns: "repeat(3, minmax(0, 1fr))",
+                                                        gap: 8,
+                                                    }}
+                                                >
+                                                    <div>
+                                                        <Text style={{ fontSize: 11 }}>
+                                                            Sức khỏe {Math.round(hs.health * 100)}%
+                                                        </Text>
+                                                        <Progress
+                                                            percent={Math.round(hs.health * 100)}
+                                                            showInfo={false}
+                                                            size="small"
+                                                            strokeColor="#10b981"
+                                                        />
+                                                    </div>
+                                                    <div>
+                                                        <Text style={{ fontSize: 11 }}>
+                                                            Năng lượng {Math.round(hs.energy * 100)}%
+                                                        </Text>
+                                                        <Progress
+                                                            percent={Math.round(hs.energy * 100)}
+                                                            showInfo={false}
+                                                            size="small"
+                                                            strokeColor="#3b82f6"
+                                                        />
+                                                    </div>
+                                                    <div>
+                                                        <Text style={{ fontSize: 11 }}>
+                                                            Stress {Math.round(hs.stress * 100)}%
+                                                        </Text>
+                                                        <Progress
+                                                            percent={Math.round(hs.stress * 100)}
+                                                            showInfo={false}
+                                                            size="small"
+                                                            strokeColor={hs.stress >= 0.7 ? "#ef4444" : "#f97316"}
+                                                        />
+                                                    </div>
                                                 </div>
-                                                <div>
-                                                    <Text style={{ fontSize: 11 }}>
-                                                        Năng lượng {Math.round(hs.energy * 100)}%
-                                                    </Text>
-                                                    <Progress
-                                                        percent={Math.round(hs.energy * 100)}
-                                                        showInfo={false}
-                                                        size="small"
-                                                        strokeColor="#3b82f6"
-                                                    />
-                                                </div>
-                                                <div>
-                                                    <Text style={{ fontSize: 11 }}>
-                                                        Stress {Math.round(hs.stress * 100)}%
-                                                    </Text>
-                                                    <Progress
-                                                        percent={Math.round(hs.stress * 100)}
-                                                        showInfo={false}
-                                                        size="small"
-                                                        strokeColor={hs.stress >= 0.7 ? "#ef4444" : "#f97316"}
-                                                    />
-                                                </div>
-                                            </div>
+                                                {hs.last_friction_reason && (
+                                                    <div style={{ marginTop: 4, fontSize: 11, color: "#c2410c" }}>
+                                                        Ma sát gần nhất: {hs.last_friction_reason}
+                                                    </div>
+                                                )}
+                                                {hs.stress_history && hs.stress_history.length >= 2 && renderMiniStressSparkline(hs.stress_history)}
+                                            </>
                                         )}
                                     </div>
 
                                     {/* Current Step Inner Thought / GPU Behavioral Stance */}
-                                    {agent.inner_thought && (
+                                    {(agent.inner_thought || impulseMeta) && (
                                         <div
                                             data-testid="xray-inner-thought"
                                             style={{
@@ -384,19 +477,53 @@ export const DockedMindXRayPanel: React.FC<DockedMindXRayPanelProps> = ({
                                                 border: `1px solid ${thoughtMeta.border}`,
                                             }}
                                         >
-                                            <Tag
-                                                style={{
-                                                    marginBottom: 4,
-                                                    fontSize: 10,
-                                                    color: thoughtMeta.color,
-                                                    borderColor: thoughtMeta.border,
-                                                }}
-                                            >
-                                                {thoughtMeta.label}
-                                            </Tag>
-                                            <Paragraph style={{ margin: 0, fontSize: 12.5, lineHeight: 1.45 }}>
-                                                “{agent.inner_thought}”
-                                            </Paragraph>
+                                            <Space size={4} wrap style={{ marginBottom: 4 }}>
+                                                <Tag
+                                                    style={{
+                                                        marginInlineEnd: 0,
+                                                        fontSize: 10,
+                                                        color: thoughtMeta.color,
+                                                        borderColor: thoughtMeta.border,
+                                                    }}
+                                                >
+                                                    {thoughtMeta.label}
+                                                </Tag>
+                                                {impulseMeta && (
+                                                    <Tag color={impulseMeta.color} style={{ marginInlineEnd: 0, fontSize: 10.5 }}>
+                                                        Xung lực: {impulseMeta.label}
+                                                    </Tag>
+                                                )}
+                                                {emotionLabel && (
+                                                    <Tag style={{ marginInlineEnd: 0, fontSize: 10.5 }}>
+                                                        {emotionLabel}
+                                                    </Tag>
+                                                )}
+                                                {agent.patience_remaining !== null && agent.patience_remaining !== undefined && (
+                                                    <Tag style={{ marginInlineEnd: 0, fontSize: 10.5 }}>
+                                                        Kiên nhẫn {Math.round(agent.patience_remaining * 100)}%
+                                                    </Tag>
+                                                )}
+                                            </Space>
+                                            {agent.inner_thought && (
+                                                <Paragraph style={{ margin: 0, fontSize: 12.5, lineHeight: 1.45 }}>
+                                                    “{agent.inner_thought}”
+                                                </Paragraph>
+                                            )}
+                                            {agent.contradiction_triggered && (
+                                                <div
+                                                    style={{
+                                                        marginTop: 6,
+                                                        padding: "4px 8px",
+                                                        borderRadius: 6,
+                                                        background: "#fef3c7",
+                                                        border: "1px solid #fde68a",
+                                                        fontSize: 11,
+                                                        color: "#92400e",
+                                                    }}
+                                                >
+                                                    ⚡ Chạm mâu thuẫn nội tại: {agent.contradiction_triggered}
+                                                </div>
+                                            )}
                                         </div>
                                     )}
 

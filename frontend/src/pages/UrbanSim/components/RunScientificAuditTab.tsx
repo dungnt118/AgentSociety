@@ -151,6 +151,49 @@ export const RunScientificAuditTab: React.FC<RunScientificAuditTabProps> = ({
                 }
             />
 
+            {data.humanity_mechanics_config && (
+                <Card
+                    size="small"
+                    style={{ background: "#f8fafc" }}
+                    title="Tham số Khoa học Nhân tính áp dụng trong Run (Wave H3 · Tầng 1 & 3)"
+                >
+                    <Space wrap size={[8, 6]}>
+                        <Tag color="blue">
+                            Phân phối dân số: {data.humanity_mechanics_config.population_prior_preset}
+                        </Tag>
+                        <Tag color="geekblue">
+                            Stress ma sát ×{Number(data.humanity_mechanics_config.work_friction_stress_scale).toFixed(2)}
+                        </Tag>
+                        <Tag color="purple">
+                            Lây lan cảm xúc ×{Number(data.humanity_mechanics_config.emotional_contagion_scale).toFixed(2)}
+                        </Tag>
+                        <Tag color="cyan">
+                            Hồi phục ×{Number(data.humanity_mechanics_config.recovery_rate_scale).toFixed(2)}
+                        </Tag>
+                        <Tag color="orange">
+                            Tam sao thất bản: hop ≥{data.humanity_mechanics_config.rumor_drift_min_hop} (×
+                            {Number(data.humanity_mechanics_config.rumor_drift_intensity).toFixed(2)})
+                        </Tag>
+                        <Tag color="gold">
+                            Quá hạn lời hứa: {data.humanity_mechanics_config.broken_promise_expiry_ticks} tick (−
+                            {Number(data.humanity_mechanics_config.broken_promise_trust_penalty).toFixed(2)} trust)
+                        </Tag>
+                        <Tag color="volcano">
+                            Ngưỡng nóng Fractal: ≥{Number(data.humanity_mechanics_config.fractal_hot_stress_threshold).toFixed(2)}
+                        </Tag>
+                        <Tag color={data.humanity_mechanics_config.enable_iss_l2 ? "green" : "red"}>
+                            ISS L2: {data.humanity_mechanics_config.enable_iss_l2 ? "Bật" : "Cắt bỏ"}
+                        </Tag>
+                        <Tag color={data.humanity_mechanics_config.enable_reflection ? "green" : "red"}>
+                            Reflection: {data.humanity_mechanics_config.enable_reflection ? "Bật" : "Cắt bỏ"}
+                        </Tag>
+                        <Tag color={data.humanity_mechanics_config.enable_epistemic_map ? "green" : "red"}>
+                            Epistemic Map: {data.humanity_mechanics_config.enable_epistemic_map ? "Bật" : "Cắt bỏ"}
+                        </Tag>
+                    </Space>
+                </Card>
+            )}
+
             <Card
                 size="small"
                 title={
@@ -347,6 +390,24 @@ export const RunScientificAuditTab: React.FC<RunScientificAuditTabProps> = ({
                                     return (
                                         <Space direction="vertical" size={4}>
                                             <Tag color={meta.color}>{meta.label}</Tag>
+                                            <Space wrap size={4}>
+                                                {r.resolved_in_drainage && (
+                                                    <Tag color="cyan" style={{ fontSize: 11 }}>
+                                                        Xử lý trong Drainage
+                                                    </Tag>
+                                                )}
+                                                {r.subjective_impulse && (
+                                                    <Tag color="purple" style={{ fontSize: 11 }}>
+                                                        Xung lực: {r.subjective_impulse}
+                                                        {r.subjective_emotion ? ` (${r.subjective_emotion})` : ""}
+                                                    </Tag>
+                                                )}
+                                                {r.contradiction_triggered && (
+                                                    <Tag color="volcano" style={{ fontSize: 11 }}>
+                                                        Kích hoạt mâu thuẫn nội tâm
+                                                    </Tag>
+                                                )}
+                                            </Space>
                                             {(r.friction_reasons || []).map((fr, idx) => (
                                                 <Text key={idx} type="secondary" style={{ fontSize: 11 }}>
                                                     • {fr}

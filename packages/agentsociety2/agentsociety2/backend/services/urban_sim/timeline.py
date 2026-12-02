@@ -1580,6 +1580,54 @@ def build_agent_timeline(
                         if st_k in ep_counts:
                             ep_counts[st_k] += 1
 
+    from agentsociety2.backend.services.urban_sim.research_dashboards import (
+        compute_live_activity_sentiments,
+        extract_persona_dashboard_highlights,
+    )
+
+    live_act = compute_live_activity_sentiments(run_dir, [aid])
+    agent_mind_pulses = (live_act.get("by_agent") or {}).get(aid, [])
+    activity_sentiment_summary = live_act.get("categories") or []
+    research_dashboard_answers = extract_persona_dashboard_highlights(run_dir, aid)
+
+    debrief_summary: dict[str, Any] | None = None
+    art_dir = run_dir / "artifacts"
+    if art_dir.is_dir():
+        for qf in sorted(art_dir.glob("questionnaire_step_*.json"), reverse=True):
+            qdata = _safe_read_json(qf)
+            if str(qdata.get("questionnaire_id") or "") == "bql_sociological_debrief":
+                resp_row = next(
+                    (r for r in (qdata.get("responses") or []) if isinstance(r, dict) and r.get("agent_id") == aid),
+                    None,
+                )
+                if resp_row:
+                    parsed_metrics: dict[str, Any] = {}
+                    parsed_incidents: list[dict[str, Any]] = []
+                    reflection_txt = ""
+                    for ans in (resp_row.get("answers") or []):
+                        qid = str(ans.get("question_id") or "")
+                        raw_txt = str(ans.get("raw_text") or "").strip()
+                        if qid == "q_debrief_metrics":
+                            try:
+                                parsed_metrics = json.loads(raw_txt)
+                            except ValueError:
+                                pass
+                        elif qid == "q_debrief_incidents":
+                            try:
+                                inc_obj = json.loads(raw_txt)
+                                if isinstance(inc_obj, dict) and isinstance(inc_obj.get("incidents"), list):
+                                    parsed_incidents = inc_obj["incidents"]
+                            except ValueError:
+                                pass
+                        elif qid == "q_debrief_reflection":
+                            reflection_txt = raw_txt
+                    debrief_summary = {
+                        "metrics": parsed_metrics,
+                        "incidents": parsed_incidents,
+                        "reflection": reflection_txt,
+                    }
+                break
+
     return {
         "web_app_name": web_app_name,
         "agent": {
@@ -1628,4 +1676,8 @@ def build_agent_timeline(
         "identity_l2_history": identity_l2_history,
         "epistemic_map": epistemic_map_data,
         "routine_disruptions": routine_disruptions,
+        "mind_pulses": agent_mind_pulses,
+        "activity_sentiment_summary": activity_sentiment_summary,
+        "debrief_summary": debrief_summary,
+        "research_dashboard_answers": research_dashboard_answers,
     }

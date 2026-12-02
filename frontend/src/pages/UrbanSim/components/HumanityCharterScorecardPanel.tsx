@@ -466,14 +466,14 @@ export const HumanityCharterScorecardPanel: React.FC<HumanityCharterScorecardPan
                         </Card>
                     )}
 
-                    {resolvedGateView === "G3" && (scorecard.g3_ablation_rows || []).length > 0 && (
+                    {resolvedGateView === "G3" && ((scorecard.h3_ablation_rows || scorecard.g3_ablation_rows || []).length > 0) && (
                         <Card
                             size="small"
                             style={{ background: "#ffffff" }}
                             title={
                                 <Space>
                                     <SafetyCertificateOutlined style={{ color: "#722ed1" }} />
-                                    <span>Bảng Xếp Hạng Cắt Bỏ 4 Trụ Cột G1–G2 (Ablation Leaderboard · INV-H04)</span>
+                                    <span>Bảng Cắt Bỏ Khoa Học 2 Tầng (Manipulation Check ↔ Downstream Outcome · INV-H04)</span>
                                 </Space>
                             }
                         >
@@ -481,8 +481,12 @@ export const HumanityCharterScorecardPanel: React.FC<HumanityCharterScorecardPan
                                 size="small"
                                 rowKey="variant_key"
                                 pagination={false}
-                                scroll={{ x: 760 }}
-                                dataSource={scorecard.g3_ablation_rows || []}
+                                scroll={{ x: 880 }}
+                                dataSource={
+                                    (scorecard.h3_ablation_rows && scorecard.h3_ablation_rows.length > 0)
+                                        ? scorecard.h3_ablation_rows
+                                        : (scorecard.g3_ablation_rows || [])
+                                }
                                 columns={[
                                     {
                                         title: "Trụ cột G1/G2",
@@ -493,49 +497,144 @@ export const HumanityCharterScorecardPanel: React.FC<HumanityCharterScorecardPan
                                                     {r.pillar_name_vi}
                                                 </Text>
                                                 <div style={{ fontSize: 11, color: "#64748b" }}>
-                                                    {r.metric_label_vi || r.primary_metric}
+                                                    {r.downstream_label_vi || r.metric_label_vi || r.primary_metric}
                                                 </div>
                                             </div>
                                         ),
                                     },
                                     {
-                                        title: "Bản Đầy đủ (Full)",
-                                        key: "full",
-                                        width: 140,
-                                        render: (_, r) => <Tag color="green">{r.full_label || r.full_mean.toFixed(3)}</Tag>,
+                                        title: "Kiểm chứng Công tắc (Manipulation Check)",
+                                        key: "manip",
+                                        width: 210,
+                                        render: (_, r) => {
+                                            if (!r.manipulation_check) {
+                                                return <Text type="secondary" style={{ fontSize: 11 }}>Bản G3 1 tầng</Text>;
+                                            }
+                                            const mPassed = Boolean(
+                                                r.manipulation_check_passed ??
+                                                    r.manipulation_check.passed ??
+                                                    r.manipulation_check.statistically_significant
+                                            );
+                                            const mPval = Number(
+                                                r.manipulation_check.primary_p_value ??
+                                                    r.manipulation_check.p_value ??
+                                                    1.0
+                                            );
+                                            return (
+                                                <div>
+                                                    <Tag color={mPassed ? "blue" : "default"}>
+                                                        {r.manipulation_check.full_mean.toFixed(2)} → {r.manipulation_check.ablated_mean.toFixed(2)} (p={mPval.toFixed(3)})
+                                                    </Tag>
+                                                    <div style={{ fontSize: 11, color: "#64748b" }}>
+                                                        {r.manipulation_check_label_vi ||
+                                                            r.manipulation_check.metric_name ||
+                                                            r.manipulation_check.metric ||
+                                                            ""}
+                                                    </div>
+                                                </div>
+                                            );
+                                        },
                                     },
                                     {
-                                        title: "Khi Tháo rời",
-                                        key: "abl",
-                                        width: 140,
-                                        render: (_, r) => <Tag color="orange">{r.ablated_label || r.ablated_mean.toFixed(3)}</Tag>,
-                                    },
-                                    {
-                                        title: "Mức ảnh hưởng",
-                                        key: "eff",
-                                        width: 150,
+                                        title: "Đầy đủ (Full) ↔ Tháo rời",
+                                        key: "full_abl",
+                                        width: 190,
                                         render: (_, r) => (
-                                            <Text style={{ fontSize: 12 }}>
-                                                d={r.cohens_d.toFixed(2)} · δ={r.cliffs_delta.toFixed(2)}
-                                            </Text>
+                                            <Space size={4} wrap>
+                                                <Tag color="green">{r.full_label || r.full_mean.toFixed(3)}</Tag>
+                                                <Tag color="orange">{r.ablated_label || r.ablated_mean.toFixed(3)}</Tag>
+                                            </Space>
                                         ),
                                     },
                                     {
-                                        title: "p-value",
-                                        dataIndex: "primary_p_value",
-                                        key: "pv",
-                                        width: 95,
-                                        render: (p: number) => <Text strong>{p.toFixed(4)}</Text>,
+                                        title: "Tác động Hành vi Đầu ra",
+                                        key: "eff",
+                                        width: 165,
+                                        render: (_, r) => (
+                                            <div>
+                                                <Text style={{ fontSize: 12 }}>
+                                                    d={r.cohens_d.toFixed(2)} · δ={r.cliffs_delta.toFixed(2)}
+                                                </Text>
+                                                <div style={{ fontSize: 11, color: "#64748b" }}>
+                                                    p={r.primary_p_value.toFixed(4)}
+                                                </div>
+                                            </div>
+                                        ),
                                     },
                                     {
-                                        title: "Kết luận",
+                                        title: "Kết luận (Không tráo)",
                                         key: "verdict",
-                                        width: 165,
+                                        width: 190,
                                         render: (_, r) =>
                                             r.inv_h04_verdict === "PASS_SIGNIFICANT" ? (
                                                 <Tag color="success">Đóng góp thật (p &lt; 0,05)</Tag>
+                                            ) : r.tautology_guard_enforced ? (
+                                                <Tag color="warning">Công tắc OK · Đầu ra chưa p&lt;0,05</Tag>
                                             ) : (
-                                                <Tag color="warning">Cần rà soát lại</Tag>
+                                                <Tag color="warning">{r.inv_h04_verdict}</Tag>
+                                            ),
+                                    },
+                                ]}
+                            />
+                        </Card>
+                    )}
+
+                    {resolvedGateView === "G3" && (scorecard.h3_behavioral_domains || []).length > 0 && (
+                        <Card
+                            size="small"
+                            style={{ background: "#ffffff" }}
+                            title={
+                                <Space>
+                                    <SafetyCertificateOutlined style={{ color: "#16a34a" }} />
+                                    <span>Wave H3 — Giải trừ Thiên lệch Lý trí Tuyệt đối (4 Miền Holdout)</span>
+                                </Space>
+                            }
+                        >
+                            <Table<Record<string, unknown>>
+                                size="small"
+                                rowKey={(r) => String(r.domain_id || r.domain_name_vi || Math.random())}
+                                pagination={false}
+                                scroll={{ x: 760 }}
+                                dataSource={scorecard.h3_behavioral_domains || []}
+                                columns={[
+                                    {
+                                        title: "Miền kiểm chứng (Holdout)",
+                                        key: "dom",
+                                        render: (_, r) => (
+                                            <div>
+                                                <Text strong style={{ fontSize: 12 }}>{String(r.domain_name_vi || r.domain_id || "")}</Text>
+                                                <div style={{ fontSize: 11, color: "#64748b" }}>{String(r.description_vi || "")}</div>
+                                            </div>
+                                        ),
+                                    },
+                                    {
+                                        title: "Mức máy móc / Nash (%)",
+                                        key: "nash",
+                                        width: 170,
+                                        render: (_, r) => {
+                                            const nash = typeof r.nash_selfish_rate_pct === "number" ? r.nash_selfish_rate_pct : null;
+                                            return nash !== null ? (
+                                                <Tag color={nash <= 35 ? "green" : "orange"}>{nash.toFixed(1)}%</Tag>
+                                            ) : (
+                                                <Text type="secondary">-</Text>
+                                            );
+                                        },
+                                    },
+                                    {
+                                        title: "Tỷ lệ Hợp tác / Từ chối / Công bằng",
+                                        key: "main",
+                                        width: 190,
+                                        render: (_, r) => <Tag color="blue">{String(r.headline_metric_vi || "")}</Tag>,
+                                    },
+                                    {
+                                        title: "Trạng thái Wave H3",
+                                        key: "pass",
+                                        width: 140,
+                                        render: (_, r) =>
+                                            r.passed ? (
+                                                <Tag color="success">ĐẠT CHUẨN H3</Tag>
+                                            ) : (
+                                                <Tag color="warning">CẦN TINH CHỈNH</Tag>
                                             ),
                                     },
                                 ]}

@@ -16,7 +16,7 @@ from typing import Any, Literal
 
 import httpx
 import yaml
-from fastapi import APIRouter, File, HTTPException, Query, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, Response
 from pydantic import BaseModel, Field
 from sqlmodel import Session, col, select
@@ -24,9 +24,37 @@ from sqlmodel import Session, col, select
 from agentsociety2.backend.path_security import (
     _configured_workspace_root,
     resolve_under_root,
+    resolve_urban_sim_3d_model,
     resolve_urban_sim_map_image,
     resolve_urban_sim_run_dir,
     resolve_urban_sim_screenshot,
+    resolve_urban_sim_stamp_image,
+)
+from agentsociety2.backend.services.platform_resources import (
+    PlatformLLMConfig,
+    serialize_llm_config,
+)
+from agentsociety2.backend.services.urban_sim.landmark_3d import (
+    MAX_GLB_UPLOAD_BYTES,
+    generate_zone_3d_blueprint,
+    get_3d_preset_by_id,
+    list_3d_presets,
+    normalize_3d_spec,
+    parse_stored_3d_spec,
+    validate_glb_bytes,
+)
+from agentsociety2.backend.services.urban_sim.landmark_stamps import (
+    BUILTIN_STAMP_PRESETS,
+    MAX_STAMP_UPLOAD_BYTES,
+    VALID_STAMP_ANGLES,
+    analyze_landmark_reference_photo,
+    build_stamp_angle_urls,
+    fetch_provider_models,
+    generate_zone_landmark_stamp,
+    generate_zone_stamp_4_angles,
+    get_stamp_preset_by_id,
+    parse_stamp_angle_map,
+    sanitize_isometric_svg,
 )
 from agentsociety2.backend.services.urban_sim.competency import (
     DEFAULT_MULBERRYLANE_RUBRIC,
@@ -35,9 +63,21 @@ from agentsociety2.backend.services.urban_sim.competency import (
     render_competency_markdown,
     validate_competency_rubric_json,
 )
+from agentsociety2.backend.services.urban_sim.research_dashboards import (
+    ResearchDashboardConfigPayload,
+    ResearchTargetSelector,
+    compute_live_activity_sentiments,
+    dashboard_row_to_dict,
+    execute_research_dashboard_for_run,
+    get_research_dashboard_templates,
+    load_saved_dashboard_result,
+    render_research_dashboard_csv,
+    resolve_target_personas,
+)
 from agentsociety2.backend.services.urban_sim.crypto import (
     decrypt_secret,
     encrypt_secret,
+    mask_encrypted_password,
     mask_secret,
     validate_external_url,
 )
@@ -61,6 +101,14 @@ from agentsociety2.backend.services.urban_sim.persona_psych import (
 from agentsociety2.backend.services.urban_sim.skill_matcher import (
     load_skill_applies_catalog,
 )
+from agentsociety2.agent.humanity_config import (
+    POPULATION_PRIOR_PRESETS,
+    PopulationTraitPrior,
+    parse_humanity_mechanics_config,
+    sample_behavioral_economics_traits,
+)
+from agentsociety2.agent.identity import parse_identity_spec
+from agentsociety2.agent.persona_grounding import ground_persona
 from agentsociety2.backend.services.urban_sim.connectors import (
     ConnectorAccessSelector,
     ConnectorFeedConfig,
@@ -89,6 +137,7 @@ from agentsociety2.backend.services.urban_sim.db import (
     UrbanSimExperimentBatch,
     UrbanSimPersona,
     UrbanSimProject,
+    UrbanSimResearchDashboard,
     UrbanSimRun,
     UrbanSimZone,
     get_engine,
@@ -172,7 +221,7 @@ def _utcnow_iso() -> str:
 
 def _is_mask_placeholder(value: str | None) -> bool:
     clean = (value or "").strip()
-    return not clean or set(clean) <= {"•", "*"}
+    return not clean or set(clean) <= {"•", "*"} or "•" in clean
 
 
 def _parse_json_list(raw: str | None) -> list[Any]:
@@ -219,7 +268,10 @@ def _parse_json_dict(raw: str | None) -> dict[str, Any]:
         return {}
 
 
-def _serialize_persona(p: UrbanSimPersona) -> dict[str, Any]:
+def _serialize_persona(
+    p: UrbanSimPersona,
+    workspace_root: Path | None = None,
+) -> dict[str, Any]:
     from agentsociety2.agent.identity import parse_identity_spec
 
     has_pw = bool(p.login_password_enc and p.login_password_enc.strip())
@@ -260,7 +312,7 @@ def _serialize_persona(p: UrbanSimPersona) -> dict[str, Any]:
         "portal_url": p.portal_url,
         "login_username": p.login_username,
         "has_password": has_pw,
-        "password_masked": mask_secret(p.login_password_enc),
+        "password_masked": mask_encrypted_password(p.login_password_enc, workspace_root),
         "account_configured": bool(
             (p.login_username or "").strip() and has_pw
         ),
@@ -411,6 +463,11 @@ def _serialize_project_summary(
         "enable_dual_model_behavior": bool(
             getattr(project, "enable_dual_model_behavior", True)
         ),
+        "behavioral_realism_mode": (
+            "strict_qa"
+            if str(getattr(project, "behavioral_realism_mode", "authentic") or "").strip().lower() == "strict_qa"
+            else "authentic"
+        ),
         "enable_sociological_debrief": bool(getattr(project, "enable_sociological_debrief", True)),
         "enable_pre_shift_intention_survey": bool(getattr(project, "enable_pre_shift_intention_survey", True)),
         "enable_competency_prepost_quiz": bool(getattr(project, "enable_competency_prepost_quiz", False)),
@@ -418,6 +475,10 @@ def _serialize_project_summary(
         "map_width_m": float(getattr(project, "map_width_m", None) or 300.0),
         "map_width_m_is_default": getattr(project, "map_width_m", None) in (None, 300.0),
         "adaptive_tick_enabled": bool(getattr(project, "adaptive_tick_enabled", False)),
+        "fractal_drainage_steps": int(getattr(project, "fractal_drainage_steps", 2) or 0),
+        "humanity_mechanics_config": parse_humanity_mechanics_config(
+            getattr(project, "humanity_mechanics_json", None)
+        ).model_dump(mode="json"),
         "sim_days": int(getattr(project, "sim_days", 1) or 1),
         "enable_emergency_skills": bool(getattr(project, "enable_emergency_skills", False)),
         "stats": {
@@ -465,12 +526,15 @@ class ProjectCreateRequest(BaseModel):
     llm_config_id: str | None = None
     behavior_llm_config_id: str | None = None
     enable_dual_model_behavior: bool = True
+    behavioral_realism_mode: Literal["authentic", "strict_qa"] = "authentic"
     enable_sociological_debrief: bool = True
     enable_pre_shift_intention_survey: bool = True
     enable_competency_prepost_quiz: bool = False
     competency_rubric_json: str | None = None
     map_width_m: float = Field(300.0, ge=20.0, le=10000.0)
     adaptive_tick_enabled: bool = False
+    fractal_drainage_steps: int = Field(2, ge=0, le=10)
+    humanity_mechanics_config: dict[str, Any] | None = None
     sim_days: int = Field(1, ge=1, le=30)
     enable_emergency_skills: bool = False
     seed_mulberrylane_template: bool = False
@@ -492,12 +556,15 @@ class ProjectUpdateRequest(BaseModel):
     llm_config_id: str | None = None
     behavior_llm_config_id: str | None = None
     enable_dual_model_behavior: bool | None = None
+    behavioral_realism_mode: Literal["authentic", "strict_qa"] | None = None
     enable_sociological_debrief: bool | None = None
     enable_pre_shift_intention_survey: bool | None = None
     enable_competency_prepost_quiz: bool | None = None
     competency_rubric_json: str | None = None
     map_width_m: float | None = Field(None, ge=20.0, le=10000.0)
     adaptive_tick_enabled: bool | None = None
+    fractal_drainage_steps: int | None = Field(None, ge=0, le=10)
+    humanity_mechanics_config: dict[str, Any] | None = None
     sim_days: int | None = Field(None, ge=1, le=30)
     enable_emergency_skills: bool | None = None
 
@@ -555,6 +622,20 @@ class PersonaUpdateRequest(BaseModel):
 class SamplePsychRequest(BaseModel):
     seed: int = Field(42, ge=0, le=2_147_483_647)
     overwrite_manual: bool = False
+    persona_ids: list[str] | None = None
+
+
+class ApplyPopulationPriorRequest(BaseModel):
+    preset: Literal[
+        "balanced_human",
+        "high_trust_cooperative",
+        "pragmatic_cautious",
+        "custom",
+    ] = "balanced_human"
+    population_prior: dict[str, Any] | None = None
+    seed: int = Field(42, ge=0, le=2_147_483_647)
+    respect_pinned: bool = True
+    also_save_project_prior: bool = True
     persona_ids: list[str] | None = None
 
 
@@ -746,6 +827,38 @@ def _normalize_zone_key(raw: str) -> str:
     return clean[:64]
 
 
+def _zone_stamp_fields(project_id: str, z: UrbanSimZone) -> dict[str, Any]:
+    rel = (getattr(z, "stamp_image_rel", None) or "").strip()
+    ver = int(getattr(z, "stamp_version", 0) or 0)
+    angle_map = parse_stamp_angle_map(getattr(z, "stamp_angle_images_json", None))
+    glb_rel = (getattr(z, "model_3d_glb_rel", None) or "").strip()
+    ver3d = int(getattr(z, "model_3d_version", 0) or 0)
+    return {
+        "stamp_image_url": (
+            f"/api/v1/urban-sim/projects/{project_id}/zones/{z.id}/stamp/image?v={ver}"
+            if rel
+            else None
+        ),
+        "stamp_angle_urls": build_stamp_angle_urls(project_id, z.id, rel, angle_map, ver),
+        "stamp_scale": float(getattr(z, "stamp_scale", 1.0) or 1.0),
+        "stamp_anchor_x": float(getattr(z, "stamp_anchor_x", 0.5) or 0.5),
+        "stamp_anchor_y": float(getattr(z, "stamp_anchor_y", 0.85) or 0.85),
+        "stamp_source": getattr(z, "stamp_source", None),
+        "stamp_prompt": getattr(z, "stamp_prompt", None),
+        "stamp_model": getattr(z, "stamp_model", None),
+        "stamp_version": ver,
+        "model_3d_spec": parse_stored_3d_spec(getattr(z, "model_3d_spec_json", None)),
+        "model_3d_glb_url": (
+            f"/api/v1/urban-sim/projects/{project_id}/zones/{z.id}/model-3d/glb?v={ver3d}"
+            if glb_rel
+            else None
+        ),
+        "model_3d_source": getattr(z, "model_3d_source", None),
+        "model_3d_model": getattr(z, "model_3d_model", None),
+        "model_3d_version": ver3d,
+    }
+
+
 def _serialize_zone(z: UrbanSimZone, persona_count: int = 0) -> dict[str, Any]:
     return {
         "id": z.id,
@@ -761,6 +874,7 @@ def _serialize_zone(z: UrbanSimZone, persona_count: int = 0) -> dict[str, Any]:
         "center_y_pct": getattr(z, "center_y_pct", None),
         "polygon_points": parse_polygon_json(getattr(z, "polygon_points_json", None)),
         "fill_color": getattr(z, "fill_color", None),
+        **_zone_stamp_fields(z.project_id, z),
     }
 
 
@@ -884,12 +998,19 @@ async def create_project(payload: ProjectCreateRequest):
             llm_config_id=payload.llm_config_id,
             behavior_llm_config_id=payload.behavior_llm_config_id,
             enable_dual_model_behavior=bool(payload.enable_dual_model_behavior),
+            behavioral_realism_mode=payload.behavioral_realism_mode,
             enable_sociological_debrief=bool(payload.enable_sociological_debrief),
             enable_pre_shift_intention_survey=bool(payload.enable_pre_shift_intention_survey),
             enable_competency_prepost_quiz=bool(payload.enable_competency_prepost_quiz),
             competency_rubric_json=clean_rubric,
             map_width_m=float(payload.map_width_m),
             adaptive_tick_enabled=bool(payload.adaptive_tick_enabled),
+            fractal_drainage_steps=int(payload.fractal_drainage_steps),
+            humanity_mechanics_json=(
+                parse_humanity_mechanics_config(payload.humanity_mechanics_config).model_dump_json()
+                if payload.humanity_mechanics_config is not None
+                else None
+            ),
             sim_days=int(payload.sim_days),
             enable_emergency_skills=bool(payload.enable_emergency_skills),
         )
@@ -1080,6 +1201,8 @@ async def update_project(project_id: str, payload: ProjectUpdateRequest):
             ).strip() or None
         if payload.enable_dual_model_behavior is not None:
             proj.enable_dual_model_behavior = bool(payload.enable_dual_model_behavior)
+        if payload.behavioral_realism_mode is not None:
+            proj.behavioral_realism_mode = payload.behavioral_realism_mode
         if payload.enable_sociological_debrief is not None:
             proj.enable_sociological_debrief = bool(payload.enable_sociological_debrief)
         if payload.enable_pre_shift_intention_survey is not None:
@@ -1099,6 +1222,15 @@ async def update_project(project_id: str, payload: ProjectUpdateRequest):
             proj.map_width_m = float(payload.map_width_m)
         if payload.adaptive_tick_enabled is not None:
             proj.adaptive_tick_enabled = bool(payload.adaptive_tick_enabled)
+        if payload.fractal_drainage_steps is not None:
+            proj.fractal_drainage_steps = int(payload.fractal_drainage_steps)
+        if "humanity_mechanics_config" in payload.model_fields_set:
+            if payload.humanity_mechanics_config is not None:
+                proj.humanity_mechanics_json = parse_humanity_mechanics_config(
+                    payload.humanity_mechanics_config
+                ).model_dump_json()
+            else:
+                proj.humanity_mechanics_json = None
         if payload.sim_days is not None:
             proj.sim_days = int(payload.sim_days)
         if payload.enable_emergency_skills is not None:
@@ -1461,6 +1593,141 @@ async def sample_personas_psych_endpoint(project_id: str, payload: SamplePsychRe
             "overwrite_manual": bool(payload.overwrite_manual),
             "sampled_count": len(sampled_list),
             "population_hash": pop_hash,
+            "personas": [_serialize_persona(r) for r in selected],
+        }
+
+
+@router.get("/humanity-presets")
+async def get_humanity_presets_endpoint():
+    """Trả về danh sách phân phối dân số mẫu và giá trị mặc định cơ chế tính con người (Wave H3)."""
+    return {
+        "success": True,
+        "presets": POPULATION_PRIOR_PRESETS,
+        "defaults": parse_humanity_mechanics_config(None).model_dump(mode="json"),
+    }
+
+
+@router.post("/projects/{project_id}/personas/apply-population-prior")
+async def apply_population_prior_endpoint(
+    project_id: str, payload: ApplyPopulationPriorRequest
+):
+    """Gieo phân phối 5 trục kinh tế–hành vi cho toàn bộ Persona của dự án (tôn trọng ``pinned``)."""
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        proj = _require_project(session, project_id)
+        if payload.population_prior:
+            try:
+                prior_obj = PopulationTraitPrior.model_validate(payload.population_prior)
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=f"Phân phối population_prior không hợp lệ: {exc}") from exc
+        elif payload.preset in POPULATION_PRIOR_PRESETS:
+            prior_obj = PopulationTraitPrior.model_validate(
+                POPULATION_PRIOR_PRESETS[payload.preset]["prior"]
+            )
+        else:
+            prior_obj = PopulationTraitPrior()
+
+        rows = list(
+            session.exec(
+                select(UrbanSimPersona)
+                .where(UrbanSimPersona.project_id == project_id)
+                .order_by(UrbanSimPersona.agent_id)
+            ).all()
+        )
+        target_ids = {str(x) for x in payload.persona_ids} if payload.persona_ids else None
+        selected = [r for r in rows if target_ids is None or r.id in target_ids]
+        updated_count = 0
+        skipped_pinned_count = 0
+        summary_rows: list[dict[str, Any]] = []
+
+        for r in selected:
+            spec = parse_identity_spec(getattr(r, "identity_spec_json", None))
+            psych = parse_persona_psych(getattr(r, "persona_psych_json", None))
+            traits = _parse_json_dict(getattr(r, "profile_traits_json", None))
+            if spec is not None and payload.respect_pinned and bool(spec.l0.behavioral_economics.pinned):
+                skipped_pinned_count += 1
+                summary_rows.append(
+                    {
+                        "persona_id": r.id,
+                        "agent_id": int(r.agent_id),
+                        "full_name": r.full_name,
+                        "skipped_pinned": True,
+                        "behavioral_economics": spec.l0.behavioral_economics.model_dump(mode="json"),
+                    }
+                )
+                continue
+
+            if spec is None:
+                spec, _ = ground_persona(
+                    "exploratory_enriched",
+                    base_meta={
+                        "agent_id": int(r.agent_id),
+                        "full_name": r.full_name,
+                        "role_title": r.role_title,
+                        "role_code": r.role_code,
+                        "department": r.department,
+                        "group_type": r.group_type,
+                        "home_zone": r.home_zone,
+                        "profile_traits": traits,
+                    },
+                    population_prior=prior_obj,
+                    seed=int(payload.seed),
+                    existing_psych=psych,
+                )
+            else:
+                spec = spec.model_copy(deep=True)
+                bf_dict = spec.l0.big_five_anchor or (
+                    (psych or {}).get("big_five") if isinstance(psych, dict) else None
+                )
+                spec.l0.behavioral_economics = sample_behavioral_economics_traits(
+                    seed=int(payload.seed),
+                    agent_id=int(r.agent_id),
+                    population_prior=prior_obj,
+                    big_five=bf_dict if isinstance(bf_dict, dict) else None,
+                    pinned=bool(spec.l0.behavioral_economics.pinned) if not payload.respect_pinned else False,
+                )
+
+            r.identity_spec_json = spec.model_dump_json()
+            r.updated_at = _utcnow_iso()
+            session.add(r)
+            updated_count += 1
+            summary_rows.append(
+                {
+                    "persona_id": r.id,
+                    "agent_id": int(r.agent_id),
+                    "full_name": r.full_name,
+                    "skipped_pinned": False,
+                    "behavioral_economics": spec.l0.behavioral_economics.model_dump(mode="json"),
+                }
+            )
+
+        if payload.also_save_project_prior:
+            cur_hm = parse_humanity_mechanics_config(
+                getattr(proj, "humanity_mechanics_json", None)
+            )
+            cur_hm = cur_hm.model_copy(
+                update={
+                    "population_prior_preset": payload.preset,
+                    "population_prior": prior_obj,
+                }
+            )
+            proj.humanity_mechanics_json = cur_hm.model_dump_json()
+            proj.updated_at = _utcnow_iso()
+            session.add(proj)
+
+        session.commit()
+        for r in selected:
+            session.refresh(r)
+        return {
+            "success": True,
+            "seed": int(payload.seed),
+            "preset": payload.preset,
+            "respect_pinned": bool(payload.respect_pinned),
+            "updated_count": updated_count,
+            "skipped_pinned_count": skipped_pinned_count,
+            "personas_summary": summary_rows,
             "personas": [_serialize_persona(r) for r in selected],
         }
 
@@ -2221,6 +2488,723 @@ async def update_zone(project_id: str, zone_id: str, payload: ZoneUpdateRequest)
             "success": True,
             "zone": _serialize_zone(zone, persona_cnt),
         }
+
+
+class StampSettingsPatchRequest(BaseModel):
+    stamp_llm_config_id: str | None = None
+    stamp_model_override: str | None = Field(None, max_length=160)
+
+
+class StampGenerateRequest(BaseModel):
+    llm_config_id: str | None = None
+    model_override: str | None = Field(None, max_length=160)
+    generation_mode: Literal["auto", "raster", "svg"] = "auto"
+    art_style: Literal["simile_pixel", "illustrated_25d"] = "simile_pixel"
+    custom_prompt: str = Field("", max_length=1800)
+    reference_image_data_url: str | None = Field(None, max_length=9_000_000)
+    reference_fidelity: Literal["balanced", "strict", "creative"] = "balanced"
+
+
+class StampReferenceAnalyzeRequest(BaseModel):
+    llm_config_id: str | None = None
+    model_override: str | None = Field(None, max_length=160)
+    reference_image_data_url: str = Field(..., min_length=30, max_length=9_000_000)
+
+
+class StampPresetApplyRequest(BaseModel):
+    preset_id: str = Field(..., min_length=1, max_length=80)
+    stamp_scale: float | None = Field(None, ge=0.4, le=2.4)
+    stamp_anchor_x: float | None = Field(None, ge=0.1, le=0.9)
+    stamp_anchor_y: float | None = Field(None, ge=0.4, le=1.0)
+
+
+class StampTransformPatchRequest(BaseModel):
+    stamp_scale: float | None = Field(None, ge=0.4, le=2.4)
+    stamp_anchor_x: float | None = Field(None, ge=0.1, le=0.9)
+    stamp_anchor_y: float | None = Field(None, ge=0.4, le=1.0)
+
+
+class StampGenerate4AnglesRequest(BaseModel):
+    llm_config_id: str | None = None
+    model_override: str | None = Field(None, max_length=160)
+    art_style: Literal["simile_pixel", "illustrated_25d"] = "simile_pixel"
+    angles: list[Literal[90, 180, 270]] = Field(default_factory=lambda: [90, 180, 270])
+
+
+@router.get("/projects/{project_id}/stamps/catalog")
+async def get_stamp_catalog(project_id: str):
+    """Trả về kho mẫu Landmark 2:1 dựng sẵn, danh sách Provider AI đã cấu hình và thiết lập mặc định của dự án."""
+    import base64
+
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        proj = _require_project(session, project_id)
+        llm_rows = session.exec(select(PlatformLLMConfig).order_by(PlatformLLMConfig.name)).all()
+        presets_out = [
+            {
+                "id": p.id,
+                "label": p.label,
+                "description": p.description,
+                "zone_types": list(p.zone_types),
+                "recommended_scale": p.recommended_scale,
+                "anchor_x": p.anchor_x,
+                "anchor_y": p.anchor_y,
+                "preview_svg_data_url": (
+                    "data:image/svg+xml;base64,"
+                    + base64.b64encode(p.svg.encode("utf-8")).decode("ascii")
+                ),
+            }
+            for p in BUILTIN_STAMP_PRESETS
+        ]
+        providers_out = [serialize_llm_config(r) for r in llm_rows]
+        return {
+            "success": True,
+            "stamp_llm_config_id": getattr(proj, "stamp_llm_config_id", None),
+            "stamp_model_override": getattr(proj, "stamp_model_override", None),
+            "presets": presets_out,
+            "presets_3d": list_3d_presets(),
+            "providers": providers_out,
+        }
+
+
+@router.get("/projects/{project_id}/stamps/provider-models")
+async def get_stamp_provider_models(
+    project_id: str,
+    llm_config_id: str | None = Query(None),
+):
+    """Dò danh sách model (Raster PNG & Vector SVG) đang khả dụng từ Provider Gateway."""
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        proj = _require_project(session, project_id)
+        result = await fetch_provider_models(
+            session,
+            proj,
+            ws,
+            llm_config_id=llm_config_id,
+        )
+        return {"success": True, **result}
+
+
+@router.patch("/projects/{project_id}/stamps/settings")
+async def patch_project_stamp_settings(
+    project_id: str,
+    payload: StampSettingsPatchRequest,
+):
+    """Lưu Provider & Model ưu tiên sinh Landmark Stamp cho dự án."""
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        proj = _require_project(session, project_id)
+        if "stamp_llm_config_id" in payload.model_fields_set:
+            proj.stamp_llm_config_id = (payload.stamp_llm_config_id or "").strip() or None
+        if "stamp_model_override" in payload.model_fields_set:
+            proj.stamp_model_override = (payload.stamp_model_override or "").strip() or None
+        proj.updated_at = _utcnow_iso()
+        session.add(proj)
+        session.commit()
+        return {
+            "success": True,
+            "stamp_llm_config_id": proj.stamp_llm_config_id,
+            "stamp_model_override": proj.stamp_model_override,
+        }
+
+
+@router.post("/projects/{project_id}/zones/{zone_id}/stamp/analyze-reference")
+async def analyze_zone_stamp_reference_endpoint(
+    project_id: str,
+    zone_id: str,
+    payload: StampReferenceAnalyzeRequest,
+):
+    """Phân tích ảnh chụp thực tế Landmark bằng Vision LLM để gợi ý đặc tả kiến trúc 2.5D."""
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        proj = _require_project(session, project_id)
+        zone = session.get(UrbanSimZone, zone_id)
+        if zone is None or zone.project_id != project_id:
+            raise HTTPException(status_code=404, detail="Không tìm thấy Khu vực.")
+        result = await analyze_landmark_reference_photo(
+            session,
+            proj,
+            zone,
+            ws,
+            reference_image_data_url=payload.reference_image_data_url,
+            llm_config_id=payload.llm_config_id,
+            model_override=payload.model_override,
+        )
+        return {"success": True, **result}
+
+
+@router.post("/projects/{project_id}/zones/{zone_id}/stamp/generate")
+async def generate_zone_stamp_endpoint(
+    project_id: str,
+    zone_id: str,
+    payload: StampGenerateRequest,
+):
+    """Gọi AI Provider bên ngoài vẽ bản xem trước Stamp (PNG nền trong suốt hoặc Vector SVG 2:1), tùy chọn kèm ảnh chụp thực tế."""
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        proj = _require_project(session, project_id)
+        zone = session.get(UrbanSimZone, zone_id)
+        if zone is None or zone.project_id != project_id:
+            raise HTTPException(status_code=404, detail="Không tìm thấy Khu vực.")
+        preview = await generate_zone_landmark_stamp(
+            session,
+            proj,
+            zone,
+            ws,
+            llm_config_id=payload.llm_config_id,
+            model_override=payload.model_override,
+            generation_mode=payload.generation_mode,
+            art_style=payload.art_style,
+            custom_prompt=payload.custom_prompt,
+            reference_image_data_url=payload.reference_image_data_url,
+            reference_fidelity=payload.reference_fidelity,
+        )
+        return {"success": True, **preview}
+
+
+@router.post("/projects/{project_id}/zones/{zone_id}/stamp/generate-4-angles")
+async def generate_zone_stamp_4_angles_endpoint(
+    project_id: str,
+    zone_id: str,
+    payload: StampGenerate4AnglesRequest,
+):
+    """Sinh các góc xoay 90° / 180° / 270° từ Stamp góc 0° đang gắn trên Khu vực."""
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        proj = _require_project(session, project_id)
+        zone = session.get(UrbanSimZone, zone_id)
+        if zone is None or zone.project_id != project_id:
+            raise HTTPException(status_code=404, detail="Không tìm thấy Khu vực.")
+        res = await generate_zone_stamp_4_angles(
+            session,
+            proj,
+            zone,
+            ws,
+            llm_config_id=payload.llm_config_id,
+            model_override=payload.model_override,
+            art_style=payload.art_style,
+            target_angles=tuple(payload.angles or [90, 180, 270]),
+        )
+        return {
+            "success": True,
+            "zone": _serialize_zone(zone, 0),
+            "generated_angles": res["generated_angles"],
+            "failed_angles": res["failed_angles"],
+            "model_used": res["model_used"],
+            "provider": res["provider"],
+        }
+
+
+@router.post("/projects/{project_id}/zones/{zone_id}/stamp/upload")
+async def upload_zone_stamp_endpoint(
+    project_id: str,
+    zone_id: str,
+    file: UploadFile = File(...),
+    angle: int = Form(0),
+    stamp_scale: float = Form(1.0),
+    stamp_anchor_x: float = Form(0.5),
+    stamp_anchor_y: float = Form(0.85),
+    stamp_source: str = Form("upload"),
+    stamp_prompt: str = Form(""),
+    stamp_model: str = Form(""),
+):
+    """Lưu tệp Stamp PNG/WebP/SVG cho Khu vực theo góc 0/90/180/270 (tự sanitize SVG & kiểm tra kích thước raster)."""
+    if angle not in (0, 90, 180, 270):
+        raise HTTPException(status_code=400, detail="Góc xoay Stamp chỉ hỗ trợ 0, 90, 180 hoặc 270.")
+
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(status_code=400, detail="Tệp Stamp bị rỗng.")
+    if len(raw) > MAX_STAMP_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="Tệp Stamp vượt quá giới hạn 5 MB.")
+
+    fname_low = (file.filename or "").lower()
+    ctype_low = (file.content_type or "").lower()
+    is_svg = (
+        fname_low.endswith(".svg")
+        or "svg" in ctype_low
+        or raw.lstrip()[:64].lower().startswith((b"<svg", b"<?xml"))
+    )
+
+    if is_svg:
+        try:
+            clean_svg = sanitize_isometric_svg(raw.decode("utf-8", errors="replace"))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"SVG không hợp lệ: {exc}") from exc
+        ext = "svg"
+        bytes_to_save = clean_svg.encode("utf-8")
+    else:
+        ext = "webp" if raw.startswith(b"RIFF") else "png"
+        try:
+            parse_image_dimensions(raw, ext=ext)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"Ảnh Stamp PNG/WebP không hợp lệ: {exc}") from exc
+        bytes_to_save = raw
+
+    safe_scale = max(0.4, min(2.4, float(stamp_scale)))
+    safe_ax = max(0.1, min(0.9, float(stamp_anchor_x)))
+    safe_ay = max(0.4, min(1.0, float(stamp_anchor_y)))
+    safe_source = (stamp_source or "upload").strip()[:32] or "upload"
+
+    engine = get_engine(ws)
+    files_to_unlink: list[str] = []
+    with Session(engine) as session:
+        _require_project(session, project_id)
+        zone = session.get(UrbanSimZone, zone_id)
+        if zone is None or zone.project_id != project_id:
+            raise HTTPException(status_code=404, detail="Không tìm thấy Khu vực.")
+
+        angle_map = parse_stamp_angle_map(getattr(zone, "stamp_angle_images_json", None))
+        if angle == 0:
+            old_rel = (getattr(zone, "stamp_image_rel", None) or "").strip() or None
+            if old_rel:
+                files_to_unlink.append(old_rel)
+            files_to_unlink.extend(angle_map.values())
+
+            new_fname = f"stamp_{project_id}_{zone.id}_{uuid.uuid4().hex[:8]}.{ext}"
+            dest = resolve_urban_sim_stamp_image(ws, new_fname)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(bytes_to_save)
+
+            zone.stamp_image_rel = new_fname
+            zone.stamp_angle_images_json = None
+            zone.stamp_scale = safe_scale
+            zone.stamp_anchor_x = safe_ax
+            zone.stamp_anchor_y = safe_ay
+            zone.stamp_source = safe_source
+            zone.stamp_prompt = (stamp_prompt or "").strip()[:2000] or None
+            zone.stamp_model = (stamp_model or "").strip()[:160] or None
+        else:
+            if not (getattr(zone, "stamp_image_rel", None) or "").strip():
+                raise HTTPException(status_code=400, detail="Cần có Stamp góc 0° trước khi tải thêm góc xoay phụ.")
+            old_angle_rel = angle_map.get(str(angle))
+            if old_angle_rel:
+                files_to_unlink.append(old_angle_rel)
+            new_fname = f"stamp_{project_id}_{zone.id}_a{angle}_{uuid.uuid4().hex[:8]}.{ext}"
+            dest = resolve_urban_sim_stamp_image(ws, new_fname)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(bytes_to_save)
+            angle_map[str(angle)] = new_fname
+            zone.stamp_angle_images_json = json.dumps(angle_map, ensure_ascii=False)
+
+        zone.stamp_version = int(getattr(zone, "stamp_version", 0) or 0) + 1
+        session.add(zone)
+        session.commit()
+        session.refresh(zone)
+        serialized = _serialize_zone(zone, 0)
+
+    for rel_rm in files_to_unlink:
+        if rel_rm and rel_rm != serialized.get("stamp_image_url"):
+            try:
+                resolve_urban_sim_stamp_image(ws, rel_rm).unlink(missing_ok=True)
+            except HTTPException:
+                pass
+    return {"success": True, "zone": serialized}
+
+
+@router.post("/projects/{project_id}/zones/{zone_id}/stamp/preset")
+async def apply_zone_stamp_preset(
+    project_id: str,
+    zone_id: str,
+    payload: StampPresetApplyRequest,
+):
+    """Áp dụng 1 mẫu Isometric có sẵn trong Kho mẫu cho Khu vực."""
+    spec = get_stamp_preset_by_id(payload.preset_id)
+    if spec is None:
+        raise HTTPException(status_code=404, detail=f"Không tìm thấy mẫu '{payload.preset_id}'.")
+    clean_svg = sanitize_isometric_svg(spec.svg)
+
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    files_to_unlink: list[str] = []
+    with Session(engine) as session:
+        _require_project(session, project_id)
+        zone = session.get(UrbanSimZone, zone_id)
+        if zone is None or zone.project_id != project_id:
+            raise HTTPException(status_code=404, detail="Không tìm thấy Khu vực.")
+        old_rel = (getattr(zone, "stamp_image_rel", None) or "").strip() or None
+        if old_rel:
+            files_to_unlink.append(old_rel)
+        files_to_unlink.extend(
+            parse_stamp_angle_map(getattr(zone, "stamp_angle_images_json", None)).values()
+        )
+        new_fname = f"stamp_{project_id}_{zone.id}_{uuid.uuid4().hex[:8]}.svg"
+        dest = resolve_urban_sim_stamp_image(ws, new_fname)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(clean_svg, encoding="utf-8")
+
+        zone.stamp_image_rel = new_fname
+        zone.stamp_angle_images_json = None
+        zone.stamp_scale = float(payload.stamp_scale if payload.stamp_scale is not None else spec.recommended_scale)
+        zone.stamp_anchor_x = float(payload.stamp_anchor_x if payload.stamp_anchor_x is not None else spec.anchor_x)
+        zone.stamp_anchor_y = float(payload.stamp_anchor_y if payload.stamp_anchor_y is not None else spec.anchor_y)
+        zone.stamp_source = "preset"
+        zone.stamp_prompt = spec.label
+        zone.stamp_model = spec.id
+        zone.stamp_version = int(getattr(zone, "stamp_version", 0) or 0) + 1
+        session.add(zone)
+        session.commit()
+        session.refresh(zone)
+        serialized = _serialize_zone(zone, 0)
+
+    for rel_rm in files_to_unlink:
+        try:
+            resolve_urban_sim_stamp_image(ws, rel_rm).unlink(missing_ok=True)
+        except HTTPException:
+            pass
+    return {"success": True, "zone": serialized}
+
+
+@router.patch("/projects/{project_id}/zones/{zone_id}/stamp")
+async def patch_zone_stamp_transform(
+    project_id: str,
+    zone_id: str,
+    payload: StampTransformPatchRequest,
+):
+    """Điều chỉnh nhanh tỷ lệ & điểm neo chân đế cho Stamp đang gắn trên Khu vực."""
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        _require_project(session, project_id)
+        zone = session.get(UrbanSimZone, zone_id)
+        if zone is None or zone.project_id != project_id:
+            raise HTTPException(status_code=404, detail="Không tìm thấy Khu vực.")
+        if payload.stamp_scale is not None:
+            zone.stamp_scale = float(payload.stamp_scale)
+        if payload.stamp_anchor_x is not None:
+            zone.stamp_anchor_x = float(payload.stamp_anchor_x)
+        if payload.stamp_anchor_y is not None:
+            zone.stamp_anchor_y = float(payload.stamp_anchor_y)
+        zone.stamp_version = int(getattr(zone, "stamp_version", 0) or 0) + 1
+        session.add(zone)
+        session.commit()
+        session.refresh(zone)
+        return {"success": True, "zone": _serialize_zone(zone, 0)}
+
+
+@router.delete("/projects/{project_id}/zones/{zone_id}/stamp")
+async def delete_zone_stamp(project_id: str, zone_id: str):
+    """Gỡ bỏ Stamp (tất cả góc) để khu vực quay lại khối 2.5D Nấc 1 mặc định."""
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    files_to_unlink: list[str] = []
+    with Session(engine) as session:
+        _require_project(session, project_id)
+        zone = session.get(UrbanSimZone, zone_id)
+        if zone is None or zone.project_id != project_id:
+            raise HTTPException(status_code=404, detail="Không tìm thấy Khu vực.")
+        old_rel = (getattr(zone, "stamp_image_rel", None) or "").strip() or None
+        if old_rel:
+            files_to_unlink.append(old_rel)
+        files_to_unlink.extend(
+            parse_stamp_angle_map(getattr(zone, "stamp_angle_images_json", None)).values()
+        )
+        zone.stamp_image_rel = None
+        zone.stamp_angle_images_json = None
+        zone.stamp_source = None
+        zone.stamp_prompt = None
+        zone.stamp_model = None
+        zone.stamp_scale = 1.0
+        zone.stamp_anchor_x = 0.5
+        zone.stamp_anchor_y = 0.85
+        zone.stamp_version = int(getattr(zone, "stamp_version", 0) or 0) + 1
+        session.add(zone)
+        session.commit()
+        session.refresh(zone)
+        serialized = _serialize_zone(zone, 0)
+
+    for rel_rm in files_to_unlink:
+        try:
+            resolve_urban_sim_stamp_image(ws, rel_rm).unlink(missing_ok=True)
+        except HTTPException:
+            pass
+    return {"success": True, "zone": serialized}
+
+
+@router.get("/projects/{project_id}/zones/{zone_id}/stamp/image")
+async def get_zone_stamp_image(
+    project_id: str,
+    zone_id: str,
+    angle: int = Query(0),
+):
+    """Phục vụ tệp ảnh Landmark Stamp (PNG/WebP/SVG) theo góc xoay 0/90/180/270 với header bảo mật chống XSS."""
+    if angle not in VALID_STAMP_ANGLES:
+        raise HTTPException(
+            status_code=400,
+            detail="Góc xoay Stamp không hợp lệ (chỉ chấp nhận 0, 90, 180, 270).",
+        )
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        _require_project(session, project_id)
+        zone = session.get(UrbanSimZone, zone_id)
+        if zone is None or zone.project_id != project_id:
+            raise HTTPException(status_code=404, detail="Không tìm thấy Khu vực.")
+        if angle == 0:
+            rel = (getattr(zone, "stamp_image_rel", None) or "").strip()
+        else:
+            angle_map = parse_stamp_angle_map(getattr(zone, "stamp_angle_images_json", None))
+            rel = (angle_map.get(str(angle)) or "").strip()
+            if not rel:
+                rel = (getattr(zone, "stamp_image_rel", None) or "").strip()
+        if not rel:
+            raise HTTPException(status_code=404, detail="Khu vực này chưa gắn Stamp.")
+        img_path = resolve_urban_sim_stamp_image(ws, rel)
+        if not img_path.is_file():
+            raise HTTPException(status_code=404, detail="Không tìm thấy tệp ảnh Stamp.")
+        headers = {"X-Content-Type-Options": "nosniff", "Cache-Control": "public, max-age=300"}
+        if img_path.suffix.lower() == ".svg":
+            headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'"
+            return FileResponse(img_path, media_type="image/svg+xml", headers=headers)
+        return FileResponse(img_path, headers=headers)
+
+
+class Model3DGenerateRequest(BaseModel):
+    llm_config_id: str | None = None
+    model_override: str | None = Field(None, max_length=160)
+    custom_prompt: str = Field("", max_length=1500)
+    reference_image_data_url: str | None = None
+    use_existing_stamp_as_reference: bool = False
+    apply_immediately: bool = False
+
+
+class Model3DSpecSaveRequest(BaseModel):
+    spec: dict[str, Any] | None = None
+    preset_id: str | None = Field(None, max_length=80)
+    model_3d_source: str | None = Field(None, max_length=32)
+    model_3d_model: str | None = Field(None, max_length=160)
+
+
+@router.post("/projects/{project_id}/zones/{zone_id}/model-3d/generate")
+async def generate_zone_3d_model_endpoint(
+    project_id: str,
+    zone_id: str,
+    payload: Model3DGenerateRequest,
+):
+    """Sinh bản vẽ tham số ParametricBuilding3DSpec từ LLM/VLM (Cloud hoặc Local Ollama/vLLM)."""
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        proj = _require_project(session, project_id)
+        zone = session.get(UrbanSimZone, zone_id)
+        if zone is None or zone.project_id != project_id:
+            raise HTTPException(status_code=404, detail="Không tìm thấy Khu vực.")
+
+        gen = await generate_zone_3d_blueprint(
+            session,
+            proj,
+            zone,
+            ws,
+            llm_config_id=payload.llm_config_id,
+            model_override=payload.model_override,
+            custom_prompt=payload.custom_prompt,
+            reference_image_data_url=payload.reference_image_data_url,
+            use_existing_stamp_as_reference=payload.use_existing_stamp_as_reference,
+        )
+        zone_out: dict[str, Any] | None = None
+        old_glb: str | None = None
+        if payload.apply_immediately:
+            old_glb = (getattr(zone, "model_3d_glb_rel", None) or "").strip() or None
+            zone.model_3d_spec_json = json.dumps(gen["spec"], ensure_ascii=False)
+            zone.model_3d_glb_rel = None
+            zone.model_3d_source = "llm_parametric"
+            zone.model_3d_model = str(gen["model_used"])[:160]
+            zone.model_3d_version = int(getattr(zone, "model_3d_version", 0) or 0) + 1
+            session.add(zone)
+            session.commit()
+            session.refresh(zone)
+            zone_out = _serialize_zone(zone, 0)
+
+    if old_glb:
+        try:
+            resolve_urban_sim_3d_model(ws, old_glb).unlink(missing_ok=True)
+        except HTTPException:
+            pass
+    return {"success": True, **gen, "zone": zone_out}
+
+
+@router.put("/projects/{project_id}/zones/{zone_id}/model-3d/spec")
+async def save_zone_3d_spec_endpoint(
+    project_id: str,
+    zone_id: str,
+    payload: Model3DSpecSaveRequest,
+):
+    """Lưu bản vẽ 3D (Parametric JSON, Preset 3D sẵn có hoặc chế độ 4-View Stamp Billboard)."""
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    old_glb: str | None = None
+    with Session(engine) as session:
+        _require_project(session, project_id)
+        zone = session.get(UrbanSimZone, zone_id)
+        if zone is None or zone.project_id != project_id:
+            raise HTTPException(status_code=404, detail="Không tìm thấy Khu vực.")
+
+        old_glb = (getattr(zone, "model_3d_glb_rel", None) or "").strip() or None
+        source = (payload.model_3d_source or "").strip()[:32]
+        if payload.preset_id:
+            preset = get_3d_preset_by_id(payload.preset_id)
+            if preset is None:
+                raise HTTPException(status_code=404, detail=f"Không tìm thấy Preset 3D '{payload.preset_id}'.")
+            norm_spec = normalize_3d_spec(preset.spec, zone.zone_type)
+            zone.model_3d_spec_json = json.dumps(norm_spec, ensure_ascii=False)
+            zone.model_3d_source = source or "preset_3d"
+            zone.model_3d_model = (payload.model_3d_model or preset.id).strip()[:160]
+            zone.model_3d_glb_rel = None
+        elif source == "stamp_billboard":
+            if not (getattr(zone, "stamp_image_rel", None) or "").strip():
+                raise HTTPException(
+                    status_code=400,
+                    detail="Khu vực này chưa có Landmark Stamp 2.5D để làm Billboard 3D.",
+                )
+            zone.model_3d_source = "stamp_billboard"
+            zone.model_3d_model = "4-view-billboard"
+            zone.model_3d_glb_rel = None
+            if payload.spec is not None:
+                norm_spec = normalize_3d_spec(payload.spec, zone.zone_type)
+                zone.model_3d_spec_json = json.dumps(norm_spec, ensure_ascii=False)
+        else:
+            if payload.spec is None:
+                raise HTTPException(status_code=400, detail="Thiếu dữ liệu cấu hình 3D (spec hoặc preset_id).")
+            norm_spec = normalize_3d_spec(payload.spec, zone.zone_type)
+            zone.model_3d_spec_json = json.dumps(norm_spec, ensure_ascii=False)
+            zone.model_3d_source = source or "llm_parametric"
+            zone.model_3d_model = (payload.model_3d_model or zone.model_3d_model or "manual").strip()[:160]
+            zone.model_3d_glb_rel = None
+
+        zone.model_3d_version = int(getattr(zone, "model_3d_version", 0) or 0) + 1
+        session.add(zone)
+        session.commit()
+        session.refresh(zone)
+        serialized = _serialize_zone(zone, 0)
+
+    if old_glb:
+        try:
+            resolve_urban_sim_3d_model(ws, old_glb).unlink(missing_ok=True)
+        except HTTPException:
+            pass
+    return {"success": True, "zone": serialized}
+
+
+@router.post("/projects/{project_id}/zones/{zone_id}/model-3d/upload-glb")
+async def upload_zone_3d_glb_endpoint(
+    project_id: str,
+    zone_id: str,
+    file: UploadFile = File(...),
+):
+    """Tải lên tệp mô hình 3D chuẩn nhị phân glTF 2.0 (.glb <= 15 MB) tùy chọn cho khu vực."""
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    raw = await file.read()
+    if len(raw) > MAX_GLB_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="Tệp .glb vượt quá giới hạn tối đa 15 MB.")
+    try:
+        meta = validate_glb_bytes(raw)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    engine = get_engine(ws)
+    old_glb: str | None = None
+    with Session(engine) as session:
+        _require_project(session, project_id)
+        zone = session.get(UrbanSimZone, zone_id)
+        if zone is None or zone.project_id != project_id:
+            raise HTTPException(status_code=404, detail="Không tìm thấy Khu vực.")
+        old_glb = (getattr(zone, "model_3d_glb_rel", None) or "").strip() or None
+        new_fname = f"m3d_{project_id}_{zone.id}_{uuid.uuid4().hex[:8]}.glb"
+        dest = resolve_urban_sim_3d_model(ws, new_fname)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(raw)
+
+        zone.model_3d_glb_rel = new_fname
+        zone.model_3d_source = "upload_glb"
+        zone.model_3d_model = (file.filename or new_fname)[:160]
+        zone.model_3d_version = int(getattr(zone, "model_3d_version", 0) or 0) + 1
+        session.add(zone)
+        session.commit()
+        session.refresh(zone)
+        serialized = _serialize_zone(zone, 0)
+
+    if old_glb and old_glb != getattr(zone, "model_3d_glb_rel", None):
+        try:
+            resolve_urban_sim_3d_model(ws, old_glb).unlink(missing_ok=True)
+        except HTTPException:
+            pass
+    return {"success": True, "glb_meta": meta, "zone": serialized}
+
+
+@router.get("/projects/{project_id}/zones/{zone_id}/model-3d/glb")
+async def get_zone_3d_glb_endpoint(project_id: str, zone_id: str):
+    """Phục vụ tệp mô hình 3D (.glb) đã tải lên cho Three.js GLTFLoader."""
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        _require_project(session, project_id)
+        zone = session.get(UrbanSimZone, zone_id)
+        if zone is None or zone.project_id != project_id:
+            raise HTTPException(status_code=404, detail="Không tìm thấy Khu vực.")
+        rel = (getattr(zone, "model_3d_glb_rel", None) or "").strip()
+        if not rel:
+            raise HTTPException(status_code=404, detail="Khu vực này chưa gắn tệp mô hình .glb.")
+        glb_path = resolve_urban_sim_3d_model(ws, rel)
+        if not glb_path.is_file():
+            raise HTTPException(status_code=404, detail="Không tìm thấy tệp .glb trên ổ đĩa.")
+        return FileResponse(
+            glb_path,
+            media_type="model/gltf-binary",
+            headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "public, max-age=300"},
+        )
+
+
+@router.delete("/projects/{project_id}/zones/{zone_id}/model-3d")
+async def delete_zone_3d_model_endpoint(project_id: str, zone_id: str):
+    """Gỡ bỏ cấu hình mô hình 3D tùy biến & xóa tệp .glb (quay về khối 3D tự động mặc định)."""
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    old_glb: str | None = None
+    with Session(engine) as session:
+        _require_project(session, project_id)
+        zone = session.get(UrbanSimZone, zone_id)
+        if zone is None or zone.project_id != project_id:
+            raise HTTPException(status_code=404, detail="Không tìm thấy Khu vực.")
+        old_glb = (getattr(zone, "model_3d_glb_rel", None) or "").strip() or None
+        zone.model_3d_spec_json = None
+        zone.model_3d_glb_rel = None
+        zone.model_3d_source = None
+        zone.model_3d_model = None
+        zone.model_3d_version = int(getattr(zone, "model_3d_version", 0) or 0) + 1
+        session.add(zone)
+        session.commit()
+        session.refresh(zone)
+        serialized = _serialize_zone(zone, 0)
+
+    if old_glb:
+        try:
+            resolve_urban_sim_3d_model(ws, old_glb).unlink(missing_ok=True)
+        except HTTPException:
+            pass
+    return {"success": True, "zone": serialized}
 
 
 @router.put("/projects/{project_id}/zones/{zone_id}/personas")
@@ -3151,6 +4135,18 @@ def _extract_run_sim_clock(
         "end_sim_time": end_raw,
         "tick_seconds": tick_seconds,
         "tick_mode": tick_mode,
+        "fractal_signal_reason": str(step_meta.get("fractal_signal_reason") or ""),
+        "drainage_steps_executed": int(step_meta.get("drainage_steps_executed") or 0),
+        "pending_drainage_items": (
+            step_meta.get("pending_drainage_items")
+            if isinstance(step_meta.get("pending_drainage_items"), dict)
+            else {}
+        ),
+        "tick_history": (
+            list(step_meta.get("tick_history") or [])[-20:]
+            if isinstance(step_meta.get("tick_history"), list)
+            else []
+        ),
         "elapsed_seconds": elapsed_seconds,
         "tick_started_at": tick_started_dt.isoformat(),
         "estimated_tick_wall_seconds": est_wall_sec,
@@ -3236,6 +4232,13 @@ def _read_agent_workspace_summary(run_dir: Path, agent_id: int) -> dict[str, Any
         "thought_source": None,
         "active_llm_role": None,
         "active_llm_model": None,
+        "chosen_impulse": None,
+        "emotion_tag": None,
+        "patience_remaining": None,
+        "contradiction_triggered": None,
+        "behavioral_lane": None,
+        "stress_history": [],
+        "last_friction_reason": None,
         "attention_narrowed": False,
         "routine_disrupted": False,
         "routine_disruption_reason": None,
@@ -3341,6 +4344,15 @@ def _read_agent_workspace_summary(run_dir: Path, agent_id: int) -> dict[str, Any
     att_last = _read_tail_jsonl_last(agent_root / "state" / "attention_events.jsonl")
     dis_last = _read_tail_jsonl_last(agent_root / "state" / "routine_disruptions.jsonl")
     ref_items = _read_tail_jsonl_items(agent_root / "memory" / "reflections.jsonl", limit=3)
+    hs_file = _read_json_file(agent_root / "state" / "human_state.json")
+    if isinstance(hs_file, dict):
+        raw_hist = hs_file.get("stress_history")
+        if isinstance(raw_hist, list) and raw_hist:
+            out["stress_history"] = [pt for pt in raw_hist[-16:] if isinstance(pt, dict)]
+        if hs_file.get("last_friction_reason"):
+            out["last_friction_reason"] = _clean_live_snippet(
+                hs_file.get("last_friction_reason"), 160
+            ) or None
 
     if att_last and bool(att_last.get("attention_narrowed")):
         out["attention_narrowed"] = True
@@ -3368,6 +4380,18 @@ def _read_agent_workspace_summary(run_dir: Path, agent_id: int) -> dict[str, Any
             out["thought_source"] = "gpu_stance"
         out["active_llm_role"] = str(pulse.get("llm_role") or "") or None
         out["active_llm_model"] = str(pulse.get("llm_model") or "") or None
+        out["chosen_impulse"] = str(pulse.get("chosen_impulse") or "") or None
+        out["emotion_tag"] = str(pulse.get("emotion_tag") or "") or None
+        if pulse.get("patience_remaining") is not None:
+            try:
+                out["patience_remaining"] = float(pulse["patience_remaining"])
+            except (TypeError, ValueError):
+                pass
+        if pulse.get("contradiction_triggered"):
+            out["contradiction_triggered"] = _clean_live_snippet(
+                pulse.get("contradiction_triggered"), 180
+            ) or None
+        out["behavioral_lane"] = str(pulse.get("behavioral_lane") or "") or None
         if pulse.get("attention_narrowed"):
             out["attention_narrowed"] = True
         if pulse.get("routine_disrupted"):
@@ -3504,9 +4528,22 @@ async def get_run_state(
         snap = _read_json_file(run_dir / "init" / "digital_map_snapshot.json")
         has_snapshot = isinstance(snap, dict) and isinstance(snap.get("zones"), list)
         if has_snapshot:
-            zones_source: list[dict[str, Any]] = [
-                dict(z) for z in snap.get("zones", []) if isinstance(z, dict)
-            ]
+            db_zones_for_stamps = session.exec(
+                select(UrbanSimZone).where(UrbanSimZone.project_id == project_id)
+            ).all()
+            stamp_by_zkey = {
+                dz.zone_key: {"id": dz.id, **_zone_stamp_fields(project_id, dz)}
+                for dz in db_zones_for_stamps
+            }
+            zones_source: list[dict[str, Any]] = []
+            for raw_z in snap.get("zones", []):
+                if not isinstance(raw_z, dict):
+                    continue
+                zc = dict(raw_z)
+                st_fields = stamp_by_zkey.get(str(zc.get("zone_key") or ""))
+                if st_fields:
+                    zc.update(st_fields)
+                zones_source.append(zc)
             checkpoints_source: list[dict[str, Any]] = (
                 []
                 if delta_incremental
@@ -3566,6 +4603,7 @@ async def get_run_state(
                     "center_y_pct": getattr(z, "center_y_pct", None),
                     "polygon_points": parse_polygon_json(getattr(z, "polygon_points_json", None)),
                     "fill_color": getattr(z, "fill_color", None),
+                    **_zone_stamp_fields(project_id, z),
                 }
                 for z in db_zones
             ]
@@ -3656,12 +4694,100 @@ async def get_run_state(
         if isinstance(household_env_state.get("agent_to_hh"), dict)
         else {}
     )
+    persona_name_map = {int(p.agent_id): str(p.full_name) for p in personas}
+    raw_rels_map = social_env_state.get("relationships") if isinstance(social_env_state.get("relationships"), dict) else {}
+    trust_edges_all: list[dict[str, Any]] = []
+    trust_values: list[float] = []
+    broken_promises_total = 0
+    for src_k, edges_list in raw_rels_map.items():
+        if not isinstance(edges_list, list):
+            continue
+        try:
+            src_id = int(src_k)
+        except (TypeError, ValueError):
+            continue
+        for edge in edges_list:
+            if not isinstance(edge, dict) or edge.get("target_agent_id") is None:
+                continue
+            dst_id = int(edge["target_agent_id"])
+            t_score = float(edge.get("trust_score") if edge.get("trust_score") is not None else edge.get("strength", 0.5))
+            warmth = float(edge.get("emotional_warmth") if edge.get("emotional_warmth") is not None else 0.0)
+            bp_cnt = int(edge.get("broken_promise_count") or 0)
+            inter_cnt = int(edge.get("interaction_count") or 0)
+            trust_values.append(t_score)
+            broken_promises_total += bp_cnt
+            trust_edges_all.append(
+                {
+                    "src_id": src_id,
+                    "src_name": persona_name_map.get(src_id, f"#{src_id}"),
+                    "dst_id": dst_id,
+                    "dst_name": persona_name_map.get(dst_id, f"#{dst_id}"),
+                    "relation": str(edge.get("relation") or "acquaintance"),
+                    "trust_score": round(t_score, 3),
+                    "emotional_warmth": round(warmth, 3),
+                    "broken_promise_count": bp_cnt,
+                    "interaction_count": inter_cnt,
+                    "last_sentiment": str(edge.get("last_sentiment") or "neutral"),
+                }
+            )
+    trust_edges_all.sort(
+        key=lambda e: (
+            -int(e["broken_promise_count"]),
+            -int(e["interaction_count"]),
+            -float(e["trust_score"]),
+        )
+    )
+
+    raw_info_items = social_env_state.get("info_items") if isinstance(social_env_state.get("info_items"), dict) else {}
+    chains_by_root: dict[str, list[dict[str, Any]]] = {}
+    for item in raw_info_items.values():
+        if not isinstance(item, dict):
+            continue
+        rid = str(item.get("root_item_id") or item.get("item_id") or "")
+        if rid:
+            chains_by_root.setdefault(rid, []).append(item)
+    rumor_traces: list[dict[str, Any]] = []
+    for rid, hops in chains_by_root.items():
+        if not any(int(h.get("hop_count") or 0) >= 1 for h in hops):
+            continue
+        hops_sorted = sorted(hops, key=lambda h: (int(h.get("hop_count") or 0), str(h.get("item_id") or "")))
+        max_drift = max(float(h.get("drift_score") or 0.0) for h in hops_sorted)
+        rumor_traces.append(
+            {
+                "root_item_id": rid,
+                "topic": str(hops_sorted[0].get("topic") or "Tin tức nội khu"),
+                "original_content": str(hops_sorted[0].get("original_content") or hops_sorted[0].get("content") or "")[:220],
+                "max_hop": max(int(h.get("hop_count") or 0) for h in hops_sorted),
+                "max_drift_score": round(max_drift, 3),
+                "hops": [
+                    {
+                        "item_id": str(h.get("item_id") or ""),
+                        "hop_count": int(h.get("hop_count") or 0),
+                        "channel": str(h.get("source_channel") or ""),
+                        "content": str(h.get("content") or "")[:220],
+                        "credibility": round(float(h.get("credibility") or 0.8), 3),
+                        "drift_score": round(float(h.get("drift_score") or 0.0), 3),
+                        "drift_markers": list(h.get("drift_markers") or []),
+                    }
+                    for h in hops_sorted[:8]
+                ],
+            }
+        )
+    rumor_traces.sort(key=lambda t: (-float(t["max_drift_score"]), -int(t["max_hop"])))
+
     social_summary = {
-        "total_information_items": len(social_env_state.get("info_items") or {}) if isinstance(social_env_state.get("info_items"), dict) else 0,
+        "total_information_items": len(raw_info_items),
         "total_group_posts": sum(len(v) for v in (social_env_state.get("group_posts") or {}).values() if isinstance(v, list)) if isinstance(social_env_state.get("group_posts"), dict) else 0,
         "total_direct_social_messages": sum(len(v) for v in (social_env_state.get("direct_messages") or {}).values() if isinstance(v, list)) if isinstance(social_env_state.get("direct_messages"), dict) else 0,
         "total_households": len(hh_by_id),
         "evacuating_households": sum(1 for h in hh_by_id.values() if isinstance(h, dict) and h.get("evacuation_status") == "EVACUATING"),
+        "avg_trust_score": round(sum(trust_values) / len(trust_values), 3) if trust_values else 0.0,
+        "broken_promises_total": int(broken_promises_total),
+        "rumor_drift_count": int(social_env_state.get("rumor_drift_count") or 0),
+        "mundane_chats_count": int(social_env_state.get("mundane_chats_count") or 0),
+        "emotional_contagion_events": int(social_env_state.get("emotional_contagion_count") or 0),
+        "trust_edges": trust_edges_all[:30],
+        "rumor_traces": rumor_traces[:8],
     }
     llm_raw = _read_json_file(run_dir / LLM_STATS_JSON)
     cost_info = compute_run_cost(llm_raw)
@@ -3862,6 +4988,19 @@ async def get_run_state(
         trail_list = list(agent_trails.get(aid_int) or [])
         raw_hs = human_states_map.get(aid_str)
         hs_snapshot = dict(raw_hs) if isinstance(raw_hs, dict) else None
+        if hs_snapshot is not None:
+            env_hist = (
+                (human_state_env.get("stress_history") or {}).get(aid_str)
+                if isinstance(human_state_env, dict) and isinstance(human_state_env.get("stress_history"), dict)
+                else None
+            )
+            hs_snapshot["stress_history"] = (
+                [pt for pt in env_hist[-16:] if isinstance(pt, dict)]
+                if isinstance(env_hist, list) and env_hist
+                else ws_summary["stress_history"]
+            )
+            if not hs_snapshot.get("last_friction_reason") and ws_summary["last_friction_reason"]:
+                hs_snapshot["last_friction_reason"] = ws_summary["last_friction_reason"]
         life_state_val = str((hs_snapshot or {}).get("life_state") or "ACTIVE")
         if life_state_val == "DECEASED":
             life_state_val = "HOSPITALIZED"
@@ -3937,6 +5076,11 @@ async def get_run_state(
                 ),
                 "active_llm_role": ws_summary["active_llm_role"],
                 "active_llm_model": ws_summary["active_llm_model"],
+                "chosen_impulse": ws_summary["chosen_impulse"],
+                "emotion_tag": ws_summary["emotion_tag"],
+                "patience_remaining": ws_summary["patience_remaining"],
+                "contradiction_triggered": ws_summary["contradiction_triggered"],
+                "behavioral_lane": ws_summary["behavioral_lane"],
                 "attention_narrowed": ws_summary["attention_narrowed"],
                 "routine_disrupted": ws_summary["routine_disrupted"],
                 "routine_disruption_reason": ws_summary["routine_disruption_reason"],
@@ -3999,6 +5143,19 @@ async def get_run_state(
                     "center_y_pct": z.get("center_y_pct"),
                     "polygon_points": z.get("polygon_points"),
                     "fill_color": z.get("fill_color"),
+                    "stamp_image_url": z.get("stamp_image_url"),
+                    "stamp_angle_urls": z.get("stamp_angle_urls"),
+                    "stamp_scale": z.get("stamp_scale"),
+                    "stamp_anchor_x": z.get("stamp_anchor_x"),
+                    "stamp_anchor_y": z.get("stamp_anchor_y"),
+                    "stamp_source": z.get("stamp_source"),
+                    "stamp_model": z.get("stamp_model"),
+                    "stamp_version": z.get("stamp_version"),
+                    "model_3d_spec": z.get("model_3d_spec"),
+                    "model_3d_glb_url": z.get("model_3d_glb_url"),
+                    "model_3d_source": z.get("model_3d_source"),
+                    "model_3d_model": z.get("model_3d_model"),
+                    "model_3d_version": z.get("model_3d_version"),
                     "open_incident_count": len(open_inc_here),
                     "agents_here": agents_here,
                     "open_incidents": open_inc_here,
@@ -4513,6 +5670,7 @@ async def get_run_playback(
                 "center_y_pct": getattr(z, "center_y_pct", None),
                 "polygon_points": parse_polygon_json(getattr(z, "polygon_points_json", None)),
                 "fill_color": getattr(z, "fill_color", None),
+                **_zone_stamp_fields(project_id, z),
             }
             for z in db_zones
         ]
@@ -5418,6 +6576,7 @@ class ExperimentVariantSpec(BaseModel):
     enable_emergency_skills: bool = False
     disable_portal_env: bool | None = None
     connector_cache_mode_override: Literal["live", "record", "replay", "frozen"] | None = None
+    humanity_overrides: dict[str, Any] = Field(default_factory=dict)
 
 
 class ExperimentBatchCreateRequest(BaseModel):
@@ -6210,12 +7369,14 @@ async def get_humanity_charter_scorecard(project_id: str):
     g2_p = _resolve_charter_artifact_path("gate_g2/g2_verification_report.json")
     g3_p = _resolve_charter_artifact_path("gate_g3/g3_ablation_and_audit_report.json")
     g4_p = _resolve_charter_artifact_path("gate_g4/final_charter_attestation.json")
+    h3_p = _resolve_charter_artifact_path("gate_h3/h3_verification_report.json")
 
     g0_data = _read_json_file(g0_p) if g0_p else {}
     g1_data = _read_json_file(g1_p) if g1_p else {}
     g2_data = _read_json_file(g2_p) if g2_p else {}
     g3_data = _read_json_file(g3_p) if g3_p else {}
     g4_data = _read_json_file(g4_p) if g4_p else {}
+    h3_data = _read_json_file(h3_p) if h3_p else {}
 
     g0_a = ((g0_data.get("suites") or {}).get("A") or {}).get("runs") or []
     g0_a0 = g0_a[0].get("metrics") if g0_a else {}
@@ -6593,6 +7754,17 @@ async def get_humanity_charter_scorecard(project_id: str):
         "g4_amendments": g4_data.get("amendments") if has_g4 else [],
         "g4_lora_pipeline_status": g4_data.get("lora_pipeline_status") if has_g4 else None,
         "g4_project_calibrations": project_cal_records,
+        "h3_report": h3_data if isinstance(h3_data, dict) and h3_data else None,
+        "h3_ablation_rows": (
+            ((h3_data.get("exp2_true_ablation") or {}).get("rows") or [])
+            if isinstance(h3_data, dict)
+            else []
+        ),
+        "h3_behavioral_domains": (
+            ((h3_data.get("exp1_behavioral_debiasing") or {}).get("domains") or [])
+            if isinstance(h3_data, dict)
+            else []
+        ),
         "voice_samples": g1_data.get("voice_samples") or [],
         "g2_query_examples": g2_data.get("query_examples") or [],
         "demo_run_id": demo_run.id if demo_run is not None else None,
@@ -7030,6 +8202,305 @@ async def get_run_scientific_audit_html(
         _, run, run_dir = _require_run_and_dir(session, ws, project_id, run_id)
         payload = build_run_scientific_audit(run_dir, run=run, force_refresh=refresh)
         return HTMLResponse(content=render_run_scientific_audit_html(payload))
+
+
+def _load_project_persona_dicts(session: Session, project_id: str) -> list[dict[str, Any]]:
+    rows = list(
+        session.exec(
+            select(UrbanSimPersona)
+            .where(UrbanSimPersona.project_id == project_id)
+            .order_by(UrbanSimPersona.agent_id)
+        ).all()
+    )
+    return [
+        {
+            "id": p.id,
+            "agent_id": int(p.agent_id),
+            "full_name": p.full_name,
+            "role_code": p.role_code,
+            "role_title": p.role_title,
+            "department": p.department,
+            "group_type": p.group_type,
+            "home_zone": p.home_zone,
+            "software_access_enabled": bool(p.software_access_enabled),
+            "is_active": bool(p.is_active),
+        }
+        for p in rows
+    ]
+
+
+@router.get("/research-dashboard-templates")
+async def list_research_dashboard_templates():
+    """Trả danh sách mẫu Bộ Dashboard Nghiên cứu chuẩn hóa theo từng nhóm đối tượng."""
+    return {"success": True, "templates": get_research_dashboard_templates()}
+
+
+@router.get("/projects/{project_id}/research-dashboards")
+async def list_project_research_dashboards(project_id: str):
+    """Liệt kê toàn bộ các Bộ Dashboard nghiên cứu đã thiết lập cho dự án kèm preview đối tượng khớp."""
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        _require_project(session, project_id)
+        personas = _load_project_persona_dicts(session, project_id)
+        rows = list(
+            session.exec(
+                select(UrbanSimResearchDashboard)
+                .where(UrbanSimResearchDashboard.project_id == project_id)
+                .order_by(UrbanSimResearchDashboard.sort_order, UrbanSimResearchDashboard.created_at)
+            ).all()
+        )
+        items: list[dict[str, Any]] = []
+        for row in rows:
+            d = dashboard_row_to_dict(row)
+            sel = ResearchTargetSelector.model_validate(d.get("target_selector") or {})
+            matched = resolve_target_personas(personas, sel)
+            d["matched_count"] = len(matched)
+            d["matched_agent_ids"] = [int(m["agent_id"]) for m in matched]
+            d["matched_preview_names"] = [
+                f"#{m['agent_id']} {m['full_name']}" for m in matched[:8]
+            ]
+            items.append(d)
+        return {"success": True, "dashboards": items, "total_active_personas": sum(1 for p in personas if p.get("is_active", True))}
+
+
+@router.post("/projects/{project_id}/research-dashboards", status_code=201)
+async def create_project_research_dashboard(
+    project_id: str,
+    payload: ResearchDashboardConfigPayload,
+):
+    """Tạo một Bộ Dashboard & Bảng hỏi Nghiên cứu độc lập mới với tập đối tượng chọn riêng."""
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        _require_project(session, project_id)
+        personas = _load_project_persona_dicts(session, project_id)
+        row = UrbanSimResearchDashboard(
+            project_id=project_id,
+            name=payload.name.strip(),
+            description=payload.description.strip(),
+            research_topic=payload.research_topic.strip(),
+            enabled=payload.enabled,
+            auto_run_post_simulation=payload.auto_run_post_simulation,
+            tone_mode=payload.tone_mode,
+            target_selector_json=payload.target_selector.model_dump_json(),
+            activity_categories_json=json.dumps(
+                [c.model_dump() for c in payload.activity_categories], ensure_ascii=False
+            ),
+            questions_json=json.dumps(
+                [q.model_dump() for q in payload.questions], ensure_ascii=False
+            ),
+            sort_order=int(payload.sort_order or 0),
+        )
+        session.add(row)
+        session.commit()
+        session.refresh(row)
+        d = dashboard_row_to_dict(row)
+        matched = resolve_target_personas(personas, payload.target_selector)
+        d["matched_count"] = len(matched)
+        d["matched_agent_ids"] = [int(m["agent_id"]) for m in matched]
+        return {"success": True, "dashboard": d}
+
+
+@router.put("/projects/{project_id}/research-dashboards/{dashboard_id}")
+async def update_project_research_dashboard(
+    project_id: str,
+    dashboard_id: str,
+    payload: ResearchDashboardConfigPayload,
+):
+    """Cập nhật cấu hình, đối tượng chọn hoặc câu hỏi của 1 Bộ Dashboard."""
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        _require_project(session, project_id)
+        row = session.get(UrbanSimResearchDashboard, dashboard_id)
+        if row is None or row.project_id != project_id:
+            raise HTTPException(status_code=404, detail="Không tìm thấy Bộ Dashboard nghiên cứu.")
+        row.name = payload.name.strip()
+        row.description = payload.description.strip()
+        row.research_topic = payload.research_topic.strip()
+        row.enabled = payload.enabled
+        row.auto_run_post_simulation = payload.auto_run_post_simulation
+        row.tone_mode = payload.tone_mode
+        row.target_selector_json = payload.target_selector.model_dump_json()
+        row.activity_categories_json = json.dumps(
+            [c.model_dump() for c in payload.activity_categories], ensure_ascii=False
+        )
+        row.questions_json = json.dumps(
+            [q.model_dump() for q in payload.questions], ensure_ascii=False
+        )
+        row.sort_order = int(payload.sort_order or 0)
+        row.updated_at = _utcnow_iso()
+        session.add(row)
+        session.commit()
+        session.refresh(row)
+        personas = _load_project_persona_dicts(session, project_id)
+        d = dashboard_row_to_dict(row)
+        matched = resolve_target_personas(personas, payload.target_selector)
+        d["matched_count"] = len(matched)
+        d["matched_agent_ids"] = [int(m["agent_id"]) for m in matched]
+        return {"success": True, "dashboard": d}
+
+
+@router.delete("/projects/{project_id}/research-dashboards/{dashboard_id}")
+async def delete_project_research_dashboard(project_id: str, dashboard_id: str):
+    """Xóa một Bộ Dashboard nghiên cứu khỏi dự án."""
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        _require_project(session, project_id)
+        row = session.get(UrbanSimResearchDashboard, dashboard_id)
+        if row is None or row.project_id != project_id:
+            raise HTTPException(status_code=404, detail="Không tìm thấy Bộ Dashboard nghiên cứu.")
+        session.delete(row)
+        session.commit()
+        return {"success": True, "deleted_id": dashboard_id}
+
+
+@router.get("/projects/{project_id}/runs/{run_id}/research-dashboards")
+async def get_run_research_dashboards(project_id: str, run_id: str):
+    """Trả toàn bộ các Bộ Dashboard của dự án kèm kết quả đã chạy & cảm xúc live theo từng tập đối tượng."""
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        _require_project(session, project_id)
+        _, _, run_dir = _require_run_and_dir(session, ws, project_id, run_id)
+        personas = _load_project_persona_dicts(session, project_id)
+        rows = list(
+            session.exec(
+                select(UrbanSimResearchDashboard)
+                .where(UrbanSimResearchDashboard.project_id == project_id)
+                .order_by(UrbanSimResearchDashboard.sort_order, UrbanSimResearchDashboard.created_at)
+            ).all()
+        )
+        entries: list[dict[str, Any]] = []
+        for row in rows:
+            d = dashboard_row_to_dict(row)
+            sel = ResearchTargetSelector.model_validate(d.get("target_selector") or {})
+            matched = resolve_target_personas(personas, sel)
+            target_ids = [int(m["agent_id"]) for m in matched]
+            saved = load_saved_dashboard_result(run_dir, d["id"])
+            live_act = compute_live_activity_sentiments(
+                run_dir, target_ids, d.get("activity_categories") or []
+            )
+            entries.append(
+                {
+                    "dashboard": {
+                        **d,
+                        "matched_count": len(matched),
+                        "matched_agent_ids": target_ids,
+                        "matched_preview_names": [f"#{m['agent_id']} {m['full_name']}" for m in matched[:8]],
+                    },
+                    "result": saved,
+                    "live_activity_sentiments": {
+                        "total_pulses": live_act.get("total_pulses", 0),
+                        "categories": live_act.get("categories", []),
+                    },
+                }
+            )
+        return {"success": True, "dashboards": entries}
+
+
+@router.post("/projects/{project_id}/runs/{run_id}/research-dashboards/{dashboard_id}/run")
+async def run_research_dashboard_on_run(
+    project_id: str,
+    run_id: str,
+    dashboard_id: str,
+):
+    """Chạy hoặc làm mới ngay 1 Bộ Dashboard trên phiên chạy đã hoàn tất (Chỉ đọc 0-byte INV-H07)."""
+    from agentsociety2.backend.services.platform_resources import (
+        resolve_behavior_llm_env_override,
+        resolve_llm_env_override,
+    )
+    from agentsociety2.backend.services.urban_sim.research_dashboards import (
+        resolve_dashboard_interview_clients,
+    )
+
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        proj = _require_project(session, project_id)
+        _, _, run_dir = _require_run_and_dir(session, ws, project_id, run_id)
+        row = session.get(UrbanSimResearchDashboard, dashboard_id)
+        if row is None or row.project_id != project_id:
+            raise HTTPException(status_code=404, detail="Không tìm thấy Bộ Dashboard nghiên cứu.")
+        dash_dict = dashboard_row_to_dict(row)
+        personas = _load_project_persona_dicts(session, project_id)
+        sel = ResearchTargetSelector.model_validate(dash_dict.get("target_selector") or {})
+        matched = resolve_target_personas(personas, sel)
+        if not matched:
+            raise HTTPException(
+                status_code=400,
+                detail="Bộ lọc đối tượng của Dashboard hiện khớp 0 nhân vật. Hãy chỉnh sửa tập đối tượng trước khi chạy.",
+            )
+        beh_env = resolve_behavior_llm_env_override(
+            session, getattr(proj, "behavior_llm_config_id", None), ws
+        )
+        def_env = resolve_llm_env_override(session, proj.llm_config_id, ws)
+        enable_dual = bool(getattr(proj, "enable_dual_model_behavior", True))
+
+    client, model_name, llm_role, fallback_client, fallback_model = resolve_dashboard_interview_clients(
+        beh_env=beh_env,
+        def_env=def_env,
+        enable_dual=enable_dual,
+    )
+
+    result = await execute_research_dashboard_for_run(
+        run_dir,
+        dash_dict,
+        matched,
+        llm_client=client,
+        model_name=model_name,
+        llm_role=llm_role,
+        fallback_llm_client=fallback_client,
+        fallback_model_name=fallback_model,
+    )
+    return {"success": True, "result": result}
+
+
+@router.get("/projects/{project_id}/runs/{run_id}/research-dashboards/{dashboard_id}/export")
+async def export_run_research_dashboard(
+    project_id: str,
+    run_id: str,
+    dashboard_id: str,
+    format: Literal["csv", "json"] = Query(default="csv"),
+):
+    """Xuất CSV (UTF-8 BOM) hoặc JSON kết quả 1 Bộ Dashboard của Run."""
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        _require_project(session, project_id)
+        _, _, run_dir = _require_run_and_dir(session, ws, project_id, run_id)
+        saved = load_saved_dashboard_result(run_dir, dashboard_id)
+        if saved is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Chưa có kết quả đã chạy cho Bộ Dashboard này trong Run. Hãy bấm 'Chạy Dashboard' trước khi xuất.",
+            )
+        if format == "json":
+            return Response(
+                content=json.dumps(saved, ensure_ascii=False, indent=2),
+                media_type="application/json",
+                headers={
+                    "Content-Disposition": f'attachment; filename="{run_id}_{dashboard_id}.json"'
+                },
+            )
+        csv_text = render_research_dashboard_csv(saved)
+        return Response(
+            content=csv_text,
+            media_type="text/csv; charset=utf-8",
+            headers={
+                "Content-Disposition": f'attachment; filename="{run_id}_{dashboard_id}.csv"'
+            },
+        )
+
 
 
 

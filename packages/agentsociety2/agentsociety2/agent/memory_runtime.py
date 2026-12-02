@@ -253,6 +253,20 @@ class PersonMemoryRuntime:
             ctx["recalled_memories"] = recalled_memories
         if active_reflections and self.config.enable_reflection:
             ctx["active_reflections"] = active_reflections
+            actionable = [
+                {
+                    "lesson_id": str(r.get("id") or ""),
+                    "target_entity": str(r.get("target_entity") or ""),
+                    "reinforcement_count": int(r.get("reinforcement_count") or 1),
+                    "text": str(r.get("text") or "")[:360],
+                }
+                for r in active_reflections
+                if isinstance(r, dict)
+                and str(r.get("kind") or "") == "post_tool_lesson"
+                and float(r.get("importance") or 0.0) >= 0.72
+            ][:3]
+            if actionable:
+                ctx["recalled_actionable_lessons"] = actionable
         if self.config.enable_g2_memory and (
             recalled_memories or (active_reflections and self.config.enable_reflection)
         ):
@@ -746,7 +760,7 @@ class PersonMemoryRuntime:
             _gather_consolidation_input
         )
         if not new_episodes:
-            return
+            return False
         payload = {
             "reason": reason,
             "tick": tick,
@@ -774,6 +788,13 @@ class PersonMemoryRuntime:
             operation_type="llm",
             llm_purpose="memory_consolidate",
             llm_model=model_name,
+            **{
+                "operation.type": "llm",
+                "llm.role": "default",
+                "llm.task_type": "memory_consolidate",
+                "llm.behavioral_lane": "cpu_tool",
+                "llm.model": model_name,
+            },
         ):
             response = await self._dispatch_llm(
                 model=model_name,
@@ -801,6 +822,70 @@ class PersonMemoryRuntime:
         await asyncio.to_thread(
             store.write_memory_md, content, step_count=step_count, tick=tick
         )
+        return True
+
+    async def force_consolidate_end_of_run(
+        self,
+        *,
+        step_count: int,
+        t: datetime | None = None,
+        profile: dict[str, Any] | None = None,
+        reflections: list[dict[str, Any]] | None = None,
+    ) -> bool:
+        """Hợp nhất cưỡng bức toàn bộ ký ức còn tồn ở cuối Run, có fallback tất định nếu LLM rỗng/lỗi."""
+        from agentsociety2.agent.memory import build_deterministic_memory_md
+
+        store = self.store
+        if store is None:
+            return False
+        store.ensure()
+        state = await asyncio.to_thread(store.read_state)
+        current_md = await asyncio.to_thread(
+            store.read_memory_md, max_chars=self.config.context_max_chars
+        )
+        all_eps = await asyncio.to_thread(store.iter_episodes)
+        pending_count = int(state.get("pending_episode_count") or 0)
+        needs_refresh = pending_count > 0 or ("None recorded yet." in current_md) or (
+            int(state.get("last_consolidated_step") or 0) == 0 and bool(all_eps)
+        )
+        if not needs_refresh:
+            return False
+
+        # Nới lọc ứng viên ở cuối Run ngắn nếu agent chỉ có routine/observation thường
+        unconsolidated = await asyncio.to_thread(store.unconsolidated)
+        if unconsolidated and t is not None and self._get_model_name() is not None:
+            try:
+                cand_eps = [
+                    e for e in unconsolidated if store.is_long_term_memory_candidate(e)
+                ]
+                if cand_eps:
+                    merged_ok = await self._consolidate_memory_md(
+                        tick=0,
+                        t=t,
+                        step_count=step_count,
+                        reason="end_of_run_consolidation",
+                    )
+                    if merged_ok:
+                        refreshed_md = await asyncio.to_thread(
+                            store.read_memory_md, max_chars=self.config.context_max_chars
+                        )
+                        if "None recorded yet." not in refreshed_md:
+                            return True
+            except Exception as exc:
+                self._logger.debug(
+                    "Agent %s: end-of-run LLM memory consolidation failed (%s), using deterministic merge.",
+                    self.agent_id,
+                    exc,
+                )
+
+        det_md = build_deterministic_memory_md(
+            current_md,
+            profile=profile,
+            episodes=all_eps,
+            reflections=reflections,
+            max_chars=self.config.context_max_chars,
+        )
+        await asyncio.to_thread(store.write_memory_md, det_md, step_count=step_count, tick=0)
         return True
 
     def _require_model_name(self) -> str:

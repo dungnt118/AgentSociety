@@ -1073,6 +1073,77 @@ export const PersonaTimelineDrawer: React.FC<PersonaTimelineDrawerProps> = ({
                         </Col>
                     </Row>
 
+                    {((timeline.activity_sentiment_summary?.length || 0) > 0 ||
+                        Boolean(timeline.debrief_summary) ||
+                        (timeline.research_dashboard_answers?.length || 0) > 0) && (
+                        <Card
+                            size="small"
+                            style={{ background: "#f8fafc", borderColor: "#cbd5e1" }}
+                            title="Cảm xúc theo Loại Hoạt động & Kết quả Khảo sát / Dashboard"
+                        >
+                            <Space direction="vertical" size="small" style={{ width: "100%" }}>
+                                {(timeline.activity_sentiment_summary || []).length > 0 && (
+                                    <Space wrap size={6}>
+                                        {(timeline.activity_sentiment_summary || []).map((cat) => (
+                                            <Tag
+                                                key={cat.category_key}
+                                                color={
+                                                    cat.frustration_pct_mean >= 45
+                                                        ? "red"
+                                                        : cat.happy_pct_mean >= 65
+                                                          ? "green"
+                                                          : "blue"
+                                                }
+                                            >
+                                                {cat.category_label}: Hài lòng {cat.happy_pct_mean}% · Bực {cat.frustration_pct_mean}% ({cat.pulses_count ?? 0})
+                                            </Tag>
+                                        ))}
+                                    </Space>
+                                )}
+                                {timeline.debrief_summary?.metrics && (
+                                    <Space wrap size={6}>
+                                        <Tag color="purple">Debrief Cuối ca (QLTN)</Tag>
+                                        {timeline.debrief_summary.metrics.umux_capabilities !== undefined && (
+                                            <Tag>Hữu ích: {timeline.debrief_summary.metrics.umux_capabilities}/7</Tag>
+                                        )}
+                                        {timeline.debrief_summary.metrics.umux_ease !== undefined && (
+                                            <Tag>Dễ dùng: {timeline.debrief_summary.metrics.umux_ease}/7</Tag>
+                                        )}
+                                        {timeline.debrief_summary.metrics.seq_ease !== undefined && (
+                                            <Tag>SEQ: {timeline.debrief_summary.metrics.seq_ease}/7</Tag>
+                                        )}
+                                        {timeline.debrief_summary.metrics.workload_frustration !== undefined && (
+                                            <Tag color="orange">Ức chế: {timeline.debrief_summary.metrics.workload_frustration}/7</Tag>
+                                        )}
+                                    </Space>
+                                )}
+                                {timeline.debrief_summary?.reflection && (
+                                    <Paragraph style={{ marginBottom: 0, fontSize: 12 }}>
+                                        <strong>Nhận xét cuối ca:</strong> “{timeline.debrief_summary.reflection}”
+                                    </Paragraph>
+                                )}
+                                {(timeline.research_dashboard_answers || []).map((rd) => (
+                                    <Card key={rd.dashboard_id} size="small" style={{ background: "#ffffff" }}>
+                                        <Space wrap style={{ width: "100%", justifyContent: "space-between" }}>
+                                            <Text strong style={{ fontSize: 12 }}>
+                                                {rd.dashboard_name}
+                                            </Text>
+                                            <Space size={4}>
+                                                <Tag color="green">Hài lòng {rd.overall_happy_pct}%</Tag>
+                                                <Tag color={rd.overall_frustration_pct >= 50 ? "red" : "orange"}>
+                                                    Bực bội {rd.overall_frustration_pct}%
+                                                </Tag>
+                                            </Space>
+                                        </Space>
+                                        {rd.headline_quote && (
+                                            <div style={{ fontSize: 12, marginTop: 4 }}>“{rd.headline_quote}”</div>
+                                        )}
+                                    </Card>
+                                ))}
+                            </Space>
+                        </Card>
+                    )}
+
                     <Tabs
                         activeKey={activeTab}
                         onChange={(k) => setActiveTab(k as DrawerTabKey)}

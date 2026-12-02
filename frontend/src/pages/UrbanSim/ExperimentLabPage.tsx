@@ -123,22 +123,47 @@ const ExperimentLabPage: React.FC = () => {
                 message.error("Cần ít nhất 1 seed hợp lệ.");
                 return;
             }
+            const variantBHumanityOverrides: Record<string, unknown> = {};
+            if (vals.b_population_prior_preset) {
+                variantBHumanityOverrides.population_prior_preset = vals.b_population_prior_preset;
+            }
+            if (typeof vals.b_emotional_contagion_scale === "number") {
+                variantBHumanityOverrides.emotional_contagion_scale = vals.b_emotional_contagion_scale;
+            }
+            if (typeof vals.b_rumor_drift_intensity === "number") {
+                variantBHumanityOverrides.rumor_drift_intensity = vals.b_rumor_drift_intensity;
+            }
+            if (typeof vals.b_work_friction_stress_scale === "number") {
+                variantBHumanityOverrides.work_friction_stress_scale = vals.b_work_friction_stress_scale;
+            }
+            if (vals.b_enable_reflection === false) {
+                variantBHumanityOverrides.enable_reflection = false;
+            }
+            if (vals.b_enable_epistemic_map === false) {
+                variantBHumanityOverrides.enable_epistemic_map = false;
+            }
+
+            const includeVariantB = Boolean(vals.include_ab) || Object.keys(variantBHumanityOverrides).length > 0;
             const variants = [
                 {
                     variant_key: "baseline",
-                    label: "A · Đối chứng (Không bật Skill khẩn cấp)",
+                    label: "A · Đối chứng (Cấu hình mặc định Dự án)",
                     enable_emergency_skills: false,
                     disable_portal_env: Boolean(vals.disable_portal_env),
                     connector_cache_mode_override: vals.connector_cache_mode || null,
+                    humanity_overrides: {},
                 },
-                ...(vals.include_ab
+                ...(includeVariantB
                     ? [
                           {
-                              variant_key: "treatment_emergency_skill",
-                              label: "B · Can thiệp (Bật Skill Khẩn cấp PADM)",
-                              enable_emergency_skills: true,
+                              variant_key: "treatment_humanity_ab",
+                              label: vals.include_ab
+                                  ? "B · Can thiệp (Skill Khẩn cấp & Tham số Nhân tính)"
+                                  : "B · Can thiệp (Ghi đè Tham số Nhân tính Tầng 3)",
+                              enable_emergency_skills: Boolean(vals.include_ab),
                               disable_portal_env: Boolean(vals.disable_portal_env),
                               connector_cache_mode_override: vals.connector_cache_mode || null,
+                              humanity_overrides: variantBHumanityOverrides,
                           },
                       ]
                     : []),
@@ -608,6 +633,48 @@ const ExperimentLabPage: React.FC = () => {
                     <Form.Item name="include_ab" label="Bật đối chiếu A/B (Bật/Tắt Skill Khẩn cấp)" valuePropName="checked">
                         <Switch />
                     </Form.Item>
+                    <Card size="small" title="Tầng 3 — Ghi đè Tham số Nhân tính cho Biến thể B (tùy chọn)" style={{ marginTop: 8 }}>
+                        <Row gutter={[12, 8]}>
+                            <Col xs={24} sm={12}>
+                                <Form.Item name="b_population_prior_preset" label="Phân phối dân số (Variant B)">
+                                    <Select
+                                        allowClear
+                                        placeholder="Giữ theo Dự án"
+                                        options={[
+                                            { value: "balanced_human", label: "Balanced Human" },
+                                            { value: "high_trust_cooperative", label: "High Trust Cooperative" },
+                                            { value: "pragmatic_cautious", label: "Pragmatic Cautious" },
+                                        ]}
+                                    />
+                                </Form.Item>
+                            </Col>
+                            <Col xs={24} sm={12}>
+                                <Form.Item name="b_emotional_contagion_scale" label="Hệ số lây lan cảm xúc (0..2.5)">
+                                    <InputNumber min={0} max={2.5} step={0.1} style={{ width: "100%" }} placeholder="1.0" />
+                                </Form.Item>
+                            </Col>
+                            <Col xs={24} sm={12}>
+                                <Form.Item name="b_rumor_drift_intensity" label="Cường độ tam sao thất bản (0..2.0)">
+                                    <InputNumber min={0} max={2.0} step={0.1} style={{ width: "100%" }} placeholder="1.0" />
+                                </Form.Item>
+                            </Col>
+                            <Col xs={24} sm={12}>
+                                <Form.Item name="b_work_friction_stress_scale" label="Hệ số stress ma sát việc (0..2.5)">
+                                    <InputNumber min={0} max={2.5} step={0.1} style={{ width: "100%" }} placeholder="1.0" />
+                                </Form.Item>
+                            </Col>
+                            <Col xs={12}>
+                                <Form.Item name="b_enable_reflection" label="Bật Phản tư L2" valuePropName="checked" initialValue={true}>
+                                    <Switch />
+                                </Form.Item>
+                            </Col>
+                            <Col xs={12}>
+                                <Form.Item name="b_enable_epistemic_map" label="Bật Bản đồ Tri thức" valuePropName="checked" initialValue={true}>
+                                    <Switch />
+                                </Form.Item>
+                            </Col>
+                        </Row>
+                    </Card>
                 </Form>
             </Modal>
         </div>

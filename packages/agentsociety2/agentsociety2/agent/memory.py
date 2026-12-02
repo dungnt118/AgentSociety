@@ -58,10 +58,192 @@ class MemoryConsolidationConfig:
     :param max_memory_chars: MEMORY.md 提示上下文的期望最大尺寸。
     """
 
-    pending_threshold: int = 10
-    interval_steps: int = 8
-    high_importance_threshold: float = 0.75
+    pending_threshold: int = 5
+    interval_steps: int = 4
+    high_importance_threshold: float = 0.65
     max_memory_chars: int = 4000
+
+
+def _bullet_lines(items: list[str], empty_label: str = "- Chưa ghi nhận thêm.") -> list[str]:
+    clean = [str(x).strip() for x in items if str(x or "").strip()]
+    if not clean:
+        return [empty_label]
+    return [f"- {line}" for line in clean]
+
+
+def render_seeded_memory_md(
+    profile: dict[str, Any] | None = None,
+    identity_spec: dict[str, Any] | None = None,
+    initial_todos: list[dict[str, Any]] | None = None,
+    social_relationships: list[dict[str, Any]] | None = None,
+) -> str:
+    """Khởi tạo `MEMORY.md` có dữ liệu thật ngay từ lúc tạo tác tử (không để 6 mục None recorded yet)."""
+    prof = profile if isinstance(profile, dict) else {}
+    spec = identity_spec if isinstance(identity_spec, dict) else {}
+    l0 = spec.get("l0") if isinstance(spec.get("l0"), dict) else {}
+    l1 = spec.get("l1") if isinstance(spec.get("l1"), dict) else {}
+
+    id_bullets: list[str] = []
+    name = str(prof.get("full_name") or prof.get("name") or l0.get("full_name") or "").strip()
+    role = str(prof.get("role_title") or prof.get("occupation") or prof.get("role_code") or "").strip()
+    dept = str(prof.get("department") or "").strip()
+    home_zone = str(prof.get("home_zone") or "").strip()
+    core_bio = str(l0.get("core_bio") or "").strip()
+    if name or role:
+        id_bullets.append(
+            f"{name or 'Nhân vật'}"
+            + (f" — {role}" if role else "")
+            + (f" ({dept})" if dept else "")
+            + (f", khu vực: {home_zone}." if home_zone else ".")
+        )
+    if core_bio:
+        id_bullets.append(core_bio[:260])
+
+    pref_bullets: list[str] = []
+    decision_style = str(l1.get("decision_style") or prof.get("decision_style") or "").strip()
+    conflict_style = str(l1.get("conflict_style") or prof.get("conflict_style") or "").strip()
+    if decision_style or conflict_style:
+        pref_bullets.append(
+            f"Phong cách làm việc/quyết định: {decision_style or 'thực tế'}; xử lý vướng mắc: {conflict_style or 'cân bằng'}."
+        )
+    for pref in (l1.get("durable_preferences") or prof.get("preferences") or [])[:4]:
+        if isinstance(pref, str) and pref.strip():
+            pref_bullets.append(pref.strip()[:220])
+
+    rel_bullets: list[str] = []
+    for rel in (social_relationships or prof.get("social_relationships") or [])[:5]:
+        if isinstance(rel, dict):
+            target_label = str(rel.get("target_name") or rel.get("relation") or "").strip()
+            rel_kind = str(rel.get("relation") or "").strip()
+            if target_label:
+                rel_bullets.append(
+                    f"Quan hệ {rel_kind or 'liên hệ'} với {target_label} (độ tin cậy ban đầu {rel.get('trust_score', 0.55)})."
+                )
+        elif isinstance(rel, str) and rel.strip():
+            rel_bullets.append(rel.strip()[:200])
+
+    goal_bullets: list[str] = []
+    for td in (initial_todos or [])[:5]:
+        if isinstance(td, dict) and td.get("title"):
+            goal_bullets.append(str(td["title"]).strip()[:220])
+
+    constraint_bullets: list[str] = []
+    for c in (l1.get("active_constraints") or l1.get("pain_points") or [])[:4]:
+        if isinstance(c, str) and c.strip():
+            constraint_bullets.append(c.strip()[:220])
+    if prof.get("software_access_enabled") is False:
+        constraint_bullets.append("Không sử dụng tài khoản nhân sự phần mềm nội bộ (vai trò cư dân/ngoài BQL).")
+
+    sections = [
+        "# Memory",
+        "",
+        "## Identity And Profile",
+        *_bullet_lines(id_bullets),
+        "",
+        "## Stable Preferences",
+        *_bullet_lines(pref_bullets),
+        "",
+        "## Relationships",
+        *_bullet_lines(rel_bullets),
+        "",
+        "## Durable Goals And Commitments",
+        *_bullet_lines(goal_bullets),
+        "",
+        "## Important Past Events",
+        "- Chưa phát sinh sự kiện nổi bật mới.",
+        "",
+        "## Known Constraints",
+        *_bullet_lines(constraint_bullets),
+        "",
+    ]
+    return "\n".join(sections)
+
+
+def build_deterministic_memory_md(
+    existing_md: str,
+    profile: dict[str, Any] | None = None,
+    episodes: list[dict[str, Any]] | None = None,
+    reflections: list[dict[str, Any]] | None = None,
+    *,
+    max_chars: int = 4000,
+) -> str:
+    """Hợp nhất tất định các episodes & reflections thành `MEMORY.md` chuẩn cấu trúc khi LLM không chạy/rỗng."""
+    base_md = existing_md or ""
+    if (not base_md.strip()) or ("None recorded yet." in base_md):
+        spec = profile.get("identity_spec") if isinstance(profile, dict) else None
+        base_md = render_seeded_memory_md(profile=profile, identity_spec=spec)
+
+    # Trích giữ phần đầu cho 4 section ổn định, chỉ cập nhật Important Past Events & Known Constraints
+    section_names = [
+        "Identity And Profile",
+        "Stable Preferences",
+        "Relationships",
+        "Durable Goals And Commitments",
+        "Important Past Events",
+        "Known Constraints",
+        "Key Lessons And Reflections",
+    ]
+    parsed_sections: dict[str, list[str]] = {name: [] for name in section_names}
+    current_sec: str | None = None
+    for line in base_md.splitlines():
+        s = line.strip()
+        if s.startswith("## "):
+            cand = s[3:].strip()
+            current_sec = cand if cand in parsed_sections else None
+            continue
+        if current_sec and s.startswith("- ") and "None recorded" not in s and "Chưa phát sinh sự kiện nổi bật" not in s:
+            parsed_sections[current_sec].append(s[2:].strip())
+
+    eps = episodes or []
+    events_seen = set(parsed_sections["Important Past Events"])
+    constraints_seen = set(parsed_sections["Known Constraints"])
+    goals_seen = set(parsed_sections["Durable Goals And Commitments"])
+    rels_seen = set(parsed_sections["Relationships"])
+
+    sorted_eps = sorted(
+        [e for e in eps if isinstance(e, dict) and str(e.get("text") or "").strip()],
+        key=lambda e: (-float(e.get("importance") or 0.0), -int(e.get("step_count") or e.get("step_index") or 0)),
+    )
+    for ep in sorted_eps[:14]:
+        etype = str(ep.get("type") or "observation").strip().lower()
+        text = " ".join(str(ep.get("text") or "").split())[:220]
+        if etype in {"conflict"} or any(tok in text.lower() for tok in ("lỗi", "không thể", "bị chặn", "chưa có tài khoản", "login")):
+            if text not in constraints_seen and len(parsed_sections["Known Constraints"]) < 5:
+                parsed_sections["Known Constraints"].append(text)
+                constraints_seen.add(text)
+        elif etype in {"commitment", "goal", "resolution"}:
+            if text not in goals_seen and len(parsed_sections["Durable Goals And Commitments"]) < 5:
+                parsed_sections["Durable Goals And Commitments"].append(text)
+                goals_seen.add(text)
+        elif etype == "relationship":
+            if text not in rels_seen and len(parsed_sections["Relationships"]) < 5:
+                parsed_sections["Relationships"].append(text)
+                rels_seen.add(text)
+        else:
+            if text not in events_seen and len(parsed_sections["Important Past Events"]) < 6:
+                parsed_sections["Important Past Events"].append(text)
+                events_seen.add(text)
+
+    if reflections:
+        r_seen = set(parsed_sections["Key Lessons And Reflections"])
+        for rn in reflections[:5]:
+            if isinstance(rn, dict) and rn.get("text"):
+                txt = " ".join(str(rn["text"]).split())[:240]
+                if txt and txt not in r_seen:
+                    parsed_sections["Key Lessons And Reflections"].append(txt)
+                    r_seen.add(txt)
+
+    out_lines: list[str] = ["# Memory", ""]
+    for sec in section_names:
+        if sec == "Key Lessons And Reflections" and not parsed_sections[sec]:
+            continue
+        out_lines.append(f"## {sec}")
+        out_lines.extend(_bullet_lines(parsed_sections[sec]))
+        out_lines.append("")
+    rendered = "\n".join(out_lines).strip() + "\n"
+    if len(rendered) > max_chars:
+        rendered = rendered[:max_chars].rstrip() + "\n"
+    return rendered
 
 
 MemoryEpisodeType = Literal[
@@ -787,12 +969,12 @@ class AgentMemoryStore:
         """
         episode_type = str(episode.get("type") or "").strip().lower()
         importance = cls._episode_importance(episode)
-        if episode_type in MEMORY_STABLE_TYPES:
+        if episode_type in MEMORY_STABLE_TYPES or episode_type in {"decision", "reflection"}:
             return True
         if episode_type in {"commitment", "goal"}:
-            return importance >= 0.6
+            return importance >= 0.45
         if episode_type == "observation":
-            return importance >= 0.85
+            return importance >= 0.60
         return False
 
     def unconsolidated(self) -> list[dict[str, Any]]:

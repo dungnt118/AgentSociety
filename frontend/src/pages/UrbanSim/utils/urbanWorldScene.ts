@@ -12,6 +12,17 @@ export interface ZoneSceneInput {
     zone_type?: string | null;
     fill_color?: string | null;
     polygon_points?: PolygonPoint[] | null;
+    stamp_image_url?: string | null;
+    stamp_angle_urls?: Record<string, string> | null;
+    stamp_scale?: number;
+    stamp_anchor_x?: number;
+    stamp_anchor_y?: number;
+    stamp_version?: number;
+    model_3d_spec?: unknown;
+    model_3d_glb_url?: string | null;
+    model_3d_source?: string | null;
+    model_3d_model?: string | null;
+    model_3d_version?: number;
 }
 
 export type LandmarkKind =
@@ -59,6 +70,17 @@ export interface CompiledZoneScene {
     };
     material: ZoneMaterialTheme;
     door: CompiledZoneDoor;
+    stampUrl?: string | null;
+    stampAngleUrls?: Record<string, string> | null;
+    stampScale?: number;
+    stampAnchorX?: number;
+    stampAnchorY?: number;
+    stampVersion?: number;
+    model3dSpec?: unknown;
+    model3dGlbUrl?: string | null;
+    model3dSource?: string | null;
+    model3dModel?: string | null;
+    model3dVersion?: number;
 }
 
 export interface WalkwaySegment {
@@ -526,6 +548,17 @@ export function compileUrbanWorldScene(
                 walkX: bestDoor.walkX,
                 walkY: bestDoor.walkY,
             },
+            stampUrl: b.z.stamp_image_url || null,
+            stampAngleUrls: b.z.stamp_angle_urls || null,
+            stampScale: typeof b.z.stamp_scale === "number" ? b.z.stamp_scale : 1.0,
+            stampAnchorX: typeof b.z.stamp_anchor_x === "number" ? b.z.stamp_anchor_x : 0.5,
+            stampAnchorY: typeof b.z.stamp_anchor_y === "number" ? b.z.stamp_anchor_y : 0.85,
+            stampVersion: typeof b.z.stamp_version === "number" ? b.z.stamp_version : 0,
+            model3dSpec: b.z.model_3d_spec ?? null,
+            model3dGlbUrl: b.z.model_3d_glb_url || null,
+            model3dSource: b.z.model_3d_source || null,
+            model3dModel: b.z.model_3d_model || null,
+            model3dVersion: typeof b.z.model_3d_version === "number" ? b.z.model_3d_version : 0,
         };
     });
 

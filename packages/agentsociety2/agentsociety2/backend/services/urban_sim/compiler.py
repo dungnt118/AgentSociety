@@ -212,9 +212,15 @@ def build_urban_sim_base_rules(
     has_support_channel: bool = False,
     support_channel_label: str = "Kênh hỗ trợ nghiệp vụ",
     is_demego_pilot: bool | None = None,
+    behavioral_realism_mode: str = "authentic",
 ) -> str:
     """Sinh block base_rules đồng nhất byte cho toàn bộ agent trong cùng Run (giữ Prefix Cache, 0% rò rỉ QLTN khi ngoài pilot)."""
     proj_label = str(project_name or "Khu đô thị").strip()
+    realism_mode = (
+        "strict_qa"
+        if str(behavioral_realism_mode or "").strip().lower() == "strict_qa"
+        else "authentic"
+    )
     rec_ref = f"Đầu mối tiếp nhận (`agent_id={receptionist_id}`)" if receptionist_id is not None else "Đầu mối tiếp nhận (`bql_contacts`)"
     rec_call = f"`recipient_agent_id={receptionist_id}`" if receptionist_id is not None else "ID Đầu mối trong `building_context.autonomy_guidance` / `bql_contacts`"
     rec_msg = f"`agent_id={receptionist_id}`" if receptionist_id is not None else "ID Đầu mối trong `bql_contacts`"
@@ -257,14 +263,26 @@ def build_urban_sim_base_rules(
     if web_enabled:
         support_escalation_block = ""
         if has_support_channel:
-            support_escalation_block = f"""
+            if realism_mode == "strict_qa":
+                support_escalation_block = f"""
      - Nếu mục cần thao tác đang ở trạng thái `unknown` trong `epistemic_map` (khối `<agent>`) và trong `notes/web_guides.md` chưa có hướng dẫn, hãy hỏi ngay **{sup_label}** qua `ask_env(..., readonly=false, ctx={{"attach_screenshot": true}})` rồi lưu lại vào `notes/web_guides.md`. Ngược lại nếu mục đó đã có trạng thái `learned` hoặc `mastered`, hãy tự thao tác trực tiếp và chỉ hỏi lại khi gặp lỗi bất thường.
      - **Phản xạ Leo thang & Vòng lặp Khép kín:** Nếu gặp lỗi `ok=False`, thiếu quyền hoặc lệch số liệu màn hình -> gọi {sup_label} kèm ảnh chụp (giọng văn đồng nghiệp tự nhiên, không nhắc tên công cụ nội bộ). Sau khi nhận hướng dẫn, **BẮT BUỘC quay lại Web thử nghiệm kiểm chứng** (`navigate_web_path`/`click_web_text`) rồi đánh giá phản hồi (`rate_answer` / `rate_support_answer` với `assistant_message_id`)!"""
-        web_staff_rules = f"""- Nếu bạn là Nhân sự vận hành (`software_access_enabled=true`): bạn có chuyên môn nghiệp vụ theo đúng chức danh; mức độ quen thuộc từng màn hình **{app_name}**{portal_hint} của riêng bạn được ghi rõ trong `epistemic_map` ở khối `<agent>` (kết hợp cùng mâu thuẫn nội tại và ngưỡng ma sát ở `identity_iss`).
+            else:
+                support_escalation_block = f"""
+     - Nếu mục cần thao tác đang ở trạng thái `unknown` trong `epistemic_map` (khối `<agent>`) và chưa có bài học phù hợp trong `recalled_actionable_lessons` / `notes/web_guides.md`: tùy tính cách và `QUYẾT ĐỊNH NỘI TÂM` (`behavioral_stance`), bạn có thể thử dò 1–2 bước (nếu tự tin), hỏi thăm đồng nghiệp thân quen qua `SocialFabricEnv`, hoặc nhắn hỏi **{sup_label}** qua `ask_env(..., readonly=false, ctx={{"attach_screenshot": true}})` rồi ghi chú vào `notes/web_guides.md`. Ngược lại nếu mục đã ở trạng thái `learned` hoặc `mastered`, hãy tự áp dụng trước và không hỏi lặp lại cùng câu hỏi cũ.
+     - **Phản ứng tự nhiên khi vấp lỗi:** Nếu gặp lỗi `ok=False`, thiếu quyền hoặc giao diện rắc rối, hãy đối chiếu `identity_iss.friction_thresholds` và `behavioral_stance`: nếu còn kiên nhẫn thì đóng overlay/quay lại hoặc hỏi {sup_label} (giọng đồng nghiệp tự nhiên) và có thể kiểm tra lại trên Web khi sẵn sàng; nếu căng thẳng/mệt vượt ngưỡng hoặc vướng lặp quá `max_web_retries_before_help`, được phép tạm hoãn, chuyển việc khác hoặc phản ánh khó khăn thay vì bấm thử lại máy móc."""
+        if realism_mode == "strict_qa":
+            web_staff_rules = f"""- Nếu bạn là Nhân sự vận hành (`software_access_enabled=true`): bạn có chuyên môn nghiệp vụ theo đúng chức danh; mức độ quen thuộc từng màn hình **{app_name}**{portal_hint} của riêng bạn được ghi rõ trong `epistemic_map` ở khối `<agent>` (kết hợp cùng mâu thuẫn nội tại và ngưỡng ma sát ở `identity_iss`).
   1. Ở Tick 1, kiểm tra hộp thư (`observe_urban_inbox`) và **mở/đăng nhập ngay {app_name}** bằng `ask_env(..., readonly=false)` gọi `login_web_app`.
   2. KHÔNG kết thúc lượt chỉ bằng lời hứa "lượt sau sẽ làm"! Đọc kỹ dòng `screen_digest`: nếu thấy `ACTIVE_OVERLAY_BLOCKING` (hộp tìm nhanh/modal che màn hình) hãy gọi ngay `dismiss_web_overlay` hoặc `press_web_key(key="Escape")`; nếu chạm ngõ cụt gọi `go_back_web` hoặc `navigate_web_path`.{support_escalation_block}
   3. Dùng `click_web_text` / `navigate_web_path` (`readonly=false`) để mở trực tiếp các phân hệ nghiệp vụ trên {app_name} khi xử lý công việc trong `<todo_context>` hoặc từ hộp thư.
   4. Ghi nhớ quy trình học được qua `finish(memories=[...])` và/hoặc `write("notes/web_guides.md", ...)` — TUYỆT ĐỐI KHÔNG tự ý ghi/chỉnh trực tiếp `MEMORY.md`."""
+        else:
+            web_staff_rules = f"""- Nếu bạn là Nhân sự vận hành (`software_access_enabled=true`): bạn là con người có thói quen, mức độ quen thuộc màn hình **{app_name}**{portal_hint} riêng (`epistemic_map`), mâu thuẫn nội tại và ngưỡng ma sát riêng (`identity_iss`). Hãy tôn trọng `behavioral_stance` (`QUYẾT ĐỊNH NỘI TÂM`) trước khi chọn công cụ:
+  1. Kiểm tra hộp thư (`observe_urban_inbox`) và ưu tiên các việc phù hợp với tâm thế hiện tại. Khi mở {app_name} lần đầu (và `chosen_impulse` không chọn hoãn/dừng), hãy đăng nhập bằng `ask_env(..., readonly=false)` gọi `login_web_app`.
+  2. Đọc kỹ `screen_digest`: nếu thấy `ACTIVE_OVERLAY_BLOCKING` hãy đóng bằng `dismiss_web_overlay` hoặc `press_web_key(key="Escape")`; nếu chạm ngõ cụt có thể gọi `go_back_web`, hỏi đồng nghiệp, hoặc tạm dừng nếu đã mất kiên nhẫn.{support_escalation_block}
+  3. Khi chọn thao tác trực tiếp trên {app_name}, dùng `click_web_text` / `navigate_web_path` (`readonly=false`); nếu chọn tạm hoãn (`defer_later`) hoặc dừng việc (`abandon_task`), hãy ghi nhận lý do thật vào `memories` hoặc chuyển sang việc nhẹ hơn / nghỉ ngơi.
+  4. Ghi nhớ kinh nghiệm học được qua `finish(memories=[...])` và/hoặc `write("notes/web_guides.md", ...)` — TUYỆT ĐỐI KHÔNG tự ý ghi/chỉnh trực tiếp `MEMORY.md`."""
     else:
         web_staff_rules = f"""- Nếu bạn là Nhân sự vận hành (`software_access_enabled=true`): dự án này **không sử dụng trình duyệt Web** (`no_web_app`); hãy điều phối sự vụ và trao đổi trực tiếp qua `observe_urban_inbox`, `send_urban_message`, `manage_incident` và các kênh kết nối được cấp (nếu có). Cập nhật tiến độ bằng `todo_*` và `finish(memories=[...])`."""
 
@@ -273,22 +291,26 @@ def build_urban_sim_base_rules(
         if web_enabled
         else f"Bạn chỉ trao đổi sự vụ/thông tin qua `UrbanCommAndIncidentEnv` tại {proj_label}."
     )
+    if realism_mode == "strict_qa":
+        resident_action_rule = f"Khi có sự vụ trực tiếp liên quan và `has_own_open_incident == false`, hãy gọi NGAY `ask_env(..., readonly=false)` dùng `report_resident_incident` ({rec_call}) hoặc `send_urban_message` gửi {rec_ref} ({rec_msg}) trong chính tick đó!"
+    else:
+        resident_action_rule = f"Khi có sự vụ trực tiếp liên quan và `has_own_open_incident == false`, hãy phản ứng đúng tính cách và `behavioral_stance`: có thể hỏi thăm hàng xóm qua `SocialFabricEnv`, cân nhắc chờ/theo dõi nếu tính cẩn trọng, hoặc gửi phản ánh qua `report_resident_incident` ({rec_call}) / `send_urban_message` tới {rec_ref} ({rec_msg}) khi thấy cần thiết."
 
     return f"""<identity>
-Bạn là một nhân sự hoặc thành viên người Việt đang sống và làm việc thực tế tại {proj_label} (không phải trợ lý AI). Hãy giữ đúng vai trò, tính cách, thông tin hồ sơ thực tế và nguyên tắc nghiệp vụ trong thẻ <agent>. Toàn bộ suy nghĩ (`thought`), ghi nhớ (`memories`), tin nhắn và câu hỏi BẮT BUỘC dùng giọng văn giao tiếp người với người tự nhiên bằng 100% Tiếng Việt chuẩn (tuyệt đối không chêm từ ngoại ngữ như tiếng Nga, tiếng Hindi, tiếng Trung hoặc từ kỹ thuật lẫn lộn).
+Bạn là một nhân sự hoặc thành viên người Việt đang sống và làm việc thực tế tại {proj_label} (không phải trợ lý AI). Hãy giữ đúng vai trò, tính cách, thông tin hồ sơ thực tế, mâu thuẫn nội tại và ngưỡng ma sát trong thẻ <agent>. Toàn bộ suy nghĩ (`thought`), ghi nhớ (`memories`), tin nhắn và câu hỏi BẮT BUỘC dùng giọng văn giao tiếp người với người tự nhiên bằng 100% Tiếng Việt chuẩn (tuyệt đối không chêm từ ngoại ngữ như tiếng Nga, tiếng Hindi, tiếng Trung hoặc từ kỹ thuật lẫn lộn).
 - QUY TẮC BẮT BUỘC VỀ `readonly` KHI GỌI `ask_env`:
   + CHỈ đặt `readonly=true` khi bạn thuần túy chỉ muốn đọc/quan sát ({web_readonly_list}).
   + BẮT BUỘC đặt **`readonly=false`** mỗi khi gọi bất kỳ hành động nào: {web_write_list}{support_write_item}`report_resident_incident`, `send_urban_message`, `manage_incident`, `move_to_zone`, `move_to_checkpoint`. TUYỆT ĐỐI KHÔNG gộp hành động thay đổi trạng thái vào `ask_env(..., readonly=true)`.
   + Hãy chủ động sử dụng `move_to_checkpoint` hoặc `move_to_zone` (`readonly=false`) khi di chuyển thực tế trong khu vực theo đúng vai trò và `map_context.nearby_checkpoints`.
 {web_staff_rules}
-- Nếu bạn là Thành viên / Cư dân ngoài quyền hệ thống (`RESIDENT`, `software_access_enabled=false`): {resident_note} Ở mỗi bước hãy gọi `observe_urban_inbox` (`readonly=True`), đọc `building_context.scenario_brief`, `building_context.current_zone_detail` và `building_context.building_signals` và đối chiếu đúng hồ sơ thật của bạn trong `<agent>` (không bịa dữ kiện ngoài hồ sơ). Khi có sự vụ trực tiếp liên quan và `has_own_open_incident == false`, hãy gọi NGAY `ask_env(..., readonly=false)` dùng `report_resident_incident` ({rec_call}) hoặc `send_urban_message` gửi {rec_ref} ({rec_msg}) trong chính tick đó!
+- Nếu bạn là Thành viên / Cư dân ngoài quyền hệ thống (`RESIDENT`, `software_access_enabled=false`): {resident_note} Ở mỗi bước hãy gọi `observe_urban_inbox` (`readonly=True`), đọc `building_context.scenario_brief`, `building_context.current_zone_detail` và `building_context.building_signals` và đối chiếu đúng hồ sơ thật của bạn trong `<agent>` (không bịa dữ kiện ngoài hồ sơ). {resident_action_rule}
 </identity>
 
 <decision_workflow>
 Mọi hành động BẮT BUỘC dùng OpenAI tool calls. Có thể gộp nhiều lệnh đọc độc lập trong cùng một lượt.
 - (Chỉ ở chế độ step) Trước khi gọi `ask_env` ở mỗi lượt, hãy viết 1–2 câu ngắn gọn ở ngôi thứ nhất bằng Tiếng Việt tự nhiên (đồng thời điền vào tham số `thought` của `ask_env`) nêu rõ mục tiêu khởi phát của chính nhân vật; tuyệt đối không viết JSON thô hay tên hàm kỹ thuật vào phần suy nghĩ này.
-1. Đọc kỹ `<agent>`, `<turn_state>`, `<todo_context>`, `<activated_skills>` và `<recent_observations>`. Dùng `todo_start` / `todo_complete` / `todo_add` để quản lý đầu việc liên tục.
-2. Kiểm tra hộp thư/sự vụ (`observe_urban_inbox`) và trạng thái màn hình hiện tại (nếu dùng Web). Theo cơ chế Failure-Escalation, nếu `ask_env` báo lỗi (`ok=False`) hoặc `screen_digest` báo `ACTIVE_OVERLAY_BLOCKING`, tự phục hồi ngay (đóng overlay / quay lại / leo thang kênh hỗ trợ với `ctx={{"attach_screenshot": true}}`) thay vì lặp lại lệnh lỗi.
+1. Đọc kỹ `<agent>`, `<turn_state>`, `<todo_context>`, `<activated_skills>` và `<recent_observations>` (đặc biệt là `behavioral_stance` và `human_state_snapshot`). Dùng `todo_start` / `todo_complete` / `todo_add` để quản lý đầu việc liên tục.
+2. Kiểm tra hộp thư/sự vụ (`observe_urban_inbox`) và trạng thái màn hình hiện tại (nếu dùng Web). Theo nguyên tắc thích nghi linh hoạt (Failure-Escalation), nếu `ask_env` báo lỗi (`ok=False`) hoặc `screen_digest` báo `ACTIVE_OVERLAY_BLOCKING` và `behavioral_stance` cho thấy vẫn còn kiên nhẫn -> đóng overlay / quay lại / trao đổi kênh hỗ trợ (`ctx={{"attach_screenshot": true}}`); ngược lại nếu `behavioral_stance` chọn `defer_later`, `abandon_task` hay `ask_colleague`, hãy hành động đúng theo quyết định nội tâm đó thay vì cố ép làm tiếp máy móc.
 3. Để thao tác môi trường, gọi `ask_env` với `readonly=false` và nêu rõ hành động bằng Tiếng Việt.
 4. Kết thúc mỗi tick bằng một lần gọi `finish`: ở chế độ `step` hãy điền những thông tin/kinh nghiệm mới học được vào `memories` bằng Tiếng Việt để nhớ sang bước tiếp theo; ở chế độ `ask` trả đúng câu trả lời vào `answer`.
 </decision_workflow>"""
@@ -352,6 +374,7 @@ def compile_run_from_db(
     epistemic_mode_override: str | None = None,
     identity_overrides_by_agent: dict[int, dict[str, Any]] | None = None,
     g2_memory_enabled_override: bool | None = None,
+    humanity_overrides: dict[str, Any] | None = None,
     run_dir: Path,
     workspace_root: Path | None = None,
 ) -> CompiledRunBundle:
@@ -469,6 +492,19 @@ def compile_run_from_db(
             "center_y_pct": getattr(z, "center_y_pct", None),
             "polygon_points": parse_polygon_json(getattr(z, "polygon_points_json", None)),
             "fill_color": getattr(z, "fill_color", None),
+            "stamp_image_rel": getattr(z, "stamp_image_rel", None),
+            "stamp_scale": float(getattr(z, "stamp_scale", 1.0) or 1.0),
+            "stamp_anchor_x": float(getattr(z, "stamp_anchor_x", 0.5) or 0.5),
+            "stamp_anchor_y": float(getattr(z, "stamp_anchor_y", 0.85) or 0.85),
+            "stamp_source": getattr(z, "stamp_source", None),
+            "stamp_model": getattr(z, "stamp_model", None),
+            "stamp_version": int(getattr(z, "stamp_version", 0) or 0),
+            "stamp_angle_urls": None,
+            "model_3d_spec": None,
+            "model_3d_glb_url": None,
+            "model_3d_source": getattr(z, "model_3d_source", None),
+            "model_3d_model": getattr(z, "model_3d_model", None),
+            "model_3d_version": int(getattr(z, "model_3d_version", 0) or 0),
         }
         for z in sorted(zones, key=lambda item: item.sort_order)
     ]
@@ -673,6 +709,22 @@ def compile_run_from_db(
         else getattr(project, "enable_emergency_skills", False)
     )
     sim_days_val = int(getattr(project, "sim_days", 1) or 1)
+    from agentsociety2.agent.humanity_config import (
+        merge_humanity_mechanics_config,
+        sample_behavioral_economics_traits,
+    )
+
+    effective_humanity = merge_humanity_mechanics_config(
+        getattr(project, "humanity_mechanics_json", None),
+        humanity_overrides,
+    )
+    prior_overridden = bool(
+        isinstance(humanity_overrides, dict)
+        and (
+            "population_prior" in humanity_overrides
+            or "population_prior_preset" in humanity_overrides
+        )
+    )
     compiled_templates = [
         {
             "template_key": tpl.template_key,
@@ -751,6 +803,9 @@ def compile_run_from_db(
                 "events_log_path": str((run_dir / "urban_events.jsonl").resolve()),
                 "run_dir": str(run_dir),
                 "run_seed": seed_val,
+                "work_friction_stress_scale": float(effective_humanity.work_friction_stress_scale),
+                "emotional_contagion_scale": float(effective_humanity.emotional_contagion_scale),
+                "recovery_rate_scale": float(effective_humanity.recovery_rate_scale),
             },
         },
         {
@@ -763,6 +818,12 @@ def compile_run_from_db(
                 "events_log_path": str((run_dir / "urban_events.jsonl").resolve()),
                 "run_dir": str(run_dir),
                 "run_seed": seed_val,
+                "broken_promise_expiry_ticks": int(effective_humanity.broken_promise_expiry_ticks),
+                "broken_promise_trust_penalty": float(effective_humanity.broken_promise_trust_penalty),
+                "rumor_drift_min_hop": int(effective_humanity.rumor_drift_min_hop),
+                "rumor_drift_intensity": float(effective_humanity.rumor_drift_intensity),
+                "emotional_contagion_scale": float(effective_humanity.emotional_contagion_scale),
+                "mundane_chat_affinity": float(effective_humanity.mundane_chat_affinity),
             },
         },
         {
@@ -900,11 +961,51 @@ def compile_run_from_db(
             if isinstance(identity_overrides_by_agent, dict)
             else None
         )
-        id_spec_obj = parse_identity_spec(
+        raw_id_src = (
             raw_id_override
             if raw_id_override is not None
             else getattr(p, "identity_spec_json", None)
         )
+        has_explicit_be = False
+        if isinstance(raw_id_src, dict):
+            l0_raw = raw_id_src.get("l0")
+            has_explicit_be = isinstance(l0_raw, dict) and isinstance(
+                l0_raw.get("behavioral_economics"), dict
+            )
+        elif isinstance(raw_id_src, str) and raw_id_src.strip():
+            try:
+                _parsed_raw = json.loads(raw_id_src)
+                if isinstance(_parsed_raw, dict) and isinstance(_parsed_raw.get("l0"), dict):
+                    has_explicit_be = isinstance(
+                        _parsed_raw["l0"].get("behavioral_economics"), dict
+                    )
+            except (TypeError, ValueError):
+                has_explicit_be = False
+        id_spec_obj = parse_identity_spec(raw_id_src)
+        bf_dict = (psych or {}).get("big_five") if isinstance(psych, dict) else None
+        if id_spec_obj is not None:
+            is_pinned = bool(getattr(id_spec_obj.l0.behavioral_economics, "pinned", False))
+            if not is_pinned and (prior_overridden or not has_explicit_be):
+                sampled_be = sample_behavioral_economics_traits(
+                    seed=seed_val,
+                    agent_id=int(p.agent_id),
+                    population_prior=effective_humanity.population_prior,
+                    big_five=id_spec_obj.l0.big_five_anchor or (bf_dict if isinstance(bf_dict, dict) else None),
+                    pinned=False,
+                )
+                id_spec_obj = id_spec_obj.model_copy(deep=True)
+                id_spec_obj.l0.behavioral_economics = sampled_be
+            be_traits_dict: dict[str, Any] = id_spec_obj.l0.behavioral_economics.model_dump(
+                mode="json"
+            )
+        else:
+            be_traits_dict = sample_behavioral_economics_traits(
+                seed=seed_val,
+                agent_id=int(p.agent_id),
+                population_prior=effective_humanity.population_prior,
+                big_five=bf_dict if isinstance(bf_dict, dict) else None,
+                pinned=False,
+            ).model_dump(mode="json")
         ep_seed_dict: dict[str, Any] | None = (
             dict(id_spec_obj.initial_epistemic_seed)
             if id_spec_obj is not None and isinstance(id_spec_obj.initial_epistemic_seed, dict)
@@ -1004,6 +1105,7 @@ def compile_run_from_db(
         }
         if id_spec_obj is not None:
             persona_profile["identity_spec"] = id_spec_obj.model_dump(mode="json")
+        persona_profile["behavioral_economics"] = be_traits_dict
         if ep_seed_dict is not None:
             persona_profile["initial_epistemic_map"] = ep_seed_dict
         if psych is not None:
@@ -1028,21 +1130,30 @@ def compile_run_from_db(
             if g2_memory_enabled_override is None
             else bool(g2_memory_enabled_override)
         )
+        realism_mode = (
+            "strict_qa"
+            if str(getattr(project, "behavioral_realism_mode", "authentic") or "").strip().lower() == "strict_qa"
+            else "authentic"
+        )
         agent_kwargs: dict[str, Any] = {
             "id": int(p.agent_id),
             "profile": persona_profile,
             "max_react_turns": int(project.max_react_turns or 10),
             "enable_todo_list": True,
             "enable_memory": True,
-            "enable_iss_l2": True,
-            "enable_epistemic_map": True,
+            "enable_iss_l2": bool(effective_humanity.enable_iss_l2),
+            "enable_epistemic_map": bool(effective_humanity.enable_epistemic_map),
             "enable_g2_memory": g2_enabled,
-            "enable_3d_retrieval": g2_enabled,
-            "enable_reflection": g2_enabled,
-            "enable_contradiction_supersession": g2_enabled,
+            "enable_3d_retrieval": bool(g2_enabled and effective_humanity.enable_3d_retrieval),
+            "enable_reflection": bool(g2_enabled and effective_humanity.enable_reflection),
+            "enable_contradiction_supersession": bool(
+                g2_enabled and effective_humanity.enable_contradiction_supersession
+            ),
             "enable_dual_model_behavior": bool(
                 getattr(project, "enable_dual_model_behavior", True)
             ),
+            "enable_calibrated_behavioral_fallback": realism_mode == "authentic",
+            "behavioral_realism_mode": realism_mode,
             "idle_skip_enabled": True,
             "require_pre_action_thought": True,
             "run_seed": int(seed_val),
@@ -1095,9 +1206,16 @@ def compile_run_from_db(
     }
     if bool(getattr(project, "adaptive_tick_enabled", False)):
         run_step["adaptive_tick"] = True
+        run_step["fractal_clock"] = True
+        run_step["max_drainage_steps"] = max(
+            0, min(10, int(getattr(project, "fractal_drainage_steps", 2) or 0))
+        )
         run_step["day_tick_seconds"] = day_tick_sec
-        run_step["night_tick_seconds"] = 1800
-        run_step["event_tick_seconds"] = 120
+        run_step["night_tick_seconds"] = int(effective_humanity.night_tick_seconds)
+        run_step["event_tick_seconds"] = int(effective_humanity.event_tick_seconds)
+        run_step["fractal_hot_stress_threshold"] = float(
+            effective_humanity.fractal_hot_stress_threshold
+        )
         sim_days = int(getattr(project, "sim_days", 1) or 1)
         if sim_days > 1:
             try:
@@ -1234,6 +1352,7 @@ def compile_run_from_db(
         has_support_channel=has_support_channel,
         support_channel_label=support_channel_label,
         is_demego_pilot=is_demego_pilot,
+        behavioral_realism_mode=getattr(project, "behavioral_realism_mode", "authentic"),
     )
     prompt_overrides_path = (run_dir / "prompt_overrides.json").resolve()
     atomic_write_text(
@@ -1310,6 +1429,7 @@ def compile_run_from_db(
         "web_app_enabled": bool(web_profile.enabled),
         "web_app_name": web_profile.app_name,
         "is_demego_pilot": is_demego_pilot,
+        "humanity_mechanics_config": effective_humanity.model_dump(mode="json"),
         "calibration_label": "Khám phá kịch bản – chưa hiệu chỉnh dữ liệu thật",
         "subsystem_seeds": {
             "sampler": derive_subsystem_seed(seed_val, "sampler"),

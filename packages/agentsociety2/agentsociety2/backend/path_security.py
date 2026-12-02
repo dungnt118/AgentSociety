@@ -16,6 +16,8 @@ _SAFE_PATH_PART_RE = re.compile(
 )
 _ARTIFACT_NAME_RE = re.compile(r"^(?:[a-zA-Z0-9][a-zA-Z0-9_.-]*\.md|questionnaire_step_[0-9]+_[0-9]{8}_[0-9]{6}\.json)$")
 _SAFE_IMAGE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*\.(?:png|jpg|jpeg|webp)$", re.IGNORECASE)
+_SAFE_STAMP_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*\.(?:png|webp|svg)$", re.IGNORECASE)
+_SAFE_GLB_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*\.glb$", re.IGNORECASE)
 
 
 def _configured_workspace_root() -> str:
@@ -288,3 +290,23 @@ def resolve_urban_sim_map_image(workspace_root: Path, filename: str) -> Path:
     if not _SAFE_IMAGE_NAME_RE.fullmatch(cleaned):
         raise HTTPException(status_code=400, detail="Unsupported map image filename")
     return resolve_under_root(workspace_root, ".agentsociety", "urban_sim_maps", cleaned)
+
+
+def resolve_urban_sim_stamp_image(workspace_root: Path, filename: str) -> Path:
+    """Validate Landmark Stamp filename under ``<workspace_root>/.agentsociety/urban_sim_stamps/``."""
+    cleaned = (filename or "").strip()
+    if "/" in cleaned or "\\" in cleaned or cleaned in {"", ".", ".."}:
+        raise HTTPException(status_code=400, detail="Invalid stamp image filename")
+    if not _SAFE_STAMP_NAME_RE.fullmatch(cleaned):
+        raise HTTPException(status_code=400, detail="Unsupported stamp image filename")
+    return resolve_under_root(workspace_root, ".agentsociety", "urban_sim_stamps", cleaned)
+
+
+def resolve_urban_sim_3d_model(workspace_root: Path, filename: str) -> Path:
+    """Validate uploaded 3D GLB model filename under ``<workspace_root>/.agentsociety/urban_sim_3d_models/``."""
+    cleaned = (filename or "").strip()
+    if "/" in cleaned or "\\" in cleaned or cleaned in {"", ".", ".."}:
+        raise HTTPException(status_code=400, detail="Invalid 3D model filename")
+    if not _SAFE_GLB_NAME_RE.fullmatch(cleaned):
+        raise HTTPException(status_code=400, detail="Unsupported 3D model filename (.glb required)")
+    return resolve_under_root(workspace_root, ".agentsociety", "urban_sim_3d_models", cleaned)

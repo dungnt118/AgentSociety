@@ -112,9 +112,25 @@ class RunStep(BaseModel):
     adaptive_tick: bool = Field(
         False, description="是否启用自适应步长（白天/夜间睡眠/活跃事件）"
     )
+    fractal_clock: bool = Field(
+        False,
+        description="Bật điều tốc Thời gian Fractal theo sự kiện nóng/tĩnh/hạ cánh (Wave H2)",
+    )
+    max_drainage_steps: int = Field(
+        0,
+        ge=0,
+        le=10,
+        description="Số bước hạ cánh tối đa cuối Run để giải quyết phiếu/lời hứa treo (Drainage Window)",
+    )
     day_tick_seconds: int = Field(300, gt=0, description="白天常规步长（秒）")
     night_tick_seconds: int = Field(1800, gt=0, description="夜间睡眠步长（秒）")
     event_tick_seconds: int = Field(120, gt=0, description="事件/灾害活跃步长（秒）")
+    fractal_hot_stress_threshold: float = Field(
+        0.72,
+        ge=0.4,
+        le=0.95,
+        description="Ngưỡng stress kích hoạt chế độ fractal_hot (tùy chỉnh qua HumanityMechanicsConfig)",
+    )
     night_start_hour: int = Field(22, ge=0, le=23)
     night_end_hour: int = Field(6, ge=0, le=23)
     end_sim_time: datetime | None = Field(

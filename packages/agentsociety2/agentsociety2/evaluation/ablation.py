@@ -124,6 +124,12 @@ class AblationVariantResult(BaseModel):
     runs_executed: int = 0
     spent_usd: float = 0.0
     stat: AblationMetricStat | None = None
+    manipulation_check: AblationMetricStat | None = None
+    downstream_outcome: AblationMetricStat | None = None
+    manipulation_check_label_vi: str = ""
+    downstream_label_vi: str = ""
+    manipulation_check_passed: bool = True
+    tautology_guard_enforced: bool = True
     inv_h04_verdict: Literal["PASS_SIGNIFICANT", "FLAG_DECORATIVE_REVIEW", "BASELINE_REFERENCE", "BUDGET_STOPPED"]
     summary_vi: str = ""
 
@@ -259,6 +265,87 @@ def compare_ablation_samples(
         cliffs_delta=round(cdelta, 4),
         effect_magnitude=mag,
         statistically_significant=sig,
+    )
+
+
+def evaluate_two_stage_ablation_pillar(
+    *,
+    variant_key: str,
+    pillar_name_vi: str,
+    suite: str,
+    downstream_full: list[float] | np.ndarray,
+    downstream_ablated: list[float] | np.ndarray,
+    downstream_metric_name: str,
+    downstream_label_vi: str,
+    manipulation_full: list[float] | np.ndarray | None = None,
+    manipulation_ablated: list[float] | np.ndarray | None = None,
+    manipulation_metric_name: str = "manipulation_check_metric",
+    manipulation_label_vi: str = "",
+    paired: bool = True,
+    n_permutations: int = 10000,
+    seed: int = 42,
+    spent_usd: float = 0.0,
+) -> AblationVariantResult:
+    """Đánh giá cắt bỏ 2 tầng chống ngụy chứng: tách riêng kiểm chứng công tắc & hành vi đầu ra.
+
+    Kết luận ``inv_h04_verdict`` CHỈ căn cứ vào ``downstream_outcome`` (không bao giờ đánh tráo
+    bằng ``manipulation_check`` nếu hành vi đầu ra không đổi có ý nghĩa thống kê).
+    """
+    downstream_stat = compare_ablation_samples(
+        downstream_full,
+        downstream_ablated,
+        metric_name=downstream_metric_name,
+        paired=paired,
+        n_permutations=n_permutations,
+        seed=seed,
+    )
+    manip_stat: AblationMetricStat | None = None
+    manip_passed = True
+    if manipulation_full is not None and manipulation_ablated is not None:
+        manip_stat = compare_ablation_samples(
+            manipulation_full,
+            manipulation_ablated,
+            metric_name=manipulation_metric_name,
+            paired=paired,
+            n_permutations=n_permutations,
+            seed=seed,
+        )
+        manip_passed = bool(
+            abs(manip_stat.delta_full_minus_ablated) > 1e-6 or manip_stat.statistically_significant
+        )
+
+    verdict: Literal["PASS_SIGNIFICANT", "FLAG_DECORATIVE_REVIEW"] = (
+        "PASS_SIGNIFICANT" if downstream_stat.statistically_significant else "FLAG_DECORATIVE_REVIEW"
+    )
+    if verdict == "PASS_SIGNIFICANT":
+        s_vi = (
+            f"Công tắc đạt ({'PASS' if manip_passed else 'WARN'}); "
+            f"hành vi đầu ra '{downstream_label_vi or downstream_metric_name}' khác biệt có ý nghĩa thống kê "
+            f"(Full={downstream_stat.full_mean:.3f} vs Tháo={downstream_stat.ablated_mean:.3f}, p={downstream_stat.primary_p_value:.4f})."
+        )
+    else:
+        s_vi = (
+            f"CẢNH BÁO CHỐNG NGỤY CHỨNG (INV-H04): Công tắc mô-đun có tác động ({'PASS' if manip_passed else 'FAIL'}), "
+            f"nhưng hành vi đầu ra '{downstream_label_vi or downstream_metric_name}' chưa đạt p < 0.05 "
+            f"(p={downstream_stat.primary_p_value:.4f}) — không được đánh tráo sang chỉ số đếm nội bộ."
+        )
+
+    return AblationVariantResult(
+        variant_key=variant_key,
+        pillar_name_vi=pillar_name_vi,
+        suite=suite,
+        primary_metric=downstream_metric_name,
+        runs_executed=max(len(list(downstream_full)), len(list(downstream_ablated))),
+        spent_usd=round(float(spent_usd), 6),
+        stat=downstream_stat,
+        manipulation_check=manip_stat,
+        downstream_outcome=downstream_stat,
+        manipulation_check_label_vi=manipulation_label_vi,
+        downstream_label_vi=downstream_label_vi,
+        manipulation_check_passed=manip_passed,
+        tautology_guard_enforced=True,
+        inv_h04_verdict=verdict,
+        summary_vi=s_vi,
     )
 
 
@@ -449,10 +536,18 @@ def render_g3_html_report(report_payload: dict[str, Any]) -> str:
     for row in report_payload.get("ablation_rows") or []:
         verdict = str(row.get("inv_h04_verdict") or "")
         badge_cls = "pass" if verdict == "PASS_SIGNIFICANT" else "warn"
+        manip = row.get("manipulation_check") or {}
+        manip_str = (
+            f"{html.escape(str(row.get('manipulation_check_label_vi') or manip.get('metric_name') or 'Công tắc OK'))}: "
+            f"{float(manip.get('full_mean') or 0.0):.2f} vs {float(manip.get('ablated_mean') or 0.0):.2f}"
+            if isinstance(manip, dict) and manip
+            else html.escape(str(row.get("manipulation_check_label_vi") or "Bật/Tắt xác nhận"))
+        )
         ab_rows_html += (
             "<tr>"
             f"<td><b>{html.escape(str(row.get('pillar_name_vi') or row.get('variant_key')))}</b>"
-            f"<br><small>{html.escape(str(row.get('metric_label_vi') or row.get('primary_metric')))}</small></td>"
+            f"<br><small>{html.escape(str(row.get('downstream_label_vi') or row.get('metric_label_vi') or row.get('primary_metric')))}</small></td>"
+            f"<td><small>{manip_str}</small></td>"
             f"<td>{html.escape(str(row.get('full_label') or row.get('full_mean')))}</td>"
             f"<td>{html.escape(str(row.get('ablated_label') or row.get('ablated_mean')))}</td>"
             f"<td>d={float(row.get('cohens_d') or 0.0):+.2f} · δ={float(row.get('cliffs_delta') or 0.0):+.2f}</td>"
@@ -533,11 +628,12 @@ def render_g3_html_report(report_payload: dict[str, Any]) -> str:
       <thead>
         <tr>
           <th>Trụ cột G1/G2</th>
+          <th>Kiểm chứng Công tắc (Manipulation)</th>
           <th>Bản Đầy đủ (Full)</th>
           <th>Khi Tháo rời</th>
           <th>Mức ảnh hưởng</th>
           <th>p-value</th>
-          <th>Kết luận</th>
+          <th>Kết luận (Outcome Only)</th>
         </tr>
       </thead>
       <tbody>{ab_rows_html}</tbody>

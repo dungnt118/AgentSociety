@@ -11,8 +11,10 @@ tool / react) has been pushed down into ``agent.base``.
 from __future__ import annotations
 
 import json
+from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 from agentsociety2.agent.base import AgentBase, ReactToolResult
@@ -104,6 +106,7 @@ _SOCIAL_CHAT_TOKENS = (
     "post_building_chat",
     "read_building_chat",
     "share_information_item",
+    "socialize_mundane",
     "observe_social_feed",
     "send_message",
     "broadcast_message",
@@ -207,6 +210,33 @@ class PersonAgent(AgentBase):
     # ``cls()`` + ``await agent.restore(...)``).  PersonAgent only overrides
     # ``restore`` to add person-specific state on top of the base restore.
 
+    def __init__(self) -> None:
+        super().__init__()
+        self._enable_memory: bool = True
+        self._memory_context_max_chars: int = 4000
+        self._recent_memory_limit: int = 8
+        self._idle_skip_enabled: bool = False
+        self._require_pre_action_thought: bool = False
+        self._enable_g2_memory: bool = False
+        self._enable_iss_l2: bool = False
+        self._enable_epistemic_map: bool = False
+        self._enable_3d_retrieval: bool = False
+        self._enable_reflection: bool = False
+        self._enable_contradiction_supersession: bool = False
+        self._enable_dual_model_behavior: bool = False
+        self._enable_calibrated_behavioral_fallback: bool = False
+        self._behavioral_realism_mode: str = "authentic"
+        self._reflection_importance_threshold: float = 2.4
+        self._step_recalled_memories: list[dict[str, Any]] = []
+        self._step_active_reflections: list[dict[str, Any]] = []
+        self._step_retrieval_mode: str = "substring"
+        self._step_tool_outcomes: list[dict[str, Any]] = []
+        self._step_behavioral_stance: str = ""
+        self._step_behavioral_role: str | None = None
+        self._step_behavioral_model: str | None = None
+        self._step_behavioral_lane: str = "disabled"
+        self._step_decision_frame: Any = None
+
     # ==================== Descriptions ====================
 
     @classmethod
@@ -286,9 +316,19 @@ Minimal config example:
         self._enable_dual_model_behavior = bool(
             cfg.get("enable_dual_model_behavior", True)
         )
+        self._enable_calibrated_behavioral_fallback = bool(
+            cfg.get("enable_calibrated_behavioral_fallback", False)
+        )
+        raw_realism = str(cfg.get("behavioral_realism_mode") or "authentic").strip().lower()
+        self._behavioral_realism_mode = (
+            raw_realism if raw_realism in {"authentic", "strict_qa"} else "authentic"
+        )
         if getattr(self, "_dual_model_router", None) is not None:
             self._dual_model_router.enable_dual_model_behavior = (
                 self._enable_dual_model_behavior
+            )
+            self._dual_model_router.allow_calibrated_fallback = (
+                self._enable_calibrated_behavioral_fallback
             )
         self._reflection_importance_threshold = max(
             0.8, float(cfg.get("reflection_importance_threshold", 2.4) or 2.4)
@@ -300,6 +340,8 @@ Minimal config example:
         self._step_behavioral_stance: str = ""
         self._step_behavioral_role: str | None = None
         self._step_behavioral_model: str | None = None
+        self._step_behavioral_lane: str = "disabled"
+        self._step_decision_frame: Any = None
 
     # ==================== restore override ====================
 
@@ -399,19 +441,19 @@ Minimal config example:
                     pending_threshold=max(
                         1,
                         int(
-                            cfg.get("memory_consolidation_pending_threshold", 10) or 10
+                            cfg.get("memory_consolidation_pending_threshold", 5) or 5
                         ),
                     ),
                     interval_steps=max(
-                        1, int(cfg.get("memory_consolidation_interval_steps", 8) or 8)
+                        1, int(cfg.get("memory_consolidation_interval_steps", 4) or 4)
                     ),
                     high_importance_threshold=max(
                         0.0,
                         min(
                             1.0,
                             float(
-                                cfg.get("memory_high_importance_threshold", 0.75)
-                                or 0.75
+                                cfg.get("memory_high_importance_threshold", 0.65)
+                                or 0.65
                             ),
                         ),
                     ),
@@ -544,12 +586,65 @@ Minimal config example:
 
     def _ensure_memory_store(self):
         """启用时返回已初始化的核心记忆存储。"""
-        from agentsociety2.agent.memory import AgentMemoryStore
+        from agentsociety2.agent.memory import (
+            DEFAULT_MEMORY_MD,
+            AgentMemoryStore,
+            render_seeded_memory_md,
+        )
 
         store: AgentMemoryStore | None = self._memory_runtime.ensure_store(
             self.workspace_root_path()
         )
+        if store is not None:
+            try:
+                cur_md = store.memory_md_path.read_text(encoding="utf-8") if store.memory_md_path.is_file() else ""
+                if (not cur_md.strip()) or cur_md.strip() == DEFAULT_MEMORY_MD.strip() or ("None recorded yet." in cur_md):
+                    prof = self.get_profile()
+                    spec = prof.get("identity_spec") if isinstance(prof, dict) else None
+                    todos_raw: list[dict[str, Any]] = []
+                    todo_path = self.workspace_root_path() / "TODO.json"
+                    if todo_path.is_file():
+                        todos_data = json.loads(todo_path.read_text(encoding="utf-8"))
+                        if isinstance(todos_data, dict) and isinstance(todos_data.get("todos"), list):
+                            todos_raw = [x for x in todos_data["todos"] if isinstance(x, dict)]
+                    seeded_md = render_seeded_memory_md(
+                        profile=prof,
+                        identity_spec=spec if isinstance(spec, dict) else None,
+                        initial_todos=todos_raw,
+                    )
+                    store.memory_md_path.write_text(seeded_md, encoding="utf-8")
+            except Exception:
+                logger.debug("Agent %s: render_seeded_memory_md skipped", self.id, exc_info=True)
         return store
+
+    async def flush_memory_consolidation(self, t: datetime | None = None) -> bool:
+        """Hợp nhất cưỡng bức toàn bộ ký ức còn tồn vào MEMORY.md ở cuối Run."""
+        if not self._enable_memory:
+            return False
+        store = self._ensure_memory_store()
+        if store is None:
+            return False
+        reflections_list: list[dict[str, Any]] = []
+        ws_root = getattr(self, "_workspace_root", None)
+        if ws_root is not None:
+            ref_file = Path(ws_root) / "state" / "reflections.jsonl"
+            if not ref_file.is_file():
+                ref_file = Path(ws_root) / "memory" / "reflections.jsonl"
+            if ref_file.is_file():
+                for ln in ref_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                    if ln.strip():
+                        try:
+                            obj = json.loads(ln)
+                            if isinstance(obj, dict) and not obj.get("superseded_by"):
+                                reflections_list.append(obj)
+                        except ValueError:
+                            continue
+        return await self._memory_runtime.force_consolidate_end_of_run(
+            step_count=int(getattr(self, "_step_count", 0) or 0),
+            t=t or getattr(self, "_current_time", None),
+            profile=self.get_profile(),
+            reflections=reflections_list,
+        )
 
     def _build_memory_context(self) -> dict[str, Any]:
         """从 MEMORY.md 和近期 episodes 构建紧凑的 prompt 上下文。"""
@@ -651,22 +746,38 @@ Minimal config example:
         initial_obs: list[dict[str, Any]],
         t: datetime,
     ) -> str:
-        """Tuyến GPU Hành vi (``behavior``) tổng hợp thế đứng chủ quan trước khi CPU gọi tool."""
+        """Tuyến Hành vi (GPU riêng hoặc Hiệu chuẩn Dự phòng) tổng hợp SubjectiveDecisionFrame trước khi CPU gọi tool."""
         router = getattr(self, "_dual_model_router", None)
         if (
             not getattr(self, "_enable_dual_model_behavior", True)
             or router is None
-            or not router.is_behavior_active
+            or not getattr(router, "can_synthesize_subjective_stance", router.is_behavior_active)
         ):
+            self._step_decision_frame = None
+            self._step_behavioral_lane = "disabled"
             return ""
         from agentsociety2.agent.dual_model_router import (
             build_behavioral_realism_system_directive,
+            compute_persona_behavior_temperature,
+            parse_subjective_decision_frame,
         )
 
         prof = self.get_profile()
         spec_raw = prof.get("identity_spec") if isinstance(prof, dict) else None
         hs = self._read_human_state_dict()
         directive = build_behavioral_realism_system_directive(prof, spec_raw, hs)
+        temp_used = compute_persona_behavior_temperature(prof, spec_raw, hs)
+
+        # Trích xuất mâu thuẫn L1 & ngưỡng ma sát để nhân vật tự đối chiếu
+        l1_raw = spec_raw.get("l1") if isinstance(spec_raw, dict) and isinstance(spec_raw.get("l1"), dict) else {}
+        contradictions_list = l1_raw.get("contradictions") if isinstance(l1_raw.get("contradictions"), list) else []
+        contra_lines: list[str] = []
+        for c in contradictions_list[:3]:
+            if isinstance(c, dict) and (c.get("stated") or c.get("actual_tendency")):
+                contra_lines.append(
+                    f"- Nói: {str(c.get('stated') or '')[:90]} | Thực tế khi '{str(c.get('trigger') or 'áp lực')[:60]}': {str(c.get('actual_tendency') or '')[:110]}"
+                )
+        thresholds = l1_raw.get("friction_thresholds") if isinstance(l1_raw.get("friction_thresholds"), dict) else {}
 
         obs_snippets: list[str] = []
         for o in initial_obs[:4]:
@@ -679,13 +790,29 @@ Minimal config example:
             for m in (self._step_recalled_memories or [])[:4]
             if isinstance(m, dict) and m.get("text")
         ]
+        ref_snippets = [
+            f"- {str(r.get('text') or '')[:180]}"
+            for r in (self._step_active_reflections or [])[:3]
+            if isinstance(r, dict) and r.get("text")
+        ]
         user_msg = (
             f"Thời điểm: {t.isoformat()}\n"
+            f"Mâu thuẫn nội tại & Ngưỡng ma sát: {json.dumps({'thresholds': thresholds, 'contradictions': contra_lines}, ensure_ascii=False)}\n"
             f"Bối cảnh quan sát:\n{chr(10).join(obs_snippets) or '(Chưa có quan sát mới)'}\n"
-            f"Ký ức / Ý nghĩ gần đây:\n{chr(10).join(mem_snippets) or '(Không có)'}\n\n"
-            "Hãy viết 1-2 câu tự nhủ ở ngôi thứ nhất (giọng điệu thật của nhân vật): "
-            "cảm xúc hiện tại, mức kiên nhẫn, và ý định hành động hoặc từ chối/phản biện ngay bước này. "
-            "Không dùng JSON hay tên công cụ."
+            f"Ký ức liên quan:\n{chr(10).join(mem_snippets) or '(Không có)'}\n"
+            f"Bài học/Phản tư đang nhớ:\n{chr(10).join(ref_snippets) or '(Không có)'}\n\n"
+            "Hãy cân nhắc như một con người thật và trả về ĐÚNG 1 đối tượng JSON (không markdown bọc ngoài thừa) với cấu trúc:\n"
+            "{\n"
+            '  "emotion_tag": "calm | focused | hesitant | annoyed | overwhelmed | skeptical | empathetic",\n'
+            '  "patience_remaining": 0.0,\n'
+            '  "chosen_impulse": "act_direct | hesitate_and_verify | ask_colleague | ask_support | defer_later | abandon_task | refuse_request | socialize_mundane",\n'
+            '  "activity_category": "software_usage | support_helpdesk | internal_collaboration | field_operations | finance_policy | community_living | general",\n'
+            '  "sentiment_valence": "positive | neutral | negative",\n'
+            '  "satisfaction_pct": 0,\n'
+            '  "frustration_pct": 0,\n'
+            '  "contradiction_triggered": "chuỗi mô tả ngắn nếu mâu thuẫn nội tại vừa bị chạm ngòi, hoặc null",\n'
+            '  "inner_voice": "1-2 câu tự nhủ ngôi thứ nhất bằng Tiếng Việt thẳng thắn đời thực nêu cảm xúc thật (nếu vướng lỗi đăng nhập/phần mềm/CSKH gây ức chế thì nói thẳng mức thất vọng, chấm satisfaction_pct thấp và frustration_pct cao)"\n'
+            "}"
         )
         try:
             resp, _target = await router.acompletion(
@@ -696,10 +823,13 @@ Minimal config example:
                 ],
                 trace_span_fn=self.trace_span,
                 record_usage_fn=self._record_llm_usage,
-                max_tokens=160,
+                temperature=temp_used,
+                max_tokens=280,
                 stream=False,
             )
-            self._step_behavioral_role = "behavior"
+            lane = str(getattr(_target, "behavioral_lane", None) or ("dedicated_gpu" if _target.role == "behavior" else "calibrated_fallback"))
+            self._step_behavioral_role = str(_target.role)
+            self._step_behavioral_lane = lane
             self._step_behavioral_model = str(
                 getattr(_target, "model_name", None)
                 or getattr(_target, "model", None)
@@ -707,10 +837,18 @@ Minimal config example:
             ).strip() or None
             choices = getattr(resp, "choices", None) or []
             msg = getattr(choices[0], "message", None) if choices else None
-            stance = " ".join(str(getattr(msg, "content", "") or "").strip().split())
-            return stance[:500]
+            raw_content = str(getattr(msg, "content", "") or "").strip()
+            frame = parse_subjective_decision_frame(
+                raw_content,
+                behavioral_lane=lane,  # type: ignore[arg-type]
+                temperature_used=temp_used,
+            )
+            self._step_decision_frame = frame
+            return (frame.inner_voice or "")[:500]
         except Exception as exc:
-            logger.debug("Agent %s: GPU subjective stance synthesis skipped: %s", self.id, exc)
+            logger.debug("Agent %s: subjective stance synthesis skipped: %s", self.id, exc)
+            self._step_decision_frame = None
+            self._step_behavioral_lane = "disabled"
             return ""
 
     def _append_mind_pulse(
@@ -770,12 +908,26 @@ Minimal config example:
                         "text": str(rf.get("text") or "")[:180],
                     }
                 )
+            frame = getattr(self, "_step_decision_frame", None)
             rec = {
                 "step": int(self._step_count),
                 "sim_time": t.isoformat(),
                 "behavioral_stance": str(self._step_behavioral_stance or "")[:400],
                 "llm_role": llm_role,
                 "llm_model": llm_model,
+                "behavioral_lane": str(
+                    getattr(frame, "behavioral_lane", None)
+                    or getattr(self, "_step_behavioral_lane", "disabled")
+                ),
+                "emotion_tag": getattr(frame, "emotion_tag", None),
+                "patience_remaining": getattr(frame, "patience_remaining", None),
+                "chosen_impulse": getattr(frame, "chosen_impulse", None),
+                "contradiction_triggered": getattr(frame, "contradiction_triggered", None),
+                "temperature_used": getattr(frame, "temperature_used", None),
+                "activity_category": getattr(frame, "activity_category", "general"),
+                "sentiment_valence": getattr(frame, "sentiment_valence", "neutral"),
+                "satisfaction_pct": getattr(frame, "satisfaction_pct", 50),
+                "frustration_pct": getattr(frame, "frustration_pct", 15),
                 "retrieval_mode": str(self._step_retrieval_mode or "substring"),
                 "attention_narrowed": bool(attention_narrowed),
                 "routine_disrupted": bool(routine_disrupted),
@@ -788,6 +940,242 @@ Minimal config example:
         except Exception as exc:
             logger.debug("Agent %s: _append_mind_pulse skipped: %s", self.id, exc)
 
+    def _load_blocker_state(self) -> dict[str, Any]:
+        ws_root = getattr(self, "_workspace_root", None)
+        if ws_root is None:
+            return {"unresolved_web_blocker": False, "blocker_reason": ""}
+        bpath = Path(ws_root) / "state" / "blocker_state.json"
+        if bpath.is_file():
+            try:
+                data = json.loads(bpath.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
+            except (OSError, ValueError):
+                pass
+        return {"unresolved_web_blocker": False, "blocker_reason": ""}
+
+    def _save_blocker_state(self, unresolved: bool, reason: str = "") -> None:
+        ws_root = getattr(self, "_workspace_root", None)
+        if ws_root is None:
+            return
+        try:
+            from agentsociety2.storage.workspace_state import atomic_write_text
+
+            bpath = Path(ws_root) / "state" / "blocker_state.json"
+            atomic_write_text(
+                bpath,
+                json.dumps(
+                    {
+                        "unresolved_web_blocker": bool(unresolved),
+                        "blocker_reason": str(reason or "")[:240],
+                    },
+                    ensure_ascii=False,
+                ),
+            )
+        except Exception:
+            pass
+
+    def _write_step_friction_feedback(self, *, t: datetime) -> dict[str, Any] | None:
+        """Tổng hợp ma sát UX/CSKH/xã hội thực của step ra ``state/step_friction_feedback.json``."""
+        ws_root = getattr(self, "_workspace_root", None)
+        if ws_root is None:
+            return None
+        web_error_count = 0
+        permission_denied_count = 0
+        unhelpful_support_count = 0
+        task_resolved_count = 0
+        social_conflict_count = 0
+
+        _WEB_ERR_TOKS = (
+            "text_not_found",
+            "still_overlay",
+            "error-404",
+            "timeout",
+            "chưa được cấp quyền",
+            "không tìm thấy mục",
+            "login_failed",
+            "login_failed_or_still",
+            "đăng nhập thất bại",
+            "vẫn ở trang login",
+            "chưa đăng nhập",
+            '"ok": false',
+            '"ok":false',
+        )
+        _PERM_TOKS = ("403", "chưa được cấp quyền", "không có quyền", "permission denied")
+        _UNHELPFUL_SUP_TOKS = (
+            "chưa có hướng dẫn cụ thể",
+            "không tìm thấy thông tin",
+            "chưa có đủ dữ liệu",
+        )
+
+        blocker_state = self._load_blocker_state()
+        unresolved_web_blocker = bool(blocker_state.get("unresolved_web_blocker", False))
+        blocker_reason = str(blocker_state.get("blocker_reason") or "")
+
+        for out in (self._step_tool_outcomes or []):
+            if not isinstance(out, dict):
+                continue
+            fam = str(out.get("action_family") or "")
+            ok = bool(out.get("ok", True))
+            obs_raw = str(out.get("observation") or "")
+            obs_low = obs_raw.lower()
+            has_perm = any(tok in obs_low for tok in _PERM_TOKS)
+            if has_perm:
+                permission_denied_count += 1
+            if fam == "web_action":
+                is_login_fail = any(
+                    tok in obs_low
+                    for tok in ("login_failed", "đăng nhập thất bại", "vẫn ở trang login", "login_failed_or_still")
+                )
+                is_web_err = (not ok) or has_perm or any(tok in obs_low for tok in _WEB_ERR_TOKS)
+                if is_web_err:
+                    web_error_count += 1
+                    if is_login_fail or has_perm:
+                        unresolved_web_blocker = True
+                        blocker_reason = (
+                            "Đăng nhập phần mềm thất bại (vẫn ở trang /login)"
+                            if is_login_fail
+                            else "Thiếu quyền truy cập chức năng phần mềm (403)"
+                        )
+                else:
+                    is_business_route = (
+                        "/login" not in obs_low
+                        and any(
+                            k in obs_low
+                            for k in ("navigate_web_path", "click_web_", "fill_web_input", "select_web_option", "already_logged_in")
+                        )
+                    )
+                    if is_business_route:
+                        unresolved_web_blocker = False
+                        blocker_reason = ""
+                    task_resolved_count += 1
+            elif fam == "external_channel":
+                is_queued_only = "ask_atlas_support_queued" in obs_low and "unread_replies" not in obs_low
+                if (not ok) or any(tok in obs_low for tok in _UNHELPFUL_SUP_TOKS):
+                    unhelpful_support_count += 1
+                elif (not is_queued_only) and (not unresolved_web_blocker):
+                    task_resolved_count += 1
+            elif fam == "social_chat" and not ok:
+                social_conflict_count += 1
+
+        self._save_blocker_state(unresolved_web_blocker, blocker_reason)
+        persistent_blocker_count = 1 if (unresolved_web_blocker and web_error_count == 0) else 0
+
+        frame = getattr(self, "_step_decision_frame", None)
+        if frame is not None and (
+            getattr(frame, "chosen_impulse", None) in {"refuse_request", "abandon_task"}
+            or getattr(frame, "emotion_tag", None) in {"annoyed", "overwhelmed"}
+        ):
+            social_conflict_count += 1
+
+        payload = {
+            "step_count": int(self._step_count),
+            "sim_time": t.isoformat(),
+            "web_error_count": web_error_count,
+            "permission_denied_count": permission_denied_count,
+            "unhelpful_support_count": unhelpful_support_count,
+            "task_resolved_count": task_resolved_count,
+            "social_conflict_count": social_conflict_count,
+            "persistent_blocker_count": persistent_blocker_count,
+            "unresolved_web_blocker": unresolved_web_blocker,
+            "blocker_reason": blocker_reason,
+            "chosen_impulse": getattr(frame, "chosen_impulse", None),
+            "emotion_tag": getattr(frame, "emotion_tag", None),
+        }
+        try:
+            from agentsociety2.storage.workspace_state import atomic_write_text
+
+            fb_path = Path(ws_root) / "state" / "step_friction_feedback.json"
+            atomic_write_text(fb_path, json.dumps(payload, ensure_ascii=False, indent=2))
+            return payload
+        except Exception as exc:
+            logger.debug("Agent %s: _write_step_friction_feedback skipped: %s", self.id, exc)
+            return None
+
+    def _sync_todo_progress_from_step(self, *, t: datetime) -> None:
+        """Đồng bộ tự động trạng thái `TODO.json` từ kết quả thao tác thật trong bước."""
+        ws_root = getattr(self, "_workspace_root", None)
+        if ws_root is None or not getattr(self, "_enable_todo_list", True):
+            return
+        todo_path = Path(ws_root) / "TODO.json"
+        if not todo_path.is_file():
+            return
+        try:
+            store = self._todo_store()
+            data = store.load()
+            todos = data.get("todos") if isinstance(data, dict) else None
+            if not isinstance(todos, list) or not todos:
+                return
+        except Exception:
+            return
+
+        blocker_state = self._load_blocker_state()
+        has_web_blocker = bool(blocker_state.get("unresolved_web_blocker"))
+        blocker_reason = str(blocker_state.get("blocker_reason") or "Đăng nhập/thao tác Web chưa thành công")
+
+        did_web_ok = False
+        did_comm_ok = False
+        did_support_ok = False
+        did_support_queued = False
+        for out in (self._step_tool_outcomes or []):
+            if not isinstance(out, dict):
+                continue
+            fam = str(out.get("action_family") or "")
+            ok = bool(out.get("ok", True))
+            obs_low = str(out.get("observation") or "").lower()
+            if fam == "web_action" and ok and "/login" not in obs_low and any(
+                k in obs_low for k in ("navigate_web_path", "click_web_", "fill_web_input", "select_web_option")
+            ):
+                did_web_ok = True
+            elif fam in {"social_chat"} and ok:
+                did_comm_ok = True
+            elif fam == "external_channel":
+                if "ask_atlas_support_queued" in obs_low:
+                    did_support_queued = True
+                if ok and ("ask_atlas_support" in obs_low or "unread_replies" in obs_low):
+                    did_support_ok = True
+
+        changed = False
+        for td in todos:
+            if not isinstance(td, dict):
+                continue
+            status = str(td.get("status") or "pending").lower()
+            if status in {"completed", "done"}:
+                continue
+            title_low = str(td.get("title") or "").lower()
+            is_web_todo = any(k in title_low for k in ("đăng nhập", "qltn", "phần mềm", "bảng điều khiển", "công nợ", "màn hình", "web"))
+            is_comm_todo = any(k in title_low for k in ("trao đổi", "phối hợp", "nhắn", "trợ lý", "lễ tân", "cư dân", "bql", "sự vụ", "phản ánh"))
+            is_support_todo = any(k in title_low for k in ("cskh", "thần nông", "hỗ trợ", "quy trình"))
+
+            if is_web_todo:
+                if has_web_blocker and not did_web_ok:
+                    if status != "blocked":
+                        td["status"] = "blocked"
+                        td["blocking_reason"] = blocker_reason
+                        changed = True
+                elif did_web_ok:
+                    td["status"] = "done"
+                    td["blocking_reason"] = None
+                    td["notes"] = f"Đã thao tác thực tế trên phần mềm tại bước #{int(self._step_count)} ({t.strftime('%H:%M')})."
+                    changed = True
+            elif is_support_todo and (did_support_ok or did_support_queued):
+                new_st = "done" if did_support_ok else "active"
+                if status != new_st:
+                    td["status"] = new_st
+                    td["notes"] = f"Đã gửi/nhận trao đổi kênh hỗ trợ tại bước #{int(self._step_count)} ({t.strftime('%H:%M')})."
+                    changed = True
+            elif is_comm_todo and did_comm_ok:
+                td["status"] = "done"
+                td["notes"] = f"Đã trao đổi phối hợp thực tế tại bước #{int(self._step_count)} ({t.strftime('%H:%M')})."
+                changed = True
+
+        if changed:
+            try:
+                data["updated_at"] = t.isoformat()
+                store.save(data)
+            except Exception:
+                logger.debug("Agent %s: _sync_todo_progress_from_step save skipped", self.id, exc_info=True)
+
     # ==================== Person-specific react tool dispatch ====================
 
     async def dispatch_react_tool(
@@ -799,16 +1187,21 @@ Minimal config example:
         allow_env_tools: bool = True,
     ) -> ReactToolResult:
         """分发 person 专属前缀,其余动作委托给基类。"""
-        with self.trace_span(
-            "cognitive.action",
-            attributes={
-                "operation.type": "cognitive",
-                "agent.id": self.id,
-                "cognitive.action": action,
-                "cognitive.action_family": classify_cognitive_action(action, args),
-                "cognitive.readonly": readonly,
-            },
-        ) as cog_span:
+        span_ctx = (
+            self.trace_span(
+                "cognitive.action",
+                attributes={
+                    "operation.type": "cognitive",
+                    "agent.id": self.id,
+                    "cognitive.action": action,
+                    "cognitive.action_family": classify_cognitive_action(action, args),
+                    "cognitive.readonly": readonly,
+                },
+            )
+            if getattr(self, "_jsonl_trace_writer", None) is not None
+            else nullcontext(SimpleNamespace(attributes={}))
+        )
+        with span_ctx as cog_span:
             try:
                 if readonly and action.startswith("todo_") and action != "todo_list":
                     res = ReactToolResult(
@@ -1529,6 +1922,8 @@ Minimal config example:
             self._step_behavioral_stance = ""
             self._step_behavioral_role = None
             self._step_behavioral_model = None
+            self._step_behavioral_lane = "disabled"
+            self._step_decision_frame = None
 
             disruption_note = self._evaluate_and_record_soft_disruption(t)
             _step_disruption_reason = disruption_note[:200] if disruption_note else ""
@@ -1580,15 +1975,28 @@ Minimal config example:
             self._step_behavioral_stance = await self._synthesize_behavioral_stance(
                 initial_obs, t
             )
-            if self._step_behavioral_stance:
-                initial_obs.append(
-                    {
-                        "turn": 0,
-                        "action": "behavioral_stance",
-                        "ok": True,
-                        "observation": self._step_behavioral_stance,
-                    }
-                )
+            if self._step_behavioral_stance or self._step_decision_frame is not None:
+                stance_obs_text = self._step_behavioral_stance
+                if (
+                    self._step_decision_frame is not None
+                    and getattr(self, "_behavioral_realism_mode", "authentic") == "authentic"
+                ):
+                    from agentsociety2.agent.dual_model_router import (
+                        render_subjective_impulse_directive,
+                    )
+
+                    stance_obs_text = render_subjective_impulse_directive(
+                        self._step_decision_frame
+                    )
+                if stance_obs_text:
+                    initial_obs.append(
+                        {
+                            "turn": 0,
+                            "action": "behavioral_stance",
+                            "ok": True,
+                            "observation": stance_obs_text,
+                        }
+                    )
             self._append_mind_pulse(
                 t=t,
                 attention_narrowed=_step_attention_narrowed,
@@ -1599,6 +2007,8 @@ Minimal config example:
             result = await self.run_react_loop(
                 tick=tick, t=t, observations=initial_obs, skill_hooks=skill_hooks
             )
+            self._write_step_friction_feedback(t=t)
+            self._sync_todo_progress_from_step(t=t)
             post_hooks = await self.run_lifecycle_hooks("post_step", tick=tick, t=t)
             finish_mems = self._last_finish_memories
             if self._enable_g2_memory and finish_mems:
@@ -1705,7 +2115,11 @@ Minimal config example:
                     "memory.episode_count": len(memory_episodes),
                     "memory.retrieval_mode": getattr(self, "_step_retrieval_mode", "substring"),
                     "reflection.created_count": created_reflections_count,
-                    **self._memory_runtime.telemetry_summary(),
+                    **(
+                        self._memory_runtime.telemetry_summary()
+                        if hasattr(self._memory_runtime, "telemetry_summary")
+                        else {}
+                    ),
                     "output.summary": {"result": result},
                 }
             )

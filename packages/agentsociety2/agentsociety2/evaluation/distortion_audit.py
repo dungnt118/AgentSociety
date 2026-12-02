@@ -940,6 +940,8 @@ def _extract_agent_features_from_run(run_dir: Path) -> dict[str, Any]:
     action_categories: list[str] = []
     web_retries_under_stress = 0
     web_total_under_stress = 0
+    conflict_or_stress_pulses = 0
+    act_direct_in_conflict_pulses = 0
     delta_samples: list[float] = []
 
     agent_events: dict[int, list[dict[str, Any]]] = {}
@@ -965,10 +967,21 @@ def _extract_agent_features_from_run(run_dir: Path) -> dict[str, Any]:
             role_cat = "BQL" if any(k in role_title.lower() for k in ("giám đốc", "kỹ sư", "lễ tân", "an ninh", "kế toán", "bql")) else "RESIDENT"
 
         eps = _read_jsonl_safe(adir / "memory" / "episodes.jsonl")
+        pulses = _read_jsonl_safe(adir / "state" / "mind_pulses.jsonl")
         ag_evs = agent_events.get(aid, [])
         hs = states_map.get(str(aid)) if isinstance(states_map.get(str(aid)), dict) else {}
         stress = float(hs.get("stress") or 0.25)
         fatigue = float(hs.get("fatigue") or 0.20)
+        for p in pulses:
+            if not isinstance(p, dict):
+                continue
+            emo = str(p.get("emotion_tag") or "").strip().lower()
+            impulse = str(p.get("chosen_impulse") or "").strip().lower()
+            has_conflict = bool(p.get("contradiction_triggered")) or emo in {"annoyed", "overwhelmed"}
+            if has_conflict and impulse:
+                conflict_or_stress_pulses += 1
+                if impulse == "act_direct":
+                    act_direct_in_conflict_pulses += 1
         web_cnt = sum(1 for e in ag_evs if str(e.get("stream") or "").upper() == "WEB")
         web_err = sum(1 for e in ag_evs if str(e.get("stream") or "").upper() == "WEB" and not bool(e.get("ok", True)))
         help_cnt = sum(1 for e in ag_evs if str(e.get("stream") or "").upper() in {"ATLAS", "CHANNEL"})
@@ -1020,6 +1033,11 @@ def _extract_agent_features_from_run(run_dir: Path) -> dict[str, Any]:
         if web_total_under_stress > 0
         else (0.0 if events else None)
     )
+    compliance_conflict_rate = (
+        (act_direct_in_conflict_pulses / float(conflict_or_stress_pulses))
+        if conflict_or_stress_pulses > 0
+        else None
+    )
     sim_eff = float(statistics.fmean(delta_samples)) if delta_samples else None
     return {
         "domain": "urban_sim_open_world",
@@ -1029,6 +1047,7 @@ def _extract_agent_features_from_run(run_dir: Path) -> dict[str, Any]:
         "matrix": np.asarray(per_agent_matrix, dtype=float) if len(per_agent_matrix) >= 3 else None,
         "nash_selfish_rate": None,
         "robotic_retry_rate": robotic_rate,
+        "compliance_in_conflict_rate": compliance_conflict_rate,
         "sim_effect_delta": sim_eff,
     }
 
@@ -1094,6 +1113,7 @@ def audit_run_distortions(
         nash_selfish_rate=feats.get("nash_selfish_rate"),
         ref_nash_selfish_rate=float(pack.get("expected_nash_selfish_rate") or 0.10),
         robotic_retry_rate=feats.get("robotic_retry_rate"),
+        compliance_in_conflict_rate=feats.get("compliance_in_conflict_rate"),
         reference_pack_id=str(pack.get("pack_id") or "custom"),
         reference_source=str(pack.get("source") or "Reference"),
         calibration_label=str(pack.get("calibration_label") or CALIBRATION_UNVERIFIED),

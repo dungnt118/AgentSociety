@@ -94,6 +94,36 @@ def mask_secret(token: str | None) -> str:
     return "••••••" if (token and str(token).strip()) else ""
 
 
+def mask_password_tail(plain: str | None) -> str:
+    """Mask password while keeping 3-4 trailing characters for admin identification."""
+    value = (plain or "").strip()
+    if not value:
+        return ""
+    length = len(value)
+    if length <= 3:
+        return "••••"
+    if length <= 5:
+        return f"••••{value[-2:]}"
+    if length == 6:
+        return f"••••{value[-3:]}"
+    return f"••••{value[-4:]}"
+
+
+def mask_encrypted_password(
+    token: str | None,
+    workspace_root: Path | None = None,
+) -> str:
+    """Decrypt stored Fernet password token and return tail-visible masked string."""
+    raw = (token or "").strip()
+    if not raw:
+        return ""
+    try:
+        plain = decrypt_secret(raw, workspace_root)
+    except ValueError:
+        return "••••••"
+    return mask_password_tail(plain)
+
+
 def encrypt_vault_blob(payload: dict[str, Any], workspace_root: Path | None = None) -> str:
     serialized = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     return get_fernet(workspace_root).encrypt(serialized).decode("ascii")

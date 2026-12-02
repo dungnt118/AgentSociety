@@ -364,6 +364,22 @@ _CONFIG_SCHEMA: dict[str, tuple] = {
         lambda v: None if isinstance(v, bool) else "布尔值",
         "是否启用冲突覆盖 (supersedes_ref_id) 与观点更替。",
     ),
+    "enable_dual_model_behavior": (
+        lambda v: None if isinstance(v, bool) else "布尔值",
+        "是否启用行为/工具双线路由与主观立场合成。",
+    ),
+    "enable_calibrated_behavioral_fallback": (
+        lambda v: None if isinstance(v, bool) else "布尔值",
+        "在未配独立行为模型时是否允许默认模型启用人格温度校准回退。",
+    ),
+    "behavioral_realism_mode": (
+        lambda v: (
+            None
+            if isinstance(v, str) and v.strip().lower() in {"authentic", "strict_qa"}
+            else "authentic | strict_qa"
+        ),
+        "行为真实度模式（authentic 或 strict_qa）。",
+    ),
     "reflection_importance_threshold": (
         lambda v: (
             None
@@ -554,6 +570,11 @@ class AgentBase(ABC):
             )
             if isinstance(getattr(self, "_config", None), dict)
             else True,
+            allow_calibrated_fallback=bool(
+                self._config.get("enable_calibrated_behavioral_fallback", False)
+            )
+            if isinstance(getattr(self, "_config", None), dict)
+            else False,
             default_model_name=self._model_name,
             behavior_model_name=self._behavior_model_name,
         )
@@ -943,6 +964,7 @@ class AgentBase(ABC):
                     "llm.model": self._model_name or "",
                     "llm.task_type": "direct_completion",
                     "llm.dual_model_active": bool(getattr(self, "_dual_model_active", False)),
+                    "llm.behavioral_lane": "cpu_tool",
                     "input.message_count": len(messages),
                 },
             ) as direct_span:
@@ -2519,6 +2541,7 @@ The constructor ``__init__`` is arg-less.
                 "llm.model": self._model_name or "",
                 "llm.task_type": "react_tool_execution",
                 "llm.dual_model_active": bool(getattr(self, "_dual_model_active", False)),
+                "llm.behavioral_lane": "cpu_tool",
                 "input.message_count": len(messages),
             },
         ) as span:

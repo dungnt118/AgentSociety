@@ -144,6 +144,7 @@ class KnowledgeEntry(BaseModel):
     source: KnowledgeSource = "initial_profile"
     learned_at_step: int | None = None
     updated_at: str = ""
+    verified_lesson_ids: list[str] = Field(default_factory=list)
 
 
 class PersonalEpistemicMap(BaseModel):
@@ -272,6 +273,7 @@ class PersonalEpistemicMap(BaseModel):
         step_count: int,
         sim_time: str,
         summary_vi: str,
+        lesson_id: str | None = None,
     ) -> dict[str, Any] | None:
         clean_key = str(key or "").strip()
         if not clean_key:
@@ -285,7 +287,17 @@ class PersonalEpistemicMap(BaseModel):
             prev is not None and status != prev.status
         )
         now_iso = _utcnow_iso()
-        new_conf = round(max(prev.confidence if prev else 0.0, min(1.0, confidence)), 3)
+        prev_lessons = list(prev.verified_lesson_ids) if prev is not None else []
+        clean_lid = str(lesson_id or "").strip()
+        new_lesson_added = bool(clean_lid and clean_lid not in prev_lessons)
+        if new_lesson_added:
+            prev_lessons.append(clean_lid)
+            if len(prev_lessons) > 8:
+                prev_lessons = prev_lessons[-8:]
+        base_conf = max(prev.confidence if prev else 0.0, min(1.0, confidence))
+        if prev is not None and prev.status == "learned" and (new_lesson_added or confidence >= 0.82):
+            base_conf = min(0.95, base_conf + 0.06)
+        new_conf = round(base_conf, 3)
         bucket[clean_key] = KnowledgeEntry(
             key=clean_key,
             label=str(label or (prev.label if prev else clean_key)),
@@ -298,9 +310,10 @@ class PersonalEpistemicMap(BaseModel):
                 else step_count
             ),
             updated_at=now_iso,
+            verified_lesson_ids=prev_lessons,
         )
         if not changed:
-            return None
+            return {"updated_confidence": new_conf, "key": clean_key} if new_lesson_added else None
         event = {
             "step": int(step_count),
             "sim_time": sim_time,
@@ -512,7 +525,9 @@ class PersonalEpistemicMap(BaseModel):
             f"{k} — {v.label}" for k, v in self.web_routes.items() if v.status == "mastered"
         )
         learned_routes = sorted(
-            f"{k} — {v.label}" for k, v in self.web_routes.items() if v.status == "learned"
+            f"{k} — {v.label} (confidence={v.confidence:.2f})"
+            for k, v in self.web_routes.items()
+            if v.status == "learned"
         )
         # Anti-telepathy: tuyệt đối KHÔNG rò rỉ đường dẫn `k` cho các màn hình chưa biết (unknown)
         unknown_routes = sorted(
@@ -522,13 +537,22 @@ class PersonalEpistemicMap(BaseModel):
         )
 
         mastered_procs = sorted(v.label for v in self.procedures.values() if v.status == "mastered")
-        learned_procs = sorted(v.label for v in self.procedures.values() if v.status == "learned")
+        learned_procs = sorted(
+            f"{v.label} (confidence={v.confidence:.2f})"
+            for v in self.procedures.values()
+            if v.status == "learned"
+        )
         unknown_procs = sorted(v.label for v in self.procedures.values() if v.status == "unknown")
 
         known_zones = sorted(k for k, v in self.spatial_zones.items() if v.status != "unknown")
         unknown_zones = sorted(k for k, v in self.spatial_zones.items() if v.status == "unknown")
 
-        if len(mastered_routes) == 0 and (len(unknown_routes) > 0 or len(unknown_procs) > 0):
+        if (
+            len(mastered_routes) == 0
+            and len(learned_routes) == 0
+            and len(learned_procs) == 0
+            and (len(unknown_routes) > 0 or len(unknown_procs) > 0)
+        ):
             rule_text = (
                 "BẤT ĐỐI XỨNG TRI THỨC (NGƯỜI MỚI): Bạn CHƯA thuộc đường dẫn hay vị trí menu của "
                 "các nghiệp vụ đang ở nhóm unknown. Trước khi tự bấm mò dễ nhầm màn hình, hãy chủ "
@@ -544,10 +568,10 @@ class PersonalEpistemicMap(BaseModel):
             )
         else:
             rule_text = (
-                "BẤT ĐỐI XỨNG TRI THỨC: Với mục đã thuộc mastered/learned, hãy ưu tiên tự thao tác "
-                "trực tiếp đúng đường dẫn đã biết (không hỏi lại câu cũ). Với mục đang ở unknown, "
-                "BẠN CHƯA BIẾT đường dẫn/quy trình — hãy hỏi kênh hỗ trợ CSKH hoặc đồng nghiệp "
-                "trước khi tự thử."
+                "BẤT ĐỐI XỨNG TRI THỨC: Với mục đã có trong mastered/learned hoặc đã có bài học trong "
+                "recalled_actionable_lessons (confidence >= 0.65), hãy TỰ ÁP DỤNG và thao tác trực tiếp "
+                "trên phần mềm trước (KHÔNG hỏi lặp lại CSKH câu hỏi tương tự). Chỉ hỏi CSKH hoặc đồng nghiệp "
+                "nếu đầu việc thực sự thuộc nhóm unknown hoặc gặp lỗi mới khác bài học cũ."
             )
 
         return {

@@ -91,11 +91,14 @@ async def lifespan(app: FastAPI):
     from agentsociety2.config import Config
 
     Config.validate_required()
-    init_urban_sim_db()
-    ensure_mulberrylane_seed()
-    ensure_platform_seed()
-    await urban_sim.get_lifecycle_manager().reconcile_on_startup()
-    get_competency_audit_manager().reconcile_on_startup(Path(_configured_workspace_root()))
+    if os.getenv("WORKSPACE_PATH", "").strip():
+        init_urban_sim_db()
+        ensure_mulberrylane_seed()
+        ensure_platform_seed()
+        await urban_sim.get_lifecycle_manager().reconcile_on_startup()
+        get_competency_audit_manager().reconcile_on_startup(Path(_configured_workspace_root()))
+    else:
+        logger.warning("WORKSPACE_PATH chưa được cấu hình; bỏ qua khởi tạo DB & đối soát khi start (app-only).")
     logger.info("AI Social Scientist Backend Service 启动中...")
     logger.info(f"项目根目录: {_project_root}")
 

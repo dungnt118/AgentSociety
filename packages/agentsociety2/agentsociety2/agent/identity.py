@@ -19,6 +19,7 @@ from typing import Any, Awaitable, Callable, Literal
 
 from pydantic import BaseModel, Field
 
+from agentsociety2.agent.humanity_config import BehavioralEconomicsTraits
 from agentsociety2.storage.workspace_state import atomic_write_text
 
 IDENTITY_L2_REL = "state/identity_l2.json"
@@ -77,6 +78,9 @@ class IdentityL0Innate(BaseModel):
     core_traits: list[str] = Field(default_factory=list)
     decision_biases: list[str] = Field(default_factory=list)
     big_five_anchor: dict[str, float] = Field(default_factory=dict)
+    behavioral_economics: BehavioralEconomicsTraits = Field(
+        default_factory=BehavioralEconomicsTraits
+    )
 
 
 class IdentityL1Learned(BaseModel):
@@ -168,6 +172,7 @@ def render_iss_block(
             "big_five_anchor": {
                 k: _clamp01(v) for k, v in sorted(spec.l0.big_five_anchor.items())
             },
+            "behavioral_economics": spec.l0.behavioral_economics.model_dump(mode="json"),
         },
         "L1_learned": {
             "life_texture": str(spec.l1.life_texture or "")[:1800],

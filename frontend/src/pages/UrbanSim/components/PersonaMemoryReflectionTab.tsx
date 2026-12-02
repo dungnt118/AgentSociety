@@ -44,7 +44,9 @@ const { Text, Paragraph } = Typography;
 const TODO_STATUS_COLORS: Record<string, string> = {
     completed: "success",
     done: "success",
+    active: "processing",
     in_progress: "processing",
+    blocked: "error",
     pending: "default",
     deferred: "warning",
 };
@@ -589,6 +591,11 @@ export const PersonaMemoryReflectionTab: React.FC<PersonaMemoryReflectionTabProp
                                         <Tag>Ưu tiên: {td.priority}</Tag>
                                     )}
                                 </Space>
+                                {td.blocking_reason && (
+                                    <div style={{ marginTop: 4, color: "#cf1322", fontSize: 12, fontWeight: 500 }}>
+                                        Lý do bị chặn: {td.blocking_reason}
+                                    </div>
+                                )}
                                 {td.notes && (
                                     <div style={{ marginTop: 4, color: "#475569", fontSize: 12 }}>
                                         {td.notes}

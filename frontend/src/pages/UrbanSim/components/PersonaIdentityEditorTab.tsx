@@ -7,6 +7,7 @@ import {
     Alert,
     Button,
     Card,
+    Checkbox,
     Col,
     Input,
     InputNumber,
@@ -18,7 +19,28 @@ import {
     Typography,
 } from "antd";
 import React from "react";
-import { PersonIdentitySpec } from "../../../services/urbanSimApi";
+import { BehavioralEconomicsTraits, PersonIdentitySpec } from "../../../services/urbanSimApi";
+
+const DEFAULT_BEHAVIORAL_ECON: BehavioralEconomicsTraits = {
+    reciprocity: 0.58,
+    inequity_aversion: 0.55,
+    risk_tolerance: 0.45,
+    satisficing: 0.58,
+    present_bias: 0.52,
+    pinned: false,
+};
+
+const BEHAVIORAL_ECON_AXES: Array<{
+    key: keyof Omit<BehavioralEconomicsTraits, "pinned">;
+    label: string;
+    hint: string;
+}> = [
+    { key: "reciprocity", label: "Có đi có lại (Reciprocity)", hint: "Cao = đáp trả thiện chí / tin tưởng nhau" },
+    { key: "inequity_aversion", label: "Ác cảm bất công (Inequity Aversion)", hint: "Cao = phản đối chia chác lệch lạc" },
+    { key: "risk_tolerance", label: "Chấp nhận rủi ro (Risk Tolerance)", hint: "Cao = dám đặt niềm tin hoặc thử nghiệm mới" },
+    { key: "satisficing", label: "Chọn vừa đủ tốt (Satisficing)", hint: "Cao = không vắt kiệt lợi ích từng đồng cuối" },
+    { key: "present_bias", label: "Thiên vị hiện tại (Present Bias)", hint: "Cao = ưu tiên kết quả ngay trước mắt" },
+];
 
 const { Text } = Typography;
 const { TextArea } = Input;
@@ -52,6 +74,10 @@ export const PersonaIdentityEditorTab: React.FC<PersonaIdentityEditorTabProps> =
     onChange,
 }) => {
     const webRoutes = spec.initial_epistemic_seed?.web_routes || {};
+    const beTraits: BehavioralEconomicsTraits = {
+        ...DEFAULT_BEHAVIORAL_ECON,
+        ...(spec.l0.behavioral_economics || {}),
+    };
     const masteredRouteKeys = Object.entries(webRoutes)
         .filter(([, v]) => v?.status === "mastered" || v?.status === "learned")
         .map(([k]) => k);
@@ -334,6 +360,75 @@ export const PersonaIdentityEditorTab: React.FC<PersonaIdentityEditorTabProps> =
                                 }
                             />
                         </Col>
+                    </Row>
+                </Space>
+            </Card>
+
+            {/* Tầng 2: 5 trục Kinh tế–Hành vi & Khóa tay (Pinned) */}
+            <Card
+                size="small"
+                title={
+                    <Space wrap>
+                        <span>Tầng 2 — 5 Trục Thiên hướng Kinh tế–Hành vi (Wave H3)</span>
+                        <Tag color={beTraits.pinned ? "gold" : "blue"}>
+                            {beTraits.pinned ? "Đã khóa tay (Pinned)" : "Theo phân phối dân số"}
+                        </Tag>
+                    </Space>
+                }
+                extra={
+                    <Checkbox
+                        checked={Boolean(beTraits.pinned)}
+                        onChange={(e) =>
+                            onChange({
+                                ...spec,
+                                l0: {
+                                    ...spec.l0,
+                                    behavioral_economics: {
+                                        ...beTraits,
+                                        pinned: e.target.checked,
+                                    },
+                                },
+                            })
+                        }
+                    >
+                        <Text style={{ fontSize: 12 }}>Khóa tay (Pinned)</Text>
+                    </Checkbox>
+                }
+            >
+                <Space direction="vertical" size="small" style={{ width: "100%" }}>
+                    <Text type="secondary" style={{ fontSize: 12 }}>
+                        Điều chỉnh trực tiếp thiên hướng hành vi của nhân vật. Khi bật Pinned, thao tác Gieo phân phối dân số hàng loạt sẽ không ghi đè nhân vật này.
+                    </Text>
+                    <Row gutter={[16, 4]}>
+                        {BEHAVIORAL_ECON_AXES.map((ax) => {
+                            const val = Number(beTraits[ax.key] ?? 0.5);
+                            return (
+                                <Col xs={24} sm={12} key={ax.key}>
+                                    <Text strong style={{ fontSize: 12 }}>
+                                        {ax.label}: {val.toFixed(2)}
+                                    </Text>
+                                    <div style={{ fontSize: 11, color: "#64748b" }}>{ax.hint}</div>
+                                    <Slider
+                                        min={0}
+                                        max={1}
+                                        step={0.02}
+                                        value={val}
+                                        onChange={(v) =>
+                                            onChange({
+                                                ...spec,
+                                                l0: {
+                                                    ...spec.l0,
+                                                    behavioral_economics: {
+                                                        ...beTraits,
+                                                        [ax.key]: Number(v),
+                                                    },
+                                                },
+                                            })
+                                        }
+                                    />
+                                </Col>
+                            );
+                        })}
                     </Row>
                 </Space>
             </Card>

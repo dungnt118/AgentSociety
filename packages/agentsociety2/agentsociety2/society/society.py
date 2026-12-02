@@ -103,6 +103,135 @@ def _json_safe_profile(profile: Any) -> dict[str, Any]:
         return {"raw": str(profile)}
 
 
+def _read_json_if_exists(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def count_pending_drainage_items(run_dir: Path | None) -> dict[str, int]:
+    """Đếm tất định các đầu việc đang mở cần cửa sổ hạ cánh Drainage (INV-H03 safe)."""
+    if run_dir is None:
+        return {
+            "atlas_pending_tickets": 0,
+            "atlas_unread_replies": 0,
+            "open_high_incidents": 0,
+            "open_social_promises": 0,
+            "total_pending": 0,
+        }
+    rdir = Path(run_dir)
+    atlas_state = _read_json_if_exists(
+        rdir / "env" / "EvidenceAtlasSupportEnv" / "state" / "ENV_STATE.json"
+    )
+    pending_tickets = atlas_state.get("pending_tickets")
+    atlas_pending = (
+        len(pending_tickets)
+        if isinstance(pending_tickets, dict)
+        else (len(pending_tickets) if isinstance(pending_tickets, list) else 0)
+    )
+    unread_map = atlas_state.get("unread_replies")
+    atlas_unread = (
+        sum(len(v) for v in unread_map.values() if isinstance(v, list))
+        if isinstance(unread_map, dict)
+        else 0
+    )
+
+    comm_state = _read_json_if_exists(
+        rdir / "env" / "UrbanCommAndIncidentEnv" / "state" / "ENV_STATE.json"
+    )
+    incidents_map = comm_state.get("incidents")
+    open_incidents = 0
+    if isinstance(incidents_map, dict):
+        for inc in incidents_map.values():
+            if not isinstance(inc, dict):
+                continue
+            st = str(inc.get("status") or "").upper()
+            sev = str(inc.get("severity") or "").upper()
+            if st in {"OPEN", "IN_PROGRESS"} and sev in {"HIGH", "CRITICAL", "EMERGENCY"}:
+                open_incidents += 1
+
+    social_state = _read_json_if_exists(
+        rdir / "env" / "SocialFabricEnv" / "state" / "ENV_STATE.json"
+    )
+    open_promises = 0
+    for cm in social_state.get("pending_social_commitments") or []:
+        if isinstance(cm, dict) and str(cm.get("status") or "") == "open":
+            open_promises += 1
+
+    total = atlas_pending + atlas_unread + open_incidents + open_promises
+    return {
+        "atlas_pending_tickets": int(atlas_pending),
+        "atlas_unread_replies": int(atlas_unread),
+        "open_high_incidents": int(open_incidents),
+        "open_social_promises": int(open_promises),
+        "total_pending": int(total),
+    }
+
+
+def evaluate_fractal_clock_signal(
+    run_dir: Path | None,
+    sim_time: datetime,
+    *,
+    day_tick_seconds: int = 300,
+    night_tick_seconds: int = 1800,
+    event_tick_seconds: int = 120,
+    night_start_hour: int = 22,
+    night_end_hour: int = 6,
+    hot_stress_threshold: float = 0.72,
+) -> tuple[int, str, str]:
+    """Đánh giá nhịp thời gian Fractal tất định (`fractal_hot` | `fractal_normal` | `fractal_quiet`)."""
+    rdir = Path(run_dir) if run_dir is not None else None
+    hot_reasons: list[str] = []
+
+    if rdir is not None:
+        if (rdir / "ACTIVE_EVENT_TICK").is_file():
+            hot_reasons.append("Sự kiện/khủng hoảng đang kích hoạt")
+        haz = _read_json_if_exists(rdir / "state" / "world_hazards.json")
+        z_haz = haz.get("zone_hazards")
+        if isinstance(z_haz, dict) and any(
+            isinstance(v, dict) and float(v.get("hazard_level") or 0.0) > 0.0
+            for v in z_haz.values()
+        ):
+            hot_reasons.append("Mức nguy hiểm khu vực > 0")
+
+        drain = count_pending_drainage_items(rdir)
+        if drain["atlas_pending_tickets"] > 0 or drain["atlas_unread_replies"] > 0:
+            hot_reasons.append(
+                f"Có {drain['atlas_pending_tickets']} phiếu CSKH chờ / {drain['atlas_unread_replies']} thư chưa đọc"
+            )
+        if drain["open_high_incidents"] > 0:
+            hot_reasons.append(f"Có {drain['open_high_incidents']} sự cố khẩn đang mở")
+
+        agents_dir = rdir / "agents"
+        if agents_dir.is_dir():
+            thr = max(0.4, min(0.95, float(hot_stress_threshold if hot_stress_threshold is not None else 0.72)))
+            for hs_path in sorted(agents_dir.glob("agent_*/state/human_state.json")):
+                hs = _read_json_if_exists(hs_path)
+                try:
+                    if float(hs.get("stress") or 0.0) >= thr:
+                        hot_reasons.append(f"Có nhân sự căng thẳng cao (>= {thr:.2f})")
+                        break
+                except (TypeError, ValueError):
+                    pass
+
+    if hot_reasons:
+        return max(1, int(event_tick_seconds)), "fractal_hot", "; ".join(hot_reasons[:3])
+
+    h = sim_time.hour
+    is_night = (
+        (h >= night_start_hour or h < night_end_hour)
+        if night_start_hour > night_end_hour
+        else (night_start_hour <= h < night_end_hour)
+    )
+    if is_night:
+        return max(1, int(night_tick_seconds)), "fractal_quiet", "Khung giờ đêm yên tĩnh, không có tín hiệu nóng"
+    return max(1, int(day_tick_seconds)), "fractal_normal", "Vận hành ban ngày bình thường"
+
+
 def _chunked(lst: list, n: int):
     """Yield successive chunks of size ``n`` from ``lst``."""
     if n <= 0:
@@ -271,6 +400,10 @@ class AgentSociety:
         self._consecutive_degraded_ticks: int = 0
         self._current_tick_seconds: int = 0
         self._current_tick_mode: str = "fixed"
+        self._fractal_signal_reason: str = ""
+        self._drainage_steps_executed: int = 0
+        self._pending_drainage_items: dict[str, int] = {}
+        self._tick_history: list[dict[str, Any]] = []
         self._pause_reason: str | None = None
 
         # Helper is built lazily on first ask/intervene (it reconstructs agents on demand).
@@ -791,6 +924,16 @@ class AgentSociety:
                 getattr(self, "_current_tick_seconds", 0) or 0
             ),
             "tick_mode": str(getattr(self, "_current_tick_mode", "fixed") or "fixed"),
+            "fractal_signal_reason": str(
+                getattr(self, "_fractal_signal_reason", "") or ""
+            ),
+            "drainage_steps_executed": int(
+                getattr(self, "_drainage_steps_executed", 0) or 0
+            ),
+            "pending_drainage_items": dict(
+                getattr(self, "_pending_drainage_items", None) or {}
+            ),
+            "tick_history": list(getattr(self, "_tick_history", None) or [])[-20:],
             "pending_update": pending_update,
         }
         atomic_write_text(
@@ -1088,6 +1231,20 @@ class AgentSociety:
         society._current_tick_mode = str(
             step_meta.get("tick_mode") or "fixed"
         )
+        society._fractal_signal_reason = str(
+            step_meta.get("fractal_signal_reason") or ""
+        )
+        society._drainage_steps_executed = int(
+            step_meta.get("drainage_steps_executed") or 0
+        )
+        raw_pend = step_meta.get("pending_drainage_items")
+        society._pending_drainage_items = (
+            dict(raw_pend) if isinstance(raw_pend, dict) else {}
+        )
+        raw_thist = step_meta.get("tick_history")
+        society._tick_history = (
+            list(raw_thist)[-20:] if isinstance(raw_thist, list) else []
+        )
         # init() 时跳过 agent workspace 创建、profile 重写，以及 SOCIETY.json 覆盖。
         society._agents_created = True
         society._agent_profiles_persisted = True
@@ -1322,17 +1479,44 @@ class AgentSociety:
         default_tick: int,
         *,
         adaptive_tick: bool = False,
+        fractal_clock: bool = False,
         day_tick_seconds: int = 300,
         night_tick_seconds: int = 1800,
         event_tick_seconds: int = 120,
         night_start_hour: int = 22,
         night_end_hour: int = 6,
+        hot_stress_threshold: float = 0.72,
         end_sim_time: datetime | None = None,
     ) -> tuple[int, str]:
         """Compute next tick duration (seconds) & mode without disturbing fixed-tick defaults."""
-        if not adaptive_tick:
+        signal_reason = ""
+        if not adaptive_tick and not fractal_clock:
             chosen = max(1, int(default_tick))
             mode = "fixed"
+        elif fractal_clock:
+            chosen, mode, signal_reason = evaluate_fractal_clock_signal(
+                self._run_dir,
+                self._t,
+                day_tick_seconds=day_tick_seconds,
+                night_tick_seconds=night_tick_seconds,
+                event_tick_seconds=event_tick_seconds,
+                night_start_hour=night_start_hour,
+                night_end_hour=night_end_hour,
+                hot_stress_threshold=hot_stress_threshold,
+            )
+            if mode == "fractal_quiet":
+                wake_dt = self._t.replace(hour=night_end_hour, minute=0, second=0, microsecond=0)
+                if wake_dt <= self._t:
+                    wake_dt += timedelta(days=1)
+                secs_to_wake = int((wake_dt - self._t).total_seconds())
+                if 0 < secs_to_wake < chosen:
+                    chosen = max(60, secs_to_wake)
+            elif mode == "fractal_normal":
+                night_dt = self._t.replace(hour=night_start_hour, minute=0, second=0, microsecond=0)
+                if night_dt > self._t:
+                    secs_to_night = int((night_dt - self._t).total_seconds())
+                    if 0 < secs_to_night < chosen:
+                        chosen = max(60, secs_to_night)
         elif (
             self._run_dir is not None
             and (self._run_dir / "ACTIVE_EVENT_TICK").is_file()
@@ -1364,6 +1548,8 @@ class AgentSociety:
                     if 0 < secs_to_night < chosen:
                         chosen = max(60, secs_to_night)
 
+        if hasattr(self, "_fractal_signal_reason"):
+            self._fractal_signal_reason = signal_reason
         if end_sim_time is not None:
             aligned_end = self._align_dt(end_sim_time, self._t)
             rem = int((aligned_end - self._t).total_seconds())
@@ -1371,29 +1557,76 @@ class AgentSociety:
                 chosen = max(1, rem)
         return chosen, mode
 
+    def _record_tick_history(self, tick_seconds: int, mode: str, reason: str = "") -> None:
+        hist = getattr(self, "_tick_history", None)
+        if not isinstance(hist, list):
+            hist = []
+            self._tick_history = hist
+        hist.append(
+            {
+                "step": int(self._step_count),
+                "sim_time": self._t.isoformat(),
+                "tick_seconds": int(tick_seconds),
+                "mode": str(mode),
+                "reason": str(reason or "")[:140],
+            }
+        )
+        if len(hist) > 20:
+            self._tick_history = hist[-20:]
+
+    async def _run_drainage_window(self, max_drainage_steps: int, event_tick_seconds: int) -> None:
+        limit = max(0, int(max_drainage_steps or 0))
+        if limit <= 0 or self._run_dir is None:
+            return
+        drain_step = max(60, int(event_tick_seconds or 120))
+        for _ in range(limit):
+            if self._check_pause_flag() or self._should_terminate:
+                break
+            pend = count_pending_drainage_items(self._run_dir)
+            self._pending_drainage_items = pend
+            if int(pend.get("total_pending") or 0) <= 0:
+                break
+            self._current_tick_mode = "fractal_drainage"
+            self._fractal_signal_reason = (
+                f"Hạ cánh giải quyết {pend['total_pending']} việc treo "
+                f"(CSKH chờ={pend['atlas_pending_tickets']}, chưa đọc={pend['atlas_unread_replies']}, "
+                f"sự cố={pend['open_high_incidents']}, hứa hẹn={pend['open_social_promises']})"
+            )
+            self._drainage_steps_executed = int(getattr(self, "_drainage_steps_executed", 0) or 0) + 1
+            await self.step(drain_step)
+            self._record_tick_history(drain_step, "fractal_drainage", self._fractal_signal_reason)
+            self._pending_drainage_items = count_pending_drainage_items(self._run_dir)
+            self._write_society_step_json()
+
     async def run(
         self,
         num_steps: int | None = None,
         tick: int = 1,
         *,
         adaptive_tick: bool = False,
+        fractal_clock: bool = False,
+        max_drainage_steps: int = 0,
         day_tick_seconds: int = 300,
         night_tick_seconds: int = 1800,
         event_tick_seconds: int = 120,
         night_start_hour: int = 22,
         night_end_hour: int = 6,
+        hot_stress_threshold: float = 0.72,
         end_sim_time: datetime | None = None,
         max_steps: int | None = None,
     ):
-        """运行多步仿真（支持固定 tick 步数，以及可选的自适应 tick / sim-time 截止）。"""
-        if not adaptive_tick and end_sim_time is None:
+        """运行多步仿真（支持固定 tick 步数，以及可选的自适应/Fractal tick + Drainage Window）。"""
+        if not adaptive_tick and not fractal_clock and end_sim_time is None:
             steps_limit = int(num_steps or 0)
             for _ in range(steps_limit):
                 if self._check_pause_flag():
                     break
                 await self.step(tick)
+                self._record_tick_history(tick, "fixed", "Cố định")
                 if self._check_pause_flag():
                     break
+            await self._run_drainage_window(max_drainage_steps, event_tick_seconds)
+            await self._flush_end_of_run_memory_consolidation()
             return
 
         limit_steps = max_steps or num_steps or 5000
@@ -1407,20 +1640,54 @@ class AgentSociety:
             step_tick, step_mode = self.resolve_next_tick(
                 tick,
                 adaptive_tick=adaptive_tick,
+                fractal_clock=fractal_clock,
                 day_tick_seconds=day_tick_seconds,
                 night_tick_seconds=night_tick_seconds,
                 event_tick_seconds=event_tick_seconds,
                 night_start_hour=night_start_hour,
                 night_end_hour=night_end_hour,
+                hot_stress_threshold=hot_stress_threshold,
                 end_sim_time=aligned_end,
             )
             self._current_tick_mode = step_mode
             await self.step(step_tick)
+            self._record_tick_history(step_tick, step_mode, self._fractal_signal_reason)
             executed += 1
             if self._check_pause_flag():
                 break
             if aligned_end is not None and self._t >= aligned_end:
                 break
+        await self._run_drainage_window(max_drainage_steps, event_tick_seconds)
+        await self._flush_end_of_run_memory_consolidation()
+
+    async def _flush_end_of_run_memory_consolidation(self) -> None:
+        """Hợp nhất MEMORY.md cho các agent còn dữ liệu tồn trước khi chạy khảo sát cuối ca."""
+        if not self._agent_ids:
+            return
+        try:
+            agents = await self._reconstruct_agents(list(self._agent_ids))
+        except Exception as exc:
+            logger.debug("End-of-run agent reconstruction for memory flush skipped: %s", exc)
+            return
+        sem = asyncio.Semaphore(4)
+
+        async def _flush_one(ag: AgentBase) -> None:
+            async with sem:
+                flush_fn = getattr(ag, "flush_memory_consolidation", None)
+                if callable(flush_fn):
+                    try:
+                        await asyncio.wait_for(flush_fn(t=self._t), timeout=25.0)
+                    except Exception as exc:
+                        logger.debug("Agent %s flush_memory_consolidation skipped: %s", getattr(ag, "id", "?"), exc)
+
+        try:
+            await asyncio.gather(*(_flush_one(ag) for ag in agents), return_exceptions=True)
+        finally:
+            for ag in agents:
+                try:
+                    await ag.close()
+                except Exception:
+                    pass
 
     @staticmethod
     async def _await_ref(ref: Any) -> Any:

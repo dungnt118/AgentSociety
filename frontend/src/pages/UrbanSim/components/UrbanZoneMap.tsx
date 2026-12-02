@@ -1,4 +1,5 @@
 import {
+    BgColorsOutlined,
     DeleteOutlined,
     EditOutlined,
     EnvironmentOutlined,
@@ -16,13 +17,16 @@ import {
     Col,
     Empty,
     Form,
+    Grid,
     Input,
     InputNumber,
     Modal,
     Popconfirm,
     Row,
+    Segmented,
     Select,
     Space,
+    Switch,
     Tabs,
     Tag,
     Typography,
@@ -30,10 +34,11 @@ import {
     message,
 } from "antd";
 import type { UploadProps } from "antd";
-import React, { useState } from "react";
+import React, { useCallback, useMemo, useState } from "react";
 import {
     AgentStatusRow,
     DigitalMapMeta,
+    PolygonPoint,
     RecentMovementEvent,
     RunScientificTruthSummary,
     urbanSimApi,
@@ -44,13 +49,20 @@ import {
     ZoneTopologyCard,
     ZoneType,
 } from "../../../services/urbanSimApi";
+import type { MapViewStyle } from "../utils/isometricDioramaRenderer";
 import {
     CanvasSpeechBubble,
+    computeLivePositionedAgents,
     PositionedAgent,
     ReplayCommArc,
     ReplayEventBadge,
 } from "../utils/playbackEngine";
+import { compileUrbanWorldScene } from "../utils/urbanWorldScene";
 import { DigitalUrbanMapCanvas } from "./DigitalUrbanMapCanvas";
+import { IsometricUrbanMapCanvas } from "./IsometricUrbanMapCanvas";
+import { LandmarkStampStudioModal } from "./LandmarkStampStudioModal";
+
+const ThreeUrbanDioramaCanvas = React.lazy(() => import("./ThreeUrbanDioramaCanvas"));
 
 const { Text } = Typography;
 const { TextArea } = Input;
@@ -120,6 +132,8 @@ interface UrbanZoneMapProps {
     onMapUpdated?: (hasImage: boolean) => void;
 }
 
+type EditMapLayoutMode = "split" | "2d" | "25d" | "3d";
+
 export const UrbanZoneMap: React.FC<UrbanZoneMapProps> = ({
     projectId,
     runId,
@@ -150,7 +164,10 @@ export const UrbanZoneMap: React.FC<UrbanZoneMapProps> = ({
     onOpenAgentTimeline,
     onMapUpdated,
 }) => {
+    const screens = Grid.useBreakpoint();
+    const isMobile = screens.md === false;
     const isLiveMonitor = Boolean(topologyZones);
+    const [liveViewStyle, setLiveViewStyle] = useState<MapViewStyle>("isometric");
     const [imgVersion, setImgVersion] = useState<string>("1");
     const [uploading, setUploading] = useState(false);
     const [aspectWarning, setAspectWarning] = useState(false);
@@ -163,29 +180,211 @@ export const UrbanZoneMap: React.FC<UrbanZoneMapProps> = ({
     const [reassignTarget, setReassignTarget] = useState<string>("");
     const [deletingZone, setDeletingZone] = useState<ZoneTopologyCard | null>(null);
     const [deletingBusy, setDeletingBusy] = useState(false);
+    const [stampStudioOpen, setStampStudioOpen] = useState(false);
+    const [editLayoutMode, setEditLayoutMode] = useState<EditMapLayoutMode>("split");
+    const [editSplitPreviewDim, setEditSplitPreviewDim] = useState<"25d" | "3d">("25d");
+    const [showPreviewPersonas, setShowPreviewPersonas] = useState<boolean>(true);
+    const [designerSelectedZoneId, setDesignerSelectedZoneId] = useState<string | null>(null);
+    const [studioInitialZoneId, setStudioInitialZoneId] = useState<string | null>(null);
+    const [liveDraftOverlay, setLiveDraftOverlay] = useState<{
+        polygons: Record<string, PolygonPoint[]>;
+        checkpoints: Record<string, [number, number]>;
+    }>({ polygons: {}, checkpoints: {} });
 
-    const cards: ZoneTopologyCard[] = topologyZones
-        ? topologyZones
-        : (staticZones || []).map((z) => ({
-            id: z.id,
-            zone_key: z.zone_key,
-            name: z.name,
-            zone_type: z.zone_type,
-            description: z.description,
-            ambient_signals: z.ambient_signals || "",
-            persona_count: z.persona_count ?? 0,
-            center_x_pct: z.center_x_pct,
-            center_y_pct: z.center_y_pct,
-            polygon_points: z.polygon_points,
-            fill_color: z.fill_color,
-            agents_here: [],
-            open_incidents: [],
-        }));
+    const openStampStudio = useCallback((zoneId?: string | null) => {
+        setStudioInitialZoneId(zoneId ?? null);
+        setStampStudioOpen(true);
+    }, []);
+
+    const handleLiveDraftChange = useCallback(
+        (draft: {
+            polygons: Record<string, PolygonPoint[]>;
+            checkpoints: Record<string, [number, number]>;
+        }) => {
+            setLiveDraftOverlay((prev) => {
+                if (
+                    Object.keys(prev.polygons).length === 0 &&
+                    Object.keys(prev.checkpoints).length === 0 &&
+                    Object.keys(draft.polygons).length === 0 &&
+                    Object.keys(draft.checkpoints).length === 0
+                ) {
+                    return prev;
+                }
+                return draft;
+            });
+        },
+        []
+    );
+
+    const cards: ZoneTopologyCard[] = useMemo(
+        () =>
+            topologyZones
+                ? topologyZones
+                : (staticZones || []).map((z) => ({
+                      id: z.id,
+                      zone_key: z.zone_key,
+                      name: z.name,
+                      zone_type: z.zone_type,
+                      description: z.description,
+                      ambient_signals: z.ambient_signals || "",
+                      persona_count: z.persona_count ?? 0,
+                      center_x_pct: z.center_x_pct,
+                      center_y_pct: z.center_y_pct,
+                      polygon_points: z.polygon_points,
+                      fill_color: z.fill_color,
+                      stamp_image_url: z.stamp_image_url,
+                      stamp_angle_urls: z.stamp_angle_urls,
+                      stamp_scale: z.stamp_scale,
+                      stamp_anchor_x: z.stamp_anchor_x,
+                      stamp_anchor_y: z.stamp_anchor_y,
+                      stamp_source: z.stamp_source,
+                      stamp_model: z.stamp_model,
+                      stamp_version: z.stamp_version,
+                      model_3d_spec: z.model_3d_spec ?? null,
+                      model_3d_glb_url: z.model_3d_glb_url ?? null,
+                      model_3d_source: z.model_3d_source ?? null,
+                      model_3d_model: z.model_3d_model ?? null,
+                      model_3d_version: z.model_3d_version,
+                      agents_here: [],
+                      open_incidents: [],
+                  })),
+        [topologyZones, staticZones]
+    );
 
     const effectiveHasDigitalMap =
         typeof hasDigitalMap === "boolean"
             ? hasDigitalMap
             : Boolean(hasZoneMapImage || cards.some((c) => Array.isArray(c.polygon_points) && c.polygon_points.length >= 3));
+
+    const effectiveLiveStyle: MapViewStyle =
+        isLiveMonitor && !editableMap && !hasZoneMapImage ? liveViewStyle : "topdown";
+
+    const effectiveEditLayout: EditMapLayoutMode = hasZoneMapImage
+        ? "2d"
+        : isMobile && editLayoutMode === "split"
+          ? "25d"
+          : editLayoutMode;
+
+    const liveAspectRatio = Number(digitalMap?.map_aspect_ratio || 1.6);
+
+    const designerPreviewCards = useMemo(() => {
+        if (!editableMap || Object.keys(liveDraftOverlay.polygons).length === 0) return cards;
+        return cards.map((c) => {
+            const poly = c.id ? liveDraftOverlay.polygons[c.id] : undefined;
+            if (!poly || poly.length < 3) return c;
+            const cx = poly.reduce((acc, p) => acc + Number(p[0]), 0) / poly.length;
+            const cy = poly.reduce((acc, p) => acc + Number(p[1]), 0) / poly.length;
+            return {
+                ...c,
+                polygon_points: poly,
+                center_x_pct: cx,
+                center_y_pct: cy,
+            };
+        });
+    }, [editableMap, cards, liveDraftOverlay.polygons]);
+
+    const designerPreviewCheckpoints = useMemo(() => {
+        if (!editableMap || Object.keys(liveDraftOverlay.checkpoints).length === 0) {
+            return checkpoints;
+        }
+        return checkpoints.map((cp) => {
+            const draftPt = liveDraftOverlay.checkpoints[cp.id];
+            if (!draftPt) return cp;
+            return {
+                ...cp,
+                x_pct: draftPt[0],
+                y_pct: draftPt[1],
+            };
+        });
+    }, [editableMap, checkpoints, liveDraftOverlay.checkpoints]);
+
+    const designerPreviewAgents = useMemo(() => {
+        if (
+            !editableMap ||
+            hasZoneMapImage ||
+            effectiveEditLayout === "2d" ||
+            !showPreviewPersonas ||
+            !staticPersonas ||
+            staticPersonas.length === 0
+        ) {
+            return [];
+        }
+        const syntheticRows: AgentStatusRow[] = staticPersonas
+            .filter((p) => p.is_active !== false)
+            .map((p) => ({
+                agent_id: p.agent_id,
+                full_name: p.full_name,
+                role_code: p.role_code,
+                role_title: p.role_title,
+                department: p.department,
+                group_type: p.group_type,
+                software_access_enabled: p.software_access_enabled,
+                avatar_icon: p.avatar_icon ?? null,
+                current_zone: p.home_zone,
+                current_url: "",
+                web_actions_count: 0,
+                blocked_actions_count: 0,
+                atlas_asks_count: 0,
+                bot_session_id: null,
+                latest_screenshot: null,
+            }));
+        const worldScene = compileUrbanWorldScene(
+            designerPreviewCards,
+            designerPreviewCheckpoints,
+            liveAspectRatio
+        );
+        const zoneCenterMap = new Map<string, [number, number]>();
+        for (const cz of worldScene.zones) {
+            zoneCenterMap.set(cz.zoneKey, [cz.bbox.cx, cz.bbox.cy]);
+        }
+        return computeLivePositionedAgents(
+            syntheticRows,
+            zoneCenterMap,
+            isMobile,
+            null,
+            liveAspectRatio,
+            worldScene
+        );
+    }, [
+        editableMap,
+        hasZoneMapImage,
+        effectiveEditLayout,
+        showPreviewPersonas,
+        staticPersonas,
+        designerPreviewCards,
+        designerPreviewCheckpoints,
+        liveAspectRatio,
+        isMobile,
+    ]);
+    const liveIsoPositionedAgents = useMemo(() => {
+        if (effectiveLiveStyle !== "isometric") return [];
+        if (replayMode && Array.isArray(replayPositionedAgents)) {
+            return replayPositionedAgents;
+        }
+        const worldScene = compileUrbanWorldScene(cards, checkpoints, liveAspectRatio);
+        const zoneCenterMap = new Map<string, [number, number]>();
+        for (const cz of worldScene.zones) {
+            zoneCenterMap.set(cz.zoneKey, [cz.bbox.cx, cz.bbox.cy]);
+        }
+        return computeLivePositionedAgents(
+            agentStatuses,
+            zoneCenterMap,
+            isMobile,
+            visualSimEpochMs,
+            liveAspectRatio,
+            worldScene
+        );
+    }, [
+        effectiveLiveStyle,
+        replayMode,
+        replayPositionedAgents,
+        cards,
+        checkpoints,
+        liveAspectRatio,
+        agentStatuses,
+        isMobile,
+        visualSimEpochMs,
+    ]);
 
     const handleUpload: UploadProps["customRequest"] = async (options) => {
         const rawFile = options.file;
@@ -670,6 +869,123 @@ export const UrbanZoneMap: React.FC<UrbanZoneMapProps> = ({
         </Row>
     );
 
+    const handleDesignerEditZone = (zoneId: string) => {
+        const z = cards.find((c) => c.id === zoneId);
+        if (z) openZoneModal(z);
+    };
+
+    const handleDesignerAssignPersonas = (zoneId: string) => {
+        const z = cards.find((c) => c.id === zoneId);
+        if (z) openAssignModal(z);
+    };
+
+    const editor2dElement = (
+        <DigitalUrbanMapCanvas
+            mode={isLiveMonitor ? "live" : "edit"}
+            projectId={projectId}
+            runId={runId}
+            zones={cards}
+            checkpoints={checkpoints}
+            personas={staticPersonas}
+            digitalMap={digitalMap}
+            hasZoneMapImage={hasZoneMapImage}
+            hasDigitalMap={effectiveHasDigitalMap}
+            imgCacheKey={imgVersion}
+            agentStatuses={agentStatuses}
+            recentMovements={recentMovements}
+            visualSimEpochMs={visualSimEpochMs}
+            worldEvents={worldEvents}
+            replayMode={replayMode}
+            replayPositionedAgents={replayPositionedAgents}
+            replayCommArcs={replayCommArcs}
+            replayEventBadges={replayEventBadges}
+            followAgentId={followAgentId}
+            selectedAgentId={selectedAgentId}
+            simClockHour={simClockHour}
+            scientificTruth={scientificTruth}
+            speechBubbles={speechBubbles}
+            showCommArcs={showCommArcs}
+            onSelectAgent={onSelectAgent}
+            onQuickWhisperAgent={onQuickWhisperAgent}
+            onOpenAgentTimeline={onOpenAgentTimeline}
+            onRefreshMap={() => onMapUpdated?.(hasZoneMapImage)}
+            onEditZoneDetails={editableMap ? openZoneModal : undefined}
+            onAssignZonePersonas={editableMap ? openAssignModal : undefined}
+            onDeleteZone={editableMap ? (z) => void handleDirectDeleteZone(z) : undefined}
+            externalSelectedZoneId={editableMap ? designerSelectedZoneId : undefined}
+            onSelectZoneChange={editableMap ? setDesignerSelectedZoneId : undefined}
+            onOpenZoneStampStudio={editableMap ? (zid) => openStampStudio(zid) : undefined}
+            onLiveDraftChange={editableMap ? handleLiveDraftChange : undefined}
+        />
+    );
+
+    const designer25dElement = (
+        <IsometricUrbanMapCanvas
+            interactionMode="designer"
+            hideTruthBadge
+            zones={designerPreviewCards}
+            checkpoints={designerPreviewCheckpoints}
+            positionedAgents={designerPreviewAgents}
+            clockHour={10}
+            showAmbience
+            showCommArcs={false}
+            showTrails={false}
+            showCheckpoints
+            showZoneLabels
+            showAgentNames={showPreviewPersonas}
+            showBubbles={false}
+            selectedZoneId={designerSelectedZoneId}
+            onSelectZone={setDesignerSelectedZoneId}
+            onOpenZoneStampStudio={(zid) => openStampStudio(zid)}
+            onEditZoneDetails={handleDesignerEditZone}
+            onAssignZonePersonas={handleDesignerAssignPersonas}
+            aspectRatio={liveAspectRatio}
+            minHeight={effectiveEditLayout === "split" ? 420 : 460}
+        />
+    );
+
+    const designer3dElement = (
+        <React.Suspense
+            fallback={
+                <div style={{ minHeight: effectiveEditLayout === "split" ? 420 : 460, display: "flex", alignItems: "center", justifyContent: "center", background: "#f8fafc", borderRadius: 12, border: "1px solid #e2e8f0" }}>
+                    <Text type="secondary">Đang tải không gian 3D WebGL...</Text>
+                </div>
+            }
+        >
+            <ThreeUrbanDioramaCanvas
+                interactionMode="designer"
+                hideTruthBadge
+                zones={designerPreviewCards}
+                checkpoints={designerPreviewCheckpoints}
+                positionedAgents={designerPreviewAgents}
+                clockHour={10}
+                showAmbience
+                showCommArcs={false}
+                showTrails={false}
+                showCheckpoints
+                showZoneLabels
+                showAgentNames={showPreviewPersonas}
+                showBubbles={false}
+                selectedZoneId={designerSelectedZoneId}
+                onSelectZone={setDesignerSelectedZoneId}
+                onOpenZoneStampStudio={(zid) => openStampStudio(zid)}
+                onEditZoneDetails={handleDesignerEditZone}
+                onAssignZonePersonas={handleDesignerAssignPersonas}
+                onFallbackTo25D={() => {
+                    if (effectiveEditLayout === "split") setEditSplitPreviewDim("25d");
+                    else setEditLayoutMode("25d");
+                }}
+                aspectRatio={liveAspectRatio}
+                minHeight={effectiveEditLayout === "split" ? 420 : 460}
+            />
+        </React.Suspense>
+    );
+
+    const selectedDesignerZone = useMemo(
+        () => cards.find((c) => c.id === designerSelectedZoneId) || null,
+        [cards, designerSelectedZoneId]
+    );
+
     return (
         <Space direction="vertical" size="middle" style={{ width: "100%" }}>
             <Card
@@ -684,7 +1000,35 @@ export const UrbanZoneMap: React.FC<UrbanZoneMapProps> = ({
                 }
                 extra={
                     editableMap ? (
-                        <Space wrap>
+                        <Space wrap size={8}>
+                            {!hasZoneMapImage && (
+                                <Segmented
+                                    size="small"
+                                    data-testid="edit-map-layout-toggle"
+                                    value={effectiveEditLayout}
+                                    onChange={(v) => setEditLayoutMode(v as EditMapLayoutMode)}
+                                    options={[
+                                        { label: "2D Thiết kế", value: "2d" },
+                                        ...(!isMobile
+                                            ? [{ label: "Song song 2D | 2.5D/3D", value: "split" }]
+                                            : []),
+                                        { label: "2.5D", value: "25d" },
+                                        { label: "3D Tự do", value: "3d" },
+                                    ]}
+                                />
+                            )}
+                            {!hasZoneMapImage &&
+                                effectiveEditLayout !== "2d" &&
+                                (staticPersonas?.length || 0) > 0 && (
+                                    <Switch
+                                        size="small"
+                                        data-testid="edit-map-preview-personas-switch"
+                                        checked={showPreviewPersonas}
+                                        onChange={setShowPreviewPersonas}
+                                        checkedChildren="Hiện Persona mẫu"
+                                        unCheckedChildren="Ẩn Persona"
+                                    />
+                                )}
                             <Button
                                 type="primary"
                                 size="small"
@@ -693,6 +1037,16 @@ export const UrbanZoneMap: React.FC<UrbanZoneMapProps> = ({
                             >
                                 Thêm khu vực
                             </Button>
+                            {!hasZoneMapImage && (
+                                <Button
+                                    size="small"
+                                    icon={<BgColorsOutlined />}
+                                    data-testid="open-stamp-studio-btn"
+                                    onClick={() => openStampStudio(designerSelectedZoneId)}
+                                >
+                                    Nâng cấp Landmark
+                                </Button>
+                            )}
                             <Upload
                                 accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp"
                                 showUploadList={false}
@@ -707,6 +1061,28 @@ export const UrbanZoneMap: React.FC<UrbanZoneMapProps> = ({
                                     <Button danger icon={<DeleteOutlined />} size="small">Gỡ ảnh</Button>
                                 </Popconfirm>
                             )}
+                        </Space>
+                    ) : isLiveMonitor && !hasZoneMapImage ? (
+                        <Space wrap size={8}>
+                            <Segmented
+                                size="small"
+                                data-testid="live-view-style-toggle"
+                                value={liveViewStyle}
+                                onChange={(v) => setLiveViewStyle(v as MapViewStyle)}
+                                options={[
+                                    { label: "2.5D Isometric", value: "isometric" },
+                                    { label: "3D Tự do", value: "3d" },
+                                    { label: "2D Mặt bằng", value: "topdown" },
+                                ]}
+                            />
+                            <Button
+                                size="small"
+                                icon={<BgColorsOutlined />}
+                                data-testid="open-stamp-studio-btn"
+                                onClick={() => openStampStudio(null)}
+                            >
+                                Nâng cấp Landmark
+                            </Button>
                         </Space>
                     ) : undefined
                 }
@@ -731,44 +1107,129 @@ export const UrbanZoneMap: React.FC<UrbanZoneMapProps> = ({
                             label: (
                                 <Space size={4}>
                                     <PictureOutlined />
-                                    <span>{isLiveMonitor ? "Bản đồ Số Trực quan Live" : "Bản đồ Số (Polygon & Chốt)"}</span>
+                                    <span>
+                                        {isLiveMonitor
+                                            ? "Bản đồ Số Trực quan Live"
+                                            : hasZoneMapImage
+                                              ? "Bản đồ Số (Polygon & Chốt)"
+                                              : "Thiết kế Bản đồ (2D & 2.5D)"}
+                                    </span>
                                 </Space>
                             ),
-                            children: (
-                                <DigitalUrbanMapCanvas
-                                    mode={isLiveMonitor ? "live" : "edit"}
-                                    projectId={projectId}
-                                    runId={runId}
-                                    zones={cards}
-                                    checkpoints={checkpoints}
-                                    personas={staticPersonas}
-                                    digitalMap={digitalMap}
-                                    hasZoneMapImage={hasZoneMapImage}
-                                    hasDigitalMap={effectiveHasDigitalMap}
-                                    imgCacheKey={imgVersion}
-                                    agentStatuses={agentStatuses}
-                                    recentMovements={recentMovements}
-                                    visualSimEpochMs={visualSimEpochMs}
-                                    worldEvents={worldEvents}
-                                    replayMode={replayMode}
-                                    replayPositionedAgents={replayPositionedAgents}
-                                    replayCommArcs={replayCommArcs}
-                                    replayEventBadges={replayEventBadges}
-                                    followAgentId={followAgentId}
-                                    selectedAgentId={selectedAgentId}
-                                    simClockHour={simClockHour}
-                                    scientificTruth={scientificTruth}
-                                    speechBubbles={speechBubbles}
-                                    showCommArcs={showCommArcs}
-                                    onSelectAgent={onSelectAgent}
-                                    onQuickWhisperAgent={onQuickWhisperAgent}
-                                    onOpenAgentTimeline={onOpenAgentTimeline}
-                                    onRefreshMap={() => onMapUpdated?.(hasZoneMapImage)}
-                                    onEditZoneDetails={editableMap ? openZoneModal : undefined}
-                                    onAssignZonePersonas={editableMap ? openAssignModal : undefined}
-                                    onDeleteZone={editableMap ? (z) => void handleDirectDeleteZone(z) : undefined}
-                                />
-                            ),
+                            children: editableMap ? (
+                                effectiveEditLayout === "3d" ? (
+                                    designer3dElement
+                                ) : effectiveEditLayout === "25d" ? (
+                                    designer25dElement
+                                ) : effectiveEditLayout === "split" ? (
+                                    <Row gutter={[12, 12]} align="top">
+                                        <Col xs={24} xl={12} data-testid="edit-map-2d-pane" style={{ minWidth: 0 }}>
+                                            {editor2dElement}
+                                        </Col>
+                                        <Col xs={24} xl={12} data-testid="edit-map-25d-pane" style={{ minWidth: 0 }}>
+                                            <div
+                                                style={{
+                                                    display: "flex",
+                                                    alignItems: "center",
+                                                    justifyContent: "space-between",
+                                                    gap: 8,
+                                                    flexWrap: "wrap",
+                                                    marginBottom: 8,
+                                                    padding: "6px 10px",
+                                                    borderRadius: 8,
+                                                    background: "#f8fafc",
+                                                    border: "1px solid #e2e8f0",
+                                                }}
+                                            >
+                                                <Space size={6} wrap>
+                                                    <Segmented
+                                                        size="small"
+                                                        data-testid="edit-map-preview-dim-toggle"
+                                                        value={editSplitPreviewDim}
+                                                        onChange={(v) => setEditSplitPreviewDim(v as "25d" | "3d")}
+                                                        options={[
+                                                            { label: "2.5D Isometric", value: "25d" },
+                                                            { label: "3D Tự do", value: "3d" },
+                                                        ]}
+                                                    />
+                                                    <Text type="secondary" style={{ fontSize: 12 }}>
+                                                        Cập nhật tức thì khi kéo Polygon / Chốt bên 2D
+                                                    </Text>
+                                                </Space>
+                                                {selectedDesignerZone && (
+                                                    <Tag color="blue" style={{ margin: 0 }}>
+                                                        Đang chọn: {selectedDesignerZone.name}
+                                                    </Tag>
+                                                )}
+                                            </div>
+                                            {editSplitPreviewDim === "3d" ? designer3dElement : designer25dElement}
+                                        </Col>
+                                    </Row>
+                                ) : (
+                                    editor2dElement
+                                )
+                            ) : effectiveLiveStyle === "3d" ? (
+                                <React.Suspense
+                                    fallback={
+                                        <div style={{ minHeight: 460, display: "flex", alignItems: "center", justifyContent: "center", background: "#f8fafc", borderRadius: 12, border: "1px solid #e2e8f0" }}>
+                                            <Text type="secondary">Đang tải không gian 3D WebGL...</Text>
+                                        </div>
+                                    }
+                                >
+                                    <ThreeUrbanDioramaCanvas
+                                        zones={cards}
+                                        checkpoints={checkpoints}
+                                        positionedAgents={liveIsoPositionedAgents}
+                                        commArcs={replayCommArcs || []}
+                                        eventBadges={replayEventBadges || []}
+                                        speechBubbles={speechBubbles || []}
+                                        worldEvents={worldEvents}
+                                        clockHour={simClockHour ?? 10}
+                                        showAmbience
+                                        showCommArcs={showCommArcs}
+                                        showTrails={false}
+                                        showCheckpoints
+                                        showZoneLabels
+                                        showAgentNames
+                                        showBubbles
+                                        followAgentId={followAgentId}
+                                        selectedAgentId={selectedAgentId}
+                                        scientificTruth={scientificTruth}
+                                        aspectRatio={liveAspectRatio}
+                                        onSelectAgent={onSelectAgent}
+                                        onQuickWhisperAgent={onQuickWhisperAgent}
+                                        onOpenAgentTimeline={onOpenAgentTimeline}
+                                        onFallbackTo25D={() => setLiveViewStyle("isometric")}
+                                    />
+                                </React.Suspense>
+                            ) : effectiveLiveStyle === "isometric" ? (
+                                    <IsometricUrbanMapCanvas
+                                        zones={cards}
+                                        checkpoints={checkpoints}
+                                        positionedAgents={liveIsoPositionedAgents}
+                                        commArcs={replayCommArcs || []}
+                                        eventBadges={replayEventBadges || []}
+                                        speechBubbles={speechBubbles || []}
+                                        worldEvents={worldEvents}
+                                        clockHour={simClockHour ?? 10}
+                                        showAmbience
+                                        showCommArcs={showCommArcs}
+                                        showTrails={false}
+                                        showCheckpoints
+                                        showZoneLabels
+                                        showAgentNames
+                                        showBubbles
+                                        followAgentId={followAgentId}
+                                        selectedAgentId={selectedAgentId}
+                                        scientificTruth={scientificTruth}
+                                        aspectRatio={liveAspectRatio}
+                                        onSelectAgent={onSelectAgent}
+                                        onQuickWhisperAgent={onQuickWhisperAgent}
+                                        onOpenAgentTimeline={onOpenAgentTimeline}
+                                    />
+                                ) : (
+                                    editor2dElement
+                                ),
                         },
                         {
                             key: "checkpoints",
@@ -991,6 +1452,16 @@ export const UrbanZoneMap: React.FC<UrbanZoneMapProps> = ({
                     </Space>
                 )}
             </Modal>
+
+            <LandmarkStampStudioModal
+                open={stampStudioOpen}
+                projectId={projectId}
+                initialZoneId={studioInitialZoneId}
+                onClose={() => setStampStudioOpen(false)}
+                onStampsUpdated={() => {
+                    onMapUpdated?.(hasZoneMapImage);
+                }}
+            />
         </Space>
     );
 };

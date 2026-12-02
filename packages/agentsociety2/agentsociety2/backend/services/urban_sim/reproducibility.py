@@ -42,6 +42,10 @@ _VOLATILE_EVENT_KEYS: frozenset[str] = frozenset(
         "run_id",
         "command_received_at",
         "created_at_wall",
+        "wait_elapsed_ms",
+        "screenshot_bytes",
+        "screenshot_file",
+        "screenshot",
     }
 )
 
@@ -276,6 +280,33 @@ class LLMReplayTape:
             request_hash=request_hash,
             occurrence_idx=cursor,
         )
+
+
+_SHARED_TAPE_LOCK = threading.Lock()
+_SHARED_TAPES: dict[tuple[int, str, str], LLMReplayTape] = {}
+
+
+def get_shared_replay_tape(
+    tape_path: str | Path,
+    *,
+    run_dir: str | Path | None = None,
+) -> LLMReplayTape:
+    """Return a process-scoped cached ``LLMReplayTape`` so replay cursors persist across calls."""
+    resolved_tape = str(Path(tape_path).resolve())
+    resolved_run_dir = str(Path(run_dir).resolve()) if run_dir else ""
+    key = (os.getpid(), resolved_tape, resolved_run_dir)
+    with _SHARED_TAPE_LOCK:
+        tape = _SHARED_TAPES.get(key)
+        if tape is None:
+            tape = LLMReplayTape(tape_path, run_dir=run_dir)
+            _SHARED_TAPES[key] = tape
+        return tape
+
+
+def clear_shared_replay_tapes() -> None:
+    """Clear the process-scoped ``LLMReplayTape`` cache (mainly for tests)."""
+    with _SHARED_TAPE_LOCK:
+        _SHARED_TAPES.clear()
 
 
 def _strip_volatile_dict(obj: Any) -> Any:

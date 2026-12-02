@@ -1,5 +1,7 @@
 import {
+    AimOutlined,
     ApiOutlined,
+    BgColorsOutlined,
     CaretRightOutlined,
     DownloadOutlined,
     EyeOutlined,
@@ -46,6 +48,7 @@ import {
     advancePlayhead,
     buildPlaybackIndex,
     evaluatePlaybackFrame,
+    type EvaluatedPlaybackFrame,
     formatReplayClock,
     getCueEpochMs,
     REPLAY_SPEED_OPTIONS,
@@ -53,13 +56,26 @@ import {
 } from "../utils/playbackEngine";
 import {
     estimateExportDurationSeconds,
+    ExportFormatPreference,
     exportPlaybackVideo,
     ExportResolution,
+    getSupportedExportFormats,
     pickSupportedVideoMimeType,
     triggerBlobDownload,
 } from "../utils/playbackVideoExporter";
+import type { IsoRotationAngle, MapViewStyle } from "../utils/isometricDioramaRenderer";
+import type {
+    ExportLayoutMode,
+    ThreeCameraPose,
+    ThreeFollowDistancePreset,
+    ThreeVideoCameraMode,
+} from "../utils/playbackCanvasRenderer";
 import { DigitalUrbanMapCanvas } from "./DigitalUrbanMapCanvas";
 import { DockedMindXRayPanel } from "./DockedMindXRayPanel";
+import { IsometricUrbanMapCanvas } from "./IsometricUrbanMapCanvas";
+import { LandmarkStampStudioModal } from "./LandmarkStampStudioModal";
+
+const ThreeUrbanDioramaCanvas = React.lazy(() => import("./ThreeUrbanDioramaCanvas"));
 
 const { Text } = Typography;
 
@@ -383,11 +399,18 @@ export const RunCinemaReplayPlayer: React.FC<RunCinemaReplayPlayerProps> = ({
     const [showBubbles, setShowBubbles] = useState<boolean>(true);
     const [showAmbience, setShowAmbience] = useState<boolean>(true);
     const [showPip, setShowPip] = useState<boolean>(true);
+    const [mapViewStyle, setMapViewStyle] = useState<MapViewStyle>("isometric");
+    const [isoRotation, setIsoRotation] = useState<IsoRotationAngle>(0);
+    const [stampStudioOpen, setStampStudioOpen] = useState(false);
 
     const [pipAuthBlob, setPipAuthBlob] = useState<{ srcUrl: string; objectUrl: string } | null>(null);
 
     const [exportModalOpen, setExportModalOpen] = useState(false);
     const [exportRes, setExportRes] = useState<ExportResolution>("720p");
+    const [exportFormat, setExportFormat] = useState<ExportFormatPreference>(() =>
+        getSupportedExportFormats().mp4 ? "mp4" : "auto"
+    );
+    const [exportLayoutMode, setExportLayoutMode] = useState<ExportLayoutMode>("dashboard");
     const [exportSpeed, setExportSpeed] = useState<number>(2);
     const [exportPacing, setExportPacing] = useState<ReplayPacingMode>("paced");
     const [exportSkipIdle, setExportSkipIdle] = useState<boolean>(true);
@@ -395,12 +418,20 @@ export const RunCinemaReplayPlayer: React.FC<RunCinemaReplayPlayerProps> = ({
     const [exportShowComm, setExportShowComm] = useState<boolean>(true);
     const [exportShowTrails, setExportShowTrails] = useState<boolean>(true);
     const [exportFollow, setExportFollow] = useState<boolean>(false);
+    const [exportViewStyle, setExportViewStyle] = useState<MapViewStyle>("isometric");
+    const [exportCameraMode, setExportCameraMode] = useState<ThreeVideoCameraMode>("current");
+    const [exportPresetAngle, setExportPresetAngle] = useState<IsoRotationAngle>(0);
+    const [exportPresetTilt, setExportPresetTilt] = useState<"perspective" | "birdseye">("perspective");
+    const [exportFollowDistance, setExportFollowDistance] = useState<ThreeFollowDistancePreset>("keep");
+    const [exportFollowAgentId, setExportFollowAgentId] = useState<number | null>(null);
+    const [captured3DPose, setCaptured3DPose] = useState<ThreeCameraPose | null>(null);
     const [exporting, setExporting] = useState(false);
     const [exportPct, setExportPct] = useState(0);
     const [exportStatusText, setExportStatusText] = useState("");
     const [exportError, setExportError] = useState<string | null>(null);
     const [tabHiddenWarn, setTabHiddenWarn] = useState(false);
 
+    const cameraPoseRef = useRef<ThreeCameraPose | null>(null);
     const exportAbortRef = useRef<AbortController | null>(null);
     const loadedRef = useRef<LoadedPlaybackState | null>(null);
     useEffect(() => {
@@ -459,6 +490,21 @@ export const RunCinemaReplayPlayer: React.FC<RunCinemaReplayPlayerProps> = ({
     const index = useMemo(() => (payload ? buildPlaybackIndex(payload) : null), [payload]);
     const minPlayheadMs = index ? index.minPlayheadMs : 0;
     const maxPlayheadMs = index ? index.maxPlayheadMs : 0;
+    const effectiveMapViewStyle: MapViewStyle = payload?.map?.image_url ? "topdown" : mapViewStyle;
+
+    const liveEvalRef = useRef<(() => EvaluatedPlaybackFrame | null) | null>(null);
+    useEffect(() => {
+        if (!payload || !index) {
+            liveEvalRef.current = null;
+            return;
+        }
+        liveEvalRef.current = () =>
+            evaluatePlaybackFrame(payload, index, playheadMsRef.current, {
+                pacingMode,
+                isMobile,
+                followAgentId,
+            });
+    }, [payload, index, pacingMode, isMobile, followAgentId]);
 
     const clampedPlayheadMs = useMemo(() => {
         if (!payload) return 0;
@@ -467,26 +513,33 @@ export const RunCinemaReplayPlayer: React.FC<RunCinemaReplayPlayerProps> = ({
         return playheadMs;
     }, [payload, playheadMs, minPlayheadMs, maxPlayheadMs]);
 
-    // 30 FPS playback loop (ref-backed playhead + ~32ms frame pacing avoids React 19 nested update cascades)
+    // 60 FPS playhead advancement (Canvas reads ref at 60 FPS in Isometric mode; React HUD commits throttled)
     useEffect(() => {
         if (!playing || !active || !payload) return;
-        const MIN_FRAME_COMMIT_MS = 32;
+        const isSmoothCanvas = effectiveMapViewStyle === "isometric" || effectiveMapViewStyle === "3d";
+        const minAdvanceMs = isSmoothCanvas ? 16 : 32;
+        const minReactCommitMs = isSmoothCanvas ? 90 : 32;
         let rafId = 0;
         let cancelled = false;
-        let lastCommitTs = performance.now();
+        let lastStepTs = performance.now();
+        let lastCommitTs = lastStepTs;
 
         const step = (now: number) => {
             if (cancelled) return;
-            const elapsed = now - lastCommitTs;
-            if (elapsed < MIN_FRAME_COMMIT_MS) {
+            const elapsed = now - lastStepTs;
+            if (elapsed < minAdvanceMs) {
                 rafId = window.requestAnimationFrame(step);
                 return;
             }
             const deltaWallMs = Math.min(120, Math.max(4, elapsed));
-            lastCommitTs = now;
+            lastStepTs = now;
             const startVal = playheadMsRef.current < minPlayheadMs ? minPlayheadMs : playheadMsRef.current;
             const res = advancePlayhead(payload, startVal, deltaWallMs, speed, pacingMode, skipIdle);
-            setPlayheadSync(res.nextMs);
+            playheadMsRef.current = res.nextMs;
+            if (res.reachedEnd || now - lastCommitTs >= minReactCommitMs) {
+                lastCommitTs = now;
+                setPlayheadMs(res.nextMs);
+            }
             if (res.reachedEnd) {
                 setPlaying(false);
                 return;
@@ -499,7 +552,7 @@ export const RunCinemaReplayPlayer: React.FC<RunCinemaReplayPlayerProps> = ({
             cancelled = true;
             window.cancelAnimationFrame(rafId);
         };
-    }, [playing, active, payload, speed, pacingMode, skipIdle, minPlayheadMs, setPlayheadSync]);
+    }, [playing, active, payload, speed, pacingMode, skipIdle, minPlayheadMs, effectiveMapViewStyle]);
 
     const frame = useMemo(() => {
         if (!payload || !index) return null;
@@ -605,6 +658,20 @@ export const RunCinemaReplayPlayer: React.FC<RunCinemaReplayPlayerProps> = ({
             center_y_pct: z.center_y_pct ?? null,
             polygon_points: z.polygon_points ?? null,
             fill_color: z.fill_color ?? null,
+            stamp_image_url: z.stamp_image_url ?? null,
+            stamp_angle_urls: z.stamp_angle_urls ?? null,
+            stamp_scale: z.stamp_scale,
+            stamp_anchor_x: z.stamp_anchor_x,
+            stamp_anchor_y: z.stamp_anchor_y,
+            stamp_source: z.stamp_source ?? null,
+            stamp_prompt: z.stamp_prompt ?? null,
+            stamp_model: z.stamp_model ?? null,
+            stamp_version: z.stamp_version,
+            model_3d_spec: z.model_3d_spec ?? null,
+            model_3d_glb_url: z.model_3d_glb_url ?? null,
+            model_3d_source: z.model_3d_source ?? null,
+            model_3d_model: z.model_3d_model ?? null,
+            model_3d_version: z.model_3d_version,
             sort_order: 0,
             created_at: "",
             updated_at: "",
@@ -645,7 +712,8 @@ export const RunCinemaReplayPlayer: React.FC<RunCinemaReplayPlayerProps> = ({
         return estimateExportDurationSeconds(payload, exportSpeed, exportPacing, exportSkipIdle);
     }, [payload, exportSpeed, exportPacing, exportSkipIdle]);
 
-    const supportedCodec = useMemo(() => pickSupportedVideoMimeType(), []);
+    const supportedFormats = useMemo(() => getSupportedExportFormats(), []);
+    const supportedCodec = useMemo(() => pickSupportedVideoMimeType(exportFormat), [exportFormat]);
 
     const handleStartExport = async () => {
         if (!payload || exporting) return;
@@ -659,21 +727,51 @@ export const RunCinemaReplayPlayer: React.FC<RunCinemaReplayPlayerProps> = ({
         exportAbortRef.current = ctrl;
 
         try {
+            const targetViewStyle: MapViewStyle = payload.map.image_url ? "topdown" : exportViewStyle;
+            const candidateTargetId =
+                exportFollowAgentId ?? followAgentId ?? activeInspectedAgentId ?? payload.agents[0]?.agent_id ?? null;
+            const resolvedFollowForExport =
+                targetViewStyle === "3d"
+                    ? exportCameraMode === "follow"
+                        ? candidateTargetId
+                        : exportCameraMode === "orbit" && exportFollow
+                          ? candidateTargetId
+                          : null
+                    : exportFollow
+                      ? candidateTargetId
+                      : null;
+
             const res = await exportPlaybackVideo({
                 data: payload,
                 resolution: exportRes,
+                formatPreference: exportFormat,
+                layoutMode: exportLayoutMode,
                 speed: exportSpeed,
                 pacingMode: exportPacing,
                 skipIdle: exportSkipIdle,
-                showPip: exportShowPip,
+                showPip: exportLayoutMode === "clean" ? false : exportShowPip,
                 showCommArcs: exportShowComm,
                 showTrails: exportShowTrails,
                 showCheckpoints,
                 showZoneLabels,
                 showAgentNames,
                 showBubbles,
-                followAgentId: exportFollow ? followAgentId : null,
-                inspectedAgentId: activeInspectedAgentId,
+                showAmbience,
+                mapViewStyle: targetViewStyle,
+                isoRotation,
+                threeCameraConfig:
+                    targetViewStyle === "3d"
+                        ? {
+                              mode: exportCameraMode,
+                              currentPose: captured3DPose,
+                              presetAngle: exportPresetAngle,
+                              presetTilt: exportPresetTilt,
+                              followDistance: exportFollowDistance,
+                              orbitSpeedDegPerSec: 14,
+                          }
+                        : undefined,
+                followAgentId: resolvedFollowForExport,
+                inspectedAgentId: resolvedFollowForExport ?? activeInspectedAgentId,
                 signal: ctrl.signal,
                 onProgress: (pct, txt) => {
                     setExportPct(pct);
@@ -682,7 +780,9 @@ export const RunCinemaReplayPlayer: React.FC<RunCinemaReplayPlayerProps> = ({
                 onVisibilityChange: (hidden) => setTabHiddenWarn(hidden),
             });
             triggerBlobDownload(res.blob, res.filename);
-            message.success(`Đã xuất xong Video ${res.filename} (${Math.round(res.durationSec)}s, ${res.frameCount} khung hình).`);
+            message.success(
+                `Đã xuất xong Video ${res.filename} (${res.width}×${res.height} · ${Math.round(res.durationSec)}s · ${res.frameCount} khung hình).`
+            );
         } catch (err) {
             if (err instanceof DOMException && err.name === "AbortError") {
                 message.info("Đã hủy xuất Video và giải phóng bộ nhớ.");
@@ -860,11 +960,13 @@ export const RunCinemaReplayPlayer: React.FC<RunCinemaReplayPlayerProps> = ({
                                 <Space wrap size={[6, 6]}>
                                     <Select
                                         size="middle"
+                                        showSearch
                                         allowClear
-                                        placeholder="Theo chân Persona (Tất cả)"
+                                        optionFilterProp="label"
+                                        placeholder="🎯 Chọn Persona để theo chân..."
                                         data-testid="replay-follow-select"
                                         value={followAgentId ?? undefined}
-                                        style={{ width: isMobile ? 210 : 230, maxWidth: "100%" }}
+                                        style={{ width: isMobile ? 210 : 235, maxWidth: "100%" }}
                                         onChange={(val) => {
                                             const next = val ?? null;
                                             setFollowAgentId(next);
@@ -875,6 +977,17 @@ export const RunCinemaReplayPlayer: React.FC<RunCinemaReplayPlayerProps> = ({
                                             label: `#${ag.agent_id} ${ag.full_name}`,
                                         }))}
                                     />
+                                    {followedAgentMeta && (
+                                        <Tag
+                                            color="blue"
+                                            closable
+                                            data-testid="replay-active-follow-tag"
+                                            onClose={() => setFollowAgentId(null)}
+                                            style={{ marginInlineEnd: 0, padding: "2px 8px", fontWeight: 600 }}
+                                        >
+                                            🎯 Theo chân #{followedAgentMeta.agent_id}
+                                        </Tag>
+                                    )}
                                     {followedAgentMeta && (
                                         <Tooltip title="Mở Hành trình & Tư duy Persona này">
                                             <Button
@@ -896,6 +1009,22 @@ export const RunCinemaReplayPlayer: React.FC<RunCinemaReplayPlayerProps> = ({
                                             const suggestedSpeed =
                                                 spanMin <= 35 ? 1 : spanMin <= 90 ? 3 : spanMin <= 240 ? 10 : 15;
                                             setExportSpeed(suggestedSpeed);
+                                            const livePose = cameraPoseRef.current;
+                                            setCaptured3DPose(livePose);
+                                            setExportViewStyle(effectiveMapViewStyle);
+                                            const defaultTargetAgent =
+                                                followAgentId ?? activeInspectedAgentId ?? payload.agents[0]?.agent_id ?? null;
+                                            setExportFollowAgentId(defaultTargetAgent);
+                                            setExportFollow(followAgentId !== null);
+                                            setExportFollowDistance("medium");
+                                            setExportPresetAngle(isoRotation);
+                                            setExportCameraMode(
+                                                followAgentId !== null
+                                                    ? "follow"
+                                                    : effectiveMapViewStyle === "3d" && livePose
+                                                      ? "current"
+                                                      : "preset"
+                                            );
                                             setExportModalOpen(true);
                                         }}
                                     >
@@ -945,6 +1074,29 @@ export const RunCinemaReplayPlayer: React.FC<RunCinemaReplayPlayerProps> = ({
                                 }}
                             >
                                 <Space wrap size={[10, 4]}>
+                                    {!payload.map.image_url && (
+                                        <Space size={6}>
+                                            <Segmented
+                                                size="small"
+                                                data-testid="replay-view-style-toggle"
+                                                value={mapViewStyle}
+                                                onChange={(v) => setMapViewStyle(v as MapViewStyle)}
+                                                options={[
+                                                    { label: "2.5D Isometric", value: "isometric" },
+                                                    { label: "3D Tự do", value: "3d" },
+                                                    { label: "2D Mặt bằng", value: "topdown" },
+                                                ]}
+                                            />
+                                            <Button
+                                                size="small"
+                                                icon={<BgColorsOutlined />}
+                                                data-testid="replay-open-stamp-studio-btn"
+                                                onClick={() => setStampStudioOpen(true)}
+                                            >
+                                                Nâng cấp Landmark
+                                            </Button>
+                                        </Space>
+                                    )}
                                     <Space size={4}>
                                         <Switch size="small" checked={showCommArcs} onChange={setShowCommArcs} />
                                         <Text style={{ fontSize: 12 }}>Tia COMM</Text>
@@ -1107,47 +1259,125 @@ export const RunCinemaReplayPlayer: React.FC<RunCinemaReplayPlayerProps> = ({
                                 alignSelf: "flex-start",
                             }}
                         >
-                            <DigitalUrbanMapCanvas
-                                mode="live"
-                                replayMode
-                                hideToolbar
-                                hideRecentMovements
-                                projectId={projectId}
-                                runId={runId}
-                                zones={mappedZones}
-                                checkpoints={payload.checkpoints}
-                                digitalMap={{
-                                    has_digital_map: payload.map.has_digital_map,
-                                    map_prompt: "",
-                                    map_aspect_ratio: payload.map.map_aspect_ratio,
-                                    map_width_m: payload.map.map_width_m,
-                                    map_image_version: 1,
-                                    has_map_image: payload.map.has_map_image,
-                                    image_url: payload.map.image_url,
-                                }}
-                                hasZoneMapImage={payload.map.has_map_image}
-                                hasDigitalMap={payload.map.has_digital_map}
-                                replayPositionedAgents={frame.positionedAgents}
-                                replayCommArcs={frame.activeCommArcs}
-                                replayEventBadges={frame.activeEventBadges}
-                                followAgentId={followAgentId}
-                                selectedAgentId={activeInspectedAgentId}
-                                simClockHour={frame.clock.hour}
-                                scientificTruth={payload.meta.scientific_truth}
-                                showCommArcs={showCommArcs}
-                                showTrailsOverride={showTrails}
-                                showCheckpointsOverride={showCheckpoints}
-                                showZoneLabelsOverride={showZoneLabels}
-                                showAgentNamesOverride={showAgentNames}
-                                showBubblesOverride={showBubbles}
-                                showAmbienceOverride={showAmbience}
-                                speechBubbles={frame.activeSpeechBubbles}
-                                thoughtBubbles={frame.activeThoughtBubbles}
-                                worldEvents={frame.worldEvents}
-                                onSelectAgent={(aid) => setInspectedAgentId(aid)}
-                                onQuickWhisperAgent={onQuickWhisperAgent}
-                                onOpenAgentTimeline={onOpenAgentTimeline}
-                            />
+                            {effectiveMapViewStyle === "3d" ? (
+                                <React.Suspense
+                                    fallback={
+                                        <div style={{ minHeight: 460, display: "flex", alignItems: "center", justifyContent: "center", background: "#f8fafc", borderRadius: 12, border: "1px solid #e2e8f0" }}>
+                                            <Text type="secondary">Đang tải không gian 3D WebGL...</Text>
+                                        </div>
+                                    }
+                                >
+                                    <ThreeUrbanDioramaCanvas
+                                        zones={mappedZones}
+                                        checkpoints={payload.checkpoints}
+                                        positionedAgents={frame.positionedAgents}
+                                        commArcs={frame.activeCommArcs}
+                                        eventBadges={frame.activeEventBadges}
+                                        speechBubbles={frame.activeSpeechBubbles}
+                                        thoughtBubbles={frame.activeThoughtBubbles}
+                                        worldEvents={frame.worldEvents}
+                                        clockHour={frame.clock.hour}
+                                        showAmbience={showAmbience}
+                                        showCommArcs={showCommArcs}
+                                        showTrails={showTrails}
+                                        showCheckpoints={showCheckpoints}
+                                        showZoneLabels={showZoneLabels}
+                                        showAgentNames={showAgentNames}
+                                        showBubbles={showBubbles}
+                                        followAgentId={followAgentId}
+                                        selectedAgentId={activeInspectedAgentId}
+                                        scientificTruth={payload.meta.scientific_truth}
+                                        aspectRatio={payload.map.map_aspect_ratio}
+                                        playing={playing}
+                                        liveEvalRef={liveEvalRef}
+                                        cameraPoseRef={cameraPoseRef}
+                                        onSelectAgent={(aid) => setInspectedAgentId(aid)}
+                                        onFollowAgentChange={(aid) => {
+                                            setFollowAgentId(aid);
+                                            if (aid !== null) setInspectedAgentId(aid);
+                                        }}
+                                        onQuickWhisperAgent={onQuickWhisperAgent}
+                                        onOpenAgentTimeline={onOpenAgentTimeline}
+                                        onFallbackTo25D={() => setMapViewStyle("isometric")}
+                                    />
+                                </React.Suspense>
+                            ) : effectiveMapViewStyle === "isometric" ? (
+                                <IsometricUrbanMapCanvas
+                                    zones={mappedZones}
+                                    checkpoints={payload.checkpoints}
+                                    positionedAgents={frame.positionedAgents}
+                                    commArcs={frame.activeCommArcs}
+                                    eventBadges={frame.activeEventBadges}
+                                    speechBubbles={frame.activeSpeechBubbles}
+                                    thoughtBubbles={frame.activeThoughtBubbles}
+                                    worldEvents={frame.worldEvents}
+                                    clockHour={frame.clock.hour}
+                                    showAmbience={showAmbience}
+                                    showCommArcs={showCommArcs}
+                                    showTrails={showTrails}
+                                    showCheckpoints={showCheckpoints}
+                                    showZoneLabels={showZoneLabels}
+                                    showAgentNames={showAgentNames}
+                                    showBubbles={showBubbles}
+                                    followAgentId={followAgentId}
+                                    selectedAgentId={activeInspectedAgentId}
+                                    scientificTruth={payload.meta.scientific_truth}
+                                    aspectRatio={payload.map.map_aspect_ratio}
+                                    playing={playing}
+                                    rotation={isoRotation}
+                                    onRotationChange={setIsoRotation}
+                                    liveEvalRef={liveEvalRef}
+                                    onSelectAgent={(aid) => setInspectedAgentId(aid)}
+                                    onFollowAgentChange={(aid) => {
+                                        setFollowAgentId(aid);
+                                        if (aid !== null) setInspectedAgentId(aid);
+                                    }}
+                                    onQuickWhisperAgent={onQuickWhisperAgent}
+                                    onOpenAgentTimeline={onOpenAgentTimeline}
+                                />
+                            ) : (
+                                <DigitalUrbanMapCanvas
+                                    mode="live"
+                                    replayMode
+                                    hideToolbar
+                                    hideRecentMovements
+                                    projectId={projectId}
+                                    runId={runId}
+                                    zones={mappedZones}
+                                    checkpoints={payload.checkpoints}
+                                    digitalMap={{
+                                        has_digital_map: payload.map.has_digital_map,
+                                        map_prompt: "",
+                                        map_aspect_ratio: payload.map.map_aspect_ratio,
+                                        map_width_m: payload.map.map_width_m,
+                                        map_image_version: 1,
+                                        has_map_image: payload.map.has_map_image,
+                                        image_url: payload.map.image_url,
+                                    }}
+                                    hasZoneMapImage={payload.map.has_map_image}
+                                    hasDigitalMap={payload.map.has_digital_map}
+                                    replayPositionedAgents={frame.positionedAgents}
+                                    replayCommArcs={frame.activeCommArcs}
+                                    replayEventBadges={frame.activeEventBadges}
+                                    followAgentId={followAgentId}
+                                    selectedAgentId={activeInspectedAgentId}
+                                    simClockHour={frame.clock.hour}
+                                    scientificTruth={payload.meta.scientific_truth}
+                                    showCommArcs={showCommArcs}
+                                    showTrailsOverride={showTrails}
+                                    showCheckpointsOverride={showCheckpoints}
+                                    showZoneLabelsOverride={showZoneLabels}
+                                    showAgentNamesOverride={showAgentNames}
+                                    showBubblesOverride={showBubbles}
+                                    showAmbienceOverride={showAmbience}
+                                    speechBubbles={frame.activeSpeechBubbles}
+                                    thoughtBubbles={frame.activeThoughtBubbles}
+                                    worldEvents={frame.worldEvents}
+                                    onSelectAgent={(aid) => setInspectedAgentId(aid)}
+                                    onQuickWhisperAgent={onQuickWhisperAgent}
+                                    onOpenAgentTimeline={onOpenAgentTimeline}
+                                />
+                            )}
                         </div>
                     </Col>
 
@@ -1167,6 +1397,11 @@ export const RunCinemaReplayPlayer: React.FC<RunCinemaReplayPlayerProps> = ({
                                     webAppEnabled={payload.meta.web_app_enabled}
                                     webAppName={payload.meta.web_app_name}
                                     onSelectAgent={(aid) => setInspectedAgentId(aid)}
+                                    followAgentId={followAgentId}
+                                    onToggleFollowAgent={(aid) => {
+                                        setFollowAgentId(aid);
+                                        if (aid !== null) setInspectedAgentId(aid);
+                                    }}
                                     onQuickWhisper={onQuickWhisperAgent}
                                     onOpenFullTimeline={onOpenAgentTimeline}
                                     onOpenLightbox={onOpenLightbox}
@@ -1254,7 +1489,7 @@ export const RunCinemaReplayPlayer: React.FC<RunCinemaReplayPlayerProps> = ({
                 }}
                 footer={null}
                 destroyOnHidden
-                width={isMobile ? "96%" : 540}
+                width={isMobile ? "96%" : 600}
                 data-testid="replay-export-modal"
             >
                 <Space direction="vertical" size="middle" style={{ width: "100%" }}>
@@ -1271,23 +1506,217 @@ export const RunCinemaReplayPlayer: React.FC<RunCinemaReplayPlayerProps> = ({
                             type="info"
                             showIcon
                             message={`Bộ mã hóa trình duyệt sẵn sàng (${supportedCodec.mimeType} -> .${supportedCodec.extension})`}
-                            description="Video được dựng trực tiếp trên trình duyệt (Canvas2D + MediaRecorder, origin-clean), không cần cài FFmpeg trên máy chủ."
+                            description="Video được dựng trực tiếp trên trình duyệt (Canvas2D + WebGL 3D + MediaRecorder, origin-clean), không cần cài FFmpeg trên máy chủ."
                         />
                     )}
 
+                    {!payload.map.image_url && (
+                        <div>
+                            <Text strong style={{ display: "block", marginBottom: 4 }}>Chế độ đồ họa Video:</Text>
+                            <Segmented
+                                block
+                                data-testid="replay-export-view-style"
+                                value={exportViewStyle}
+                                disabled={exporting}
+                                onChange={(v) => setExportViewStyle(v as MapViewStyle)}
+                                options={[
+                                    { label: "3D WebGL (Xoay tự do / Follow)", value: "3d" },
+                                    { label: "2.5D Isometric", value: "isometric" },
+                                    { label: "2D Mặt bằng", value: "topdown" },
+                                ]}
+                            />
+                        </div>
+                    )}
+
+                    {!payload.map.image_url && exportViewStyle === "3d" && (
+                        <Card
+                            size="small"
+                            title={
+                                <Space size={6}>
+                                    <AimOutlined style={{ color: "#2563eb" }} />
+                                    <span>Cấu hình Góc máy quay 3D khi xuất Video</span>
+                                </Space>
+                            }
+                            styles={{ body: { padding: 10 } }}
+                        >
+                            <Space direction="vertical" size={10} style={{ width: "100%" }}>
+                                <Segmented
+                                    block
+                                    size="small"
+                                    data-testid="replay-export-camera-mode"
+                                    value={exportCameraMode}
+                                    disabled={exporting}
+                                    onChange={(v) => setExportCameraMode(v as ThreeVideoCameraMode)}
+                                    options={[
+                                        { label: "Đúng góc đang xem", value: "current", disabled: !captured3DPose },
+                                        { label: "Theo chân Persona", value: "follow" },
+                                        { label: "Góc chuẩn", value: "preset" },
+                                        { label: "Xoay điện ảnh", value: "orbit" },
+                                    ]}
+                                />
+
+                                {exportCameraMode === "current" && captured3DPose && (
+                                    <Text type="secondary" style={{ fontSize: 12 }}>
+                                        Dùng đúng góc nhìn 3D hiện tại trên màn hình (Góc xoay ~{Math.round(captured3DPose.azimuthDeg)}° · Cự ly {Math.round(captured3DPose.distance)}).
+                                    </Text>
+                                )}
+
+                                {exportCameraMode === "follow" && (
+                                    <Row gutter={[8, 8]} align="middle">
+                                        <Col xs={24} sm={12}>
+                                            <Text style={{ fontSize: 11, display: "block", marginBottom: 2 }}>
+                                                Đối tượng theo dõi:
+                                            </Text>
+                                            <Select
+                                                size="small"
+                                                showSearch
+                                                optionFilterProp="label"
+                                                disabled={exporting}
+                                                style={{ width: "100%" }}
+                                                value={exportFollowAgentId ?? undefined}
+                                                onChange={(v) => setExportFollowAgentId(Number(v))}
+                                                options={payload.agents.map((ag) => ({
+                                                    value: ag.agent_id,
+                                                    label: `#${ag.agent_id} ${ag.full_name}`,
+                                                }))}
+                                            />
+                                        </Col>
+                                        <Col xs={24} sm={12}>
+                                            <Text style={{ fontSize: 11, display: "block", marginBottom: 2 }}>
+                                                Cự ly &amp; góc bám:
+                                            </Text>
+                                            <Segmented
+                                                block
+                                                size="small"
+                                                disabled={exporting}
+                                                value={exportFollowDistance}
+                                                onChange={(v) => setExportFollowDistance(v as ThreeFollowDistancePreset)}
+                                                options={[
+                                                    { label: "Giữ góc hiện tại", value: "keep" },
+                                                    { label: "Cận cảnh", value: "closeup" },
+                                                    { label: "Trung cảnh", value: "medium" },
+                                                ]}
+                                            />
+                                        </Col>
+                                    </Row>
+                                )}
+
+                                {exportCameraMode === "preset" && (
+                                    <Row gutter={[8, 8]} align="middle">
+                                        <Col xs={24} sm={12}>
+                                            <Segmented
+                                                block
+                                                size="small"
+                                                disabled={exporting}
+                                                value={exportPresetAngle}
+                                                onChange={(v) => setExportPresetAngle(v as IsoRotationAngle)}
+                                                options={[
+                                                    { label: "0°", value: 0 },
+                                                    { label: "90°", value: 90 },
+                                                    { label: "180°", value: 180 },
+                                                    { label: "270°", value: 270 },
+                                                ]}
+                                            />
+                                        </Col>
+                                        <Col xs={24} sm={12}>
+                                            <Segmented
+                                                block
+                                                size="small"
+                                                disabled={exporting}
+                                                value={exportPresetTilt}
+                                                onChange={(v) => setExportPresetTilt(v as "perspective" | "birdseye")}
+                                                options={[
+                                                    { label: "Phối cảnh", value: "perspective" },
+                                                    { label: "Chim bay", value: "birdseye" },
+                                                ]}
+                                            />
+                                        </Col>
+                                    </Row>
+                                )}
+
+                                {exportCameraMode === "orbit" && (
+                                    <Space wrap size={8}>
+                                        <Text type="secondary" style={{ fontSize: 12 }}>
+                                            Quay vòng 360° mượt quanh {exportFollow && exportFollowAgentId ? `Persona #${exportFollowAgentId}` : "toàn khu đô thị"}.
+                                        </Text>
+                                        <Space size={6} wrap>
+                                            <Switch size="small" checked={exportFollow} disabled={exporting} onChange={setExportFollow} />
+                                            <Text style={{ fontSize: 11 }}>Khóa tâm vào Persona</Text>
+                                            {exportFollow && (
+                                                <Select
+                                                    size="small"
+                                                    showSearch
+                                                    optionFilterProp="label"
+                                                    disabled={exporting}
+                                                    style={{ width: 200 }}
+                                                    value={exportFollowAgentId ?? undefined}
+                                                    onChange={(v) => setExportFollowAgentId(Number(v))}
+                                                    options={payload.agents.map((ag) => ({
+                                                        value: ag.agent_id,
+                                                        label: `#${ag.agent_id} ${ag.full_name}`,
+                                                    }))}
+                                                />
+                                            )}
+                                        </Space>
+                                    </Space>
+                                )}
+                            </Space>
+                        </Card>
+                    )}
+
                     <Row gutter={[12, 12]}>
+                        <Col xs={24}>
+                            <Text strong style={{ display: "block", marginBottom: 4 }}>Bố cục khung hình Video:</Text>
+                            <Segmented
+                                block
+                                data-testid="replay-export-layout-mode"
+                                value={exportLayoutMode}
+                                disabled={exporting}
+                                onChange={(v) => setExportLayoutMode(v as ExportLayoutMode)}
+                                options={[
+                                    { label: "Bản tin đầy đủ (HUD + X-Quang + PiP)", value: "dashboard" },
+                                    { label: "Điện ảnh tràn viền (Chỉ bản đồ + Đồng hồ)", value: "clean" },
+                                ]}
+                            />
+                            {exportLayoutMode === "clean" && (
+                                <Text type="secondary" style={{ display: "block", fontSize: 11, marginTop: 4 }}>
+                                    Hiển thị 100% khung bản đồ 3D/2.5D tràn viền, không chèn khung tiêu đề, cột PiP hay thanh đáy.
+                                </Text>
+                            )}
+                        </Col>
                         <Col xs={24} sm={12}>
                             <Text strong style={{ display: "block", marginBottom: 4 }}>Độ phân giải:</Text>
                             <Segmented
                                 block
+                                data-testid="replay-export-resolution-select"
                                 value={exportRes}
                                 disabled={exporting}
                                 onChange={(v) => setExportRes(v as ExportResolution)}
                                 options={[
                                     { label: "720p (1280×720)", value: "720p" },
-                                    { label: "1080p (1920×1080)", value: "1080p" },
+                                    { label: "1080p Full HD (1920×1080)", value: "1080p" },
                                 ]}
                             />
+                        </Col>
+                        <Col xs={24} sm={12}>
+                            <Text strong style={{ display: "block", marginBottom: 4 }}>Định dạng đầu ra:</Text>
+                            <Segmented
+                                block
+                                data-testid="replay-export-format-select"
+                                value={exportFormat}
+                                disabled={exporting}
+                                onChange={(v) => setExportFormat(v as ExportFormatPreference)}
+                                options={[
+                                    { label: "MP4 (.mp4)", value: "mp4", disabled: !supportedFormats.mp4 },
+                                    { label: "Tự động", value: "auto" },
+                                    { label: "WebM (.webm)", value: "webm", disabled: !supportedFormats.webm },
+                                ]}
+                            />
+                            {!supportedFormats.mp4 && (
+                                <Text type="secondary" style={{ display: "block", fontSize: 11, marginTop: 4 }}>
+                                    Trình duyệt hiện tại chưa hỗ trợ ghi trực tiếp .mp4 H.264 (tự dùng WebM; hỗ trợ .mp4 trên Chrome/Edge Desktop hoặc Safari).
+                                </Text>
+                            )}
                         </Col>
                         <Col xs={24} sm={12}>
                             <Text strong style={{ display: "block", marginBottom: 4 }}>Tốc độ nén Video:</Text>
@@ -1329,10 +1758,12 @@ export const RunCinemaReplayPlayer: React.FC<RunCinemaReplayPlayerProps> = ({
 
                     <Card size="small" styles={{ body: { padding: "8px 12px" } }}>
                         <Space wrap size={[14, 8]}>
-                            <Space size={4}>
-                                <Switch size="small" checked={exportShowPip} disabled={exporting} onChange={setExportShowPip} />
-                                <Text style={{ fontSize: 12 }}>PiP Web App</Text>
-                            </Space>
+                            {exportLayoutMode !== "clean" && (
+                                <Space size={4}>
+                                    <Switch size="small" checked={exportShowPip} disabled={exporting} onChange={setExportShowPip} />
+                                    <Text style={{ fontSize: 12 }}>PiP Web App</Text>
+                                </Space>
+                            )}
                             <Space size={4}>
                                 <Switch size="small" checked={exportShowComm} disabled={exporting} onChange={setExportShowComm} />
                                 <Text style={{ fontSize: 12 }}>Tia COMM</Text>
@@ -1341,17 +1772,41 @@ export const RunCinemaReplayPlayer: React.FC<RunCinemaReplayPlayerProps> = ({
                                 <Switch size="small" checked={exportShowTrails} disabled={exporting} onChange={setExportShowTrails} />
                                 <Text style={{ fontSize: 12 }}>Quỹ đạo</Text>
                             </Space>
-                            <Space size={4}>
-                                <Switch
-                                    size="small"
-                                    checked={exportFollow}
-                                    disabled={exporting || followAgentId === null}
-                                    onChange={setExportFollow}
-                                />
-                                <Text style={{ fontSize: 12 }}>
-                                    {followAgentId !== null ? `Theo chân #${followAgentId}` : "Theo chân Persona"}
-                                </Text>
-                            </Space>
+                            {(Boolean(payload.map.image_url) || exportViewStyle !== "3d") && (
+                                <Space size={6} wrap>
+                                    <Switch
+                                        size="small"
+                                        data-testid="replay-export-follow-switch"
+                                        checked={exportFollow}
+                                        disabled={exporting}
+                                        onChange={(chk) => {
+                                            setExportFollow(chk);
+                                            if (chk && exportFollowAgentId === null) {
+                                                setExportFollowAgentId(
+                                                    followAgentId ?? activeInspectedAgentId ?? payload.agents[0]?.agent_id ?? null
+                                                );
+                                            }
+                                        }}
+                                    />
+                                    <Text style={{ fontSize: 12 }}>Theo chân Persona</Text>
+                                    {exportFollow && (
+                                        <Select
+                                            size="small"
+                                            showSearch
+                                            optionFilterProp="label"
+                                            data-testid="replay-export-follow-agent-select"
+                                            disabled={exporting}
+                                            style={{ width: 195 }}
+                                            value={exportFollowAgentId ?? undefined}
+                                            onChange={(v) => setExportFollowAgentId(Number(v))}
+                                            options={payload.agents.map((ag) => ({
+                                                value: ag.agent_id,
+                                                label: `#${ag.agent_id} ${ag.full_name}`,
+                                            }))}
+                                        />
+                                    )}
+                                </Space>
+                            )}
                         </Space>
                     </Card>
 
@@ -1413,6 +1868,13 @@ export const RunCinemaReplayPlayer: React.FC<RunCinemaReplayPlayerProps> = ({
                     </Space>
                 </Space>
             </Modal>
+
+            <LandmarkStampStudioModal
+                open={stampStudioOpen}
+                projectId={projectId}
+                onClose={() => setStampStudioOpen(false)}
+                onStampsUpdated={() => setRefreshNonce((n) => n + 1)}
+            />
         </div>
     );
 };

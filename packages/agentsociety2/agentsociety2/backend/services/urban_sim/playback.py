@@ -1130,6 +1130,22 @@ def _collect_g1_g4_mind_telemetry(
             st_dict["thought_source"] = thought_source
             st_dict["active_llm_role"] = active_role or None
             st_dict["active_llm_model"] = active_model or None
+            if isinstance(pulse, dict):
+                st_dict["chosen_impulse"] = str(pulse.get("chosen_impulse") or "") or None
+                st_dict["emotion_tag"] = str(pulse.get("emotion_tag") or "") or None
+                if pulse.get("patience_remaining") is not None:
+                    try:
+                        st_dict["patience_remaining"] = float(pulse["patience_remaining"])
+                    except (TypeError, ValueError):
+                        st_dict["patience_remaining"] = None
+                else:
+                    st_dict["patience_remaining"] = None
+                st_dict["contradiction_triggered"] = (
+                    _clean_human_snippet(pulse.get("contradiction_triggered"), 180)
+                    if pulse.get("contradiction_triggered")
+                    else None
+                )
+                st_dict["behavioral_lane"] = str(pulse.get("behavioral_lane") or "") or None
             st_dict["attention_narrowed"] = att_narrowed
             st_dict["routine_disrupted"] = routine_disrupted
             st_dict["routine_disruption_reason"] = dis_reason or None
@@ -1183,11 +1199,27 @@ def build_run_playback(
         raise FileNotFoundError(f"Run directory not found: {resolved_dir}")
 
     max_events_clamped = max(100, min(20_000, int(max_events or 5000)))
+    stamp_sig = tuple(
+        (
+            str(z.get("zone_key") or ""),
+            int(z.get("stamp_version") or 0),
+            round(float(z.get("stamp_scale") or 1.0), 3),
+            round(float(z.get("stamp_anchor_x") or 0.5), 3),
+            round(float(z.get("stamp_anchor_y") or 0.85), 3),
+            tuple(sorted((z.get("stamp_angle_urls") or {}).keys()))
+            if isinstance(z.get("stamp_angle_urls"), dict)
+            else (),
+            int(z.get("model_3d_version") or 0),
+            str(z.get("model_3d_source") or ""),
+        )
+        for z in project_zones
+    )
     map_sig = (
         int(project_map_meta.get("map_image_version") or 0),
         bool(project_map_meta.get("has_map_image")),
         len(project_zones),
         len(project_checkpoints),
+        stamp_sig,
     )
     sig = _build_signature(resolved_dir, run_step_count, run_status, map_sig)
     cache_key = (str(resolved_dir), max_events_clamped)
@@ -1244,9 +1276,39 @@ def build_run_playback(
                 web_app_enabled = False
 
         # Immutable map / zones / checkpoints snapshot
+        proj_zone_by_key = {
+            str(pz.get("zone_key") or ""): pz
+            for pz in project_zones
+            if isinstance(pz, dict) and pz.get("zone_key")
+        }
         has_snap_zones = isinstance(map_snap.get("zones"), list) and len(map_snap["zones"]) > 0
         if has_snap_zones:
-            zones = [dict(z) for z in map_snap.get("zones", []) if isinstance(z, dict)]
+            zones = []
+            for raw_z in map_snap.get("zones", []):
+                if not isinstance(raw_z, dict):
+                    continue
+                z_copy = dict(raw_z)
+                pz = proj_zone_by_key.get(str(z_copy.get("zone_key") or ""))
+                if pz:
+                    if pz.get("id") and not z_copy.get("id"):
+                        z_copy["id"] = pz["id"]
+                    for sk in (
+                        "stamp_image_url",
+                        "stamp_angle_urls",
+                        "stamp_scale",
+                        "stamp_anchor_x",
+                        "stamp_anchor_y",
+                        "stamp_source",
+                        "stamp_model",
+                        "stamp_version",
+                        "model_3d_spec",
+                        "model_3d_glb_url",
+                        "model_3d_source",
+                        "model_3d_model",
+                        "model_3d_version",
+                    ):
+                        z_copy[sk] = pz.get(sk)
+                zones.append(z_copy)
             checkpoints = [dict(cp) for cp in (map_snap.get("checkpoints") or []) if isinstance(cp, dict)]
             snap_fname = str(map_snap.get("snapshot_image_filename") or "").strip()
             has_map_img = bool(snap_fname and (resolved_dir / "init" / Path(snap_fname).name).is_file())
@@ -1273,6 +1335,19 @@ def build_run_playback(
                     "center_y_pct": z.get("center_y_pct"),
                     "polygon_points": _parse_polygon_json(z.get("polygon_points") or z.get("polygon_points_json")),
                     "fill_color": z.get("fill_color"),
+                    "stamp_image_url": z.get("stamp_image_url"),
+                    "stamp_angle_urls": z.get("stamp_angle_urls"),
+                    "stamp_scale": float(z.get("stamp_scale") or 1.0),
+                    "stamp_anchor_x": float(z.get("stamp_anchor_x") or 0.5),
+                    "stamp_anchor_y": float(z.get("stamp_anchor_y") or 0.85),
+                    "stamp_source": z.get("stamp_source"),
+                    "stamp_model": z.get("stamp_model"),
+                    "stamp_version": int(z.get("stamp_version") or 0),
+                    "model_3d_spec": z.get("model_3d_spec"),
+                    "model_3d_glb_url": z.get("model_3d_glb_url"),
+                    "model_3d_source": z.get("model_3d_source"),
+                    "model_3d_model": z.get("model_3d_model"),
+                    "model_3d_version": int(z.get("model_3d_version") or 0),
                 }
                 for z in project_zones
             ]

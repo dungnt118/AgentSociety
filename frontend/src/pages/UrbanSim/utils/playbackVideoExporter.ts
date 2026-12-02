@@ -1,11 +1,19 @@
 import type { RunPlaybackPayload } from "../../../services/urbanSimApi";
+import type {
+    IsoAgentMotionState,
+    IsoRotationAngle,
+    MapViewStyle,
+} from "./isometricDioramaRenderer";
+import { IsometricStampCache, preloadZoneAssetStamps } from "./isometricStampLoader";
 import {
     CanvasRenderOptions,
     computePlaybackLayout,
+    ExportLayoutMode,
     PlaybackImageCache,
     prerenderTerrainBitmaps,
     renderPlaybackFrameToCanvas,
     TerrainBitmapSet,
+    ThreeVideoExportCameraConfig,
 } from "./playbackCanvasRenderer";
 import {
     advancePlayhead,
@@ -22,6 +30,7 @@ export const MIN_EXPORT_SECONDS = 2;
 export const EXPORT_FPS = 30;
 
 export type ExportResolution = "720p" | "1080p";
+export type ExportFormatPreference = "auto" | "mp4" | "webm";
 
 export interface ExportDurationEstimate {
     estimatedSeconds: number;
@@ -39,6 +48,8 @@ export interface SupportedVideoCodec {
 export interface ExportVideoOptions {
     data: RunPlaybackPayload;
     resolution: ExportResolution;
+    formatPreference?: ExportFormatPreference;
+    layoutMode?: ExportLayoutMode;
     speed: number;
     pacingMode: ReplayPacingMode;
     skipIdle: boolean;
@@ -49,6 +60,10 @@ export interface ExportVideoOptions {
     showZoneLabels: boolean;
     showAgentNames: boolean;
     showBubbles?: boolean;
+    showAmbience?: boolean;
+    mapViewStyle?: MapViewStyle;
+    isoRotation?: IsoRotationAngle;
+    threeCameraConfig?: ThreeVideoExportCameraConfig;
     followAgentId: number | null;
     inspectedAgentId?: number | null;
     signal?: AbortSignal;
@@ -63,6 +78,8 @@ export interface ExportVideoResult {
     filename: string;
     durationSec: number;
     frameCount: number;
+    width: number;
+    height: number;
 }
 
 export function estimateExportDurationSeconds(
@@ -104,31 +121,70 @@ export function estimateExportDurationSeconds(
     };
 }
 
-export function pickSupportedVideoMimeType(): SupportedVideoCodec | null {
-    if (
-        typeof MediaRecorder === "undefined" ||
-        typeof HTMLCanvasElement === "undefined" ||
-        typeof HTMLCanvasElement.prototype.captureStream !== "function"
-    ) {
-        return null;
-    }
-    const candidates: Array<{ mimeType: string; extension: "mp4" | "webm" }> = [
-        { mimeType: "video/webm;codecs=vp9", extension: "webm" },
-        { mimeType: "video/webm;codecs=vp8", extension: "webm" },
-        { mimeType: "video/webm", extension: "webm" },
-        { mimeType: "video/mp4;codecs=avc1", extension: "mp4" },
-        { mimeType: "video/mp4", extension: "mp4" },
-    ];
+const WEBM_CANDIDATES: SupportedVideoCodec[] = [
+    { mimeType: "video/webm;codecs=vp9", extension: "webm" },
+    { mimeType: "video/webm;codecs=vp8", extension: "webm" },
+    { mimeType: "video/webm", extension: "webm" },
+];
+
+const MP4_CANDIDATES: SupportedVideoCodec[] = [
+    { mimeType: "video/mp4;codecs=avc1.640028", extension: "mp4" },
+    { mimeType: "video/mp4;codecs=avc1.4d4028", extension: "mp4" },
+    { mimeType: "video/mp4;codecs=avc1.42E028", extension: "mp4" },
+    { mimeType: "video/mp4;codecs=avc1", extension: "mp4" },
+    { mimeType: "video/mp4", extension: "mp4" },
+];
+
+function isRecorderApiAvailable(): boolean {
+    return (
+        typeof MediaRecorder !== "undefined" &&
+        typeof HTMLCanvasElement !== "undefined" &&
+        typeof HTMLCanvasElement.prototype.captureStream === "function"
+    );
+}
+
+function getAllSupportedCodecs(candidates: SupportedVideoCodec[]): SupportedVideoCodec[] {
+    if (!isRecorderApiAvailable()) return [];
+    const list: SupportedVideoCodec[] = [];
     for (const c of candidates) {
         try {
             if (typeof MediaRecorder.isTypeSupported === "function" && MediaRecorder.isTypeSupported(c.mimeType)) {
-                return c;
+                list.push(c);
             }
         } catch {
-            // try next candidate
+            // ignore unsupported candidate
         }
     }
-    return { mimeType: "video/webm", extension: "webm" };
+    return list;
+}
+
+export function getSupportedExportFormats(): {
+    mp4: SupportedVideoCodec | null;
+    webm: SupportedVideoCodec | null;
+} {
+    return {
+        mp4: getAllSupportedCodecs(MP4_CANDIDATES)[0] || null,
+        webm: getAllSupportedCodecs(WEBM_CANDIDATES)[0] || null,
+    };
+}
+
+export function getOrderedVideoCodecs(
+    preference: ExportFormatPreference = "mp4"
+): SupportedVideoCodec[] {
+    if (!isRecorderApiAvailable()) return [];
+    const order =
+        preference === "webm"
+            ? [...WEBM_CANDIDATES, ...MP4_CANDIDATES]
+            : [...MP4_CANDIDATES, ...WEBM_CANDIDATES];
+    const supported = getAllSupportedCodecs(order);
+    return supported.length > 0 ? supported : [{ mimeType: "video/webm", extension: "webm" }];
+}
+
+export function pickSupportedVideoMimeType(
+    preference: ExportFormatPreference = "mp4"
+): SupportedVideoCodec | null {
+    const ordered = getOrderedVideoCodecs(preference);
+    return ordered[0] || null;
 }
 
 function nextFramePause(signal?: AbortSignal): Promise<void> {
@@ -157,6 +213,8 @@ export async function exportPlaybackVideo(options: ExportVideoOptions): Promise<
     const {
         data,
         resolution,
+        formatPreference = "mp4",
+        layoutMode = "dashboard",
         speed,
         pacingMode,
         skipIdle,
@@ -167,6 +225,10 @@ export async function exportPlaybackVideo(options: ExportVideoOptions): Promise<
         showZoneLabels,
         showAgentNames,
         showBubbles = true,
+        showAmbience = true,
+        mapViewStyle = "topdown",
+        isoRotation = 0,
+        threeCameraConfig,
         followAgentId,
         inspectedAgentId = null,
         signal,
@@ -185,7 +247,8 @@ export async function exportPlaybackVideo(options: ExportVideoOptions): Promise<
         );
     }
 
-    const codec = pickSupportedVideoMimeType();
+    const orderedCodecs = getOrderedVideoCodecs(formatPreference);
+    const codec = orderedCodecs[0] || null;
     if (!codec) {
         throw new Error("Trình duyệt hiện tại không hỗ trợ Canvas captureStream / MediaRecorder để xuất Video.");
     }
@@ -206,22 +269,35 @@ export async function exportPlaybackVideo(options: ExportVideoOptions): Promise<
     const endMs = index.maxPlayheadMs;
     const totalSpanMs = Math.max(1, endMs - startMs);
     const ar = Number(data.map?.map_aspect_ratio || 1.6);
-    const layout = computePlaybackLayout(width, height, ar, showPip);
+    const effectiveShowPip = layoutMode === "clean" ? false : showPip;
+    const layout = computePlaybackLayout(width, height, ar, effectiveShowPip, layoutMode);
     let terrainBitmaps: TerrainBitmapSet = {};
+    const isoMotionMap = new Map<number, IsoAgentMotionState>();
+    const stampCache = new IsometricStampCache();
+    let exportMapViewStyle: MapViewStyle = mapViewStyle;
+    let threeSession: { renderFrame: NonNullable<CanvasRenderOptions["threeFrameRenderer"]>; dispose: () => void } | null = null;
 
     const renderOpts: CanvasRenderOptions = {
         speed,
         pacingMode,
-        showPip,
+        showPip: effectiveShowPip,
         showCommArcs,
         showTrails,
         showCheckpoints,
         showZoneLabels,
         showAgentNames,
         showBubbles,
+        showAmbience,
+        mapViewStyle: exportMapViewStyle,
         followAgentId,
-        inspectedAgentId,
+        inspectedAgentId: followAgentId ?? inspectedAgentId,
         terrainBitmaps,
+        isoMotionMap,
+        isoRotation,
+        threeFrameRenderer: null,
+        exportElapsedSec: 0,
+        exportDtSec: 1 / EXPORT_FPS,
+        layoutMode,
     };
 
     const handleVisibility = () => {
@@ -235,10 +311,50 @@ export async function exportPlaybackVideo(options: ExportVideoOptions): Promise<
     let recorder: MediaRecorder | null = null;
 
     try {
-        onProgress?.(2, "Đang nạp ảnh bản đồ 2.5D & khung hình đầu...");
         if (data.map?.image_url) {
+            onProgress?.(2, "Đang nạp ảnh bản đồ 2D & khung hình đầu...");
             await imageCache.load(data.map.image_url, signal);
+        } else if (mapViewStyle === "3d") {
+            onProgress?.(2, "Đang dựng cảnh 3D WebGL để xuất Video...");
+            try {
+                const { createThreeVideoExportSession } = await import("./threeVideoExportRenderer");
+                threeSession = await createThreeVideoExportSession({
+                    data,
+                    mapW: layout.mapW,
+                    mapH: layout.mapH,
+                    showAmbience,
+                    showCommArcs,
+                    showCheckpoints,
+                    showZoneLabels,
+                    showAgentNames,
+                    showBubbles,
+                    followAgentId,
+                    inspectedAgentId,
+                    threeCameraConfig,
+                    signal,
+                });
+                renderOpts.threeFrameRenderer = threeSession.renderFrame;
+            } catch {
+                exportMapViewStyle = "isometric";
+                renderOpts.mapViewStyle = "isometric";
+                onProgress?.(3, "WebGL bận — tự động chuyển sang dựng Video 2.5D Isometric...");
+                renderOpts.isoAssetStamps = await preloadZoneAssetStamps(
+                    data.zones || [],
+                    stampCache,
+                    signal,
+                    isoRotation
+                );
+            }
+        } else if (exportMapViewStyle === "isometric") {
+            onProgress?.(2, "Đang nạp ảnh bản đồ 2.5D & khung hình đầu...");
+            renderOpts.isoAssetStamps = await preloadZoneAssetStamps(
+                data.zones || [],
+                stampCache,
+                signal,
+                isoRotation
+            );
         } else {
+            onProgress?.(2, "Đang nạp bản đồ nền & khung hình đầu...");
             const rasterScale = followAgentId !== null ? 1.65 : 1;
             terrainBitmaps = await prerenderTerrainBitmaps(
                 data,
@@ -254,7 +370,7 @@ export async function exportPlaybackVideo(options: ExportVideoOptions): Promise<
             pacingMode,
             isMobile: false,
             followAgentId,
-            selectedAgentId: inspectedAgentId ?? undefined,
+            selectedAgentId: "ALL",
         });
         if (firstFrame.activePipCue?.screenshot_url) {
             await imageCache.load(firstFrame.activePipCue.screenshot_url, signal);
@@ -267,10 +383,16 @@ export async function exportPlaybackVideo(options: ExportVideoOptions): Promise<
         renderPlaybackFrameToCanvas(ctx, width, height, data, firstFrame, renderOpts, imageCache);
 
         stream = canvas.captureStream(EXPORT_FPS);
-        const bps = resolution === "1080p" ? 6_500_000 : 3_500_000;
-        try {
-            recorder = new MediaRecorder(stream, { mimeType: codec.mimeType, videoBitsPerSecond: bps });
-        } catch {
+        const bps = resolution === "1080p" ? 8_000_000 : 4_000_000;
+        for (const cand of orderedCodecs) {
+            try {
+                recorder = new MediaRecorder(stream, { mimeType: cand.mimeType, videoBitsPerSecond: bps });
+                break;
+            } catch {
+                recorder = null;
+            }
+        }
+        if (!recorder) {
             recorder = new MediaRecorder(stream);
         }
 
@@ -311,6 +433,8 @@ export async function exportPlaybackVideo(options: ExportVideoOptions): Promise<
             const elapsedSec = (now - startWallMs) / 1000;
             const deltaWallMs = Math.min(250, Math.max(16, now - lastWallMs));
             lastWallMs = now;
+            renderOpts.exportElapsedSec = elapsedSec;
+            renderOpts.exportDtSec = deltaWallMs / 1000;
 
             const stepRes = advancePlayhead(data, playheadMs, deltaWallMs, speed, pacingMode, skipIdle);
             playheadMs = stepRes.nextMs;
@@ -320,7 +444,7 @@ export async function exportPlaybackVideo(options: ExportVideoOptions): Promise<
                 pacingMode,
                 isMobile: false,
                 followAgentId,
-                selectedAgentId: inspectedAgentId ?? undefined,
+                selectedAgentId: "ALL",
             });
 
             // Opportunistically preload active and upcoming screenshots asynchronously
@@ -378,8 +502,8 @@ export async function exportPlaybackVideo(options: ExportVideoOptions): Promise<
         }
 
         const durationSec = Math.max(MIN_EXPORT_SECONDS, (performance.now() - startWallMs) / 1000);
-        const filename = `urbansim_${data.meta.run_id}_${speed}x.${ext}`;
-        onProgress?.(100, `Hoàn tất (${(blob.size / (1024 * 1024)).toFixed(2)} MB)`);
+        const filename = `urbansim_${data.meta.run_id}_${resolution}_${speed}x.${ext}`;
+        onProgress?.(100, `Hoàn tất (${width}×${height} · ${(blob.size / (1024 * 1024)).toFixed(2)} MB)`);
         return {
             blob,
             mimeType: actualMime,
@@ -387,6 +511,8 @@ export async function exportPlaybackVideo(options: ExportVideoOptions): Promise<
             filename,
             durationSec,
             frameCount,
+            width,
+            height,
         };
     } finally {
         if (typeof document !== "undefined") {
@@ -414,6 +540,9 @@ export async function exportPlaybackVideo(options: ExportVideoOptions): Promise<
                 c.height = 0;
             }
         }
+        threeSession?.dispose();
+        isoMotionMap.clear();
+        stampCache.dispose();
         imageCache.dispose();
         canvas.width = 0;
         canvas.height = 0;

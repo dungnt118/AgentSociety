@@ -37,7 +37,8 @@
     "react-i18next": "^17.1.9",
     "react-map-gl": "^8.1.1",
     "react-plotly.js": "^4.0.0",
-    "react-router": "^8.3.0"
+    "react-router": "^8.3.0",
+    "three": "^0.187.0"
   },
   "devDependencies": {
     "@ant-design/pro-table": "^3.21.0",
@@ -47,6 +48,7 @@
     "@types/react": "^19.2.0",
     "@types/react-dom": "^19.2.0",
     "@types/react-plotly.js": "^2.6.4",
+    "@types/three": "^0.187.0",
     "@vitejs/plugin-react": "^6.1.2",
     "eslint": "^10.14.0",
     "eslint-plugin-react-hooks": "^7.1.1",

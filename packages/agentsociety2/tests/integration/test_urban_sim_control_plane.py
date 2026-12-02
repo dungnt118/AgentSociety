@@ -335,7 +335,7 @@ async def test_l1_tc_02_fernet_secrets_vault_isolation_and_masking(tmp_path: Pat
             json={"login_username": "letan.mulberry@demego.vn", "login_password": secret_pw},
         )
         assert upd_p.status_code == 200
-        assert upd_p.json()["persona"]["password_masked"] == "••••••"
+        assert upd_p.json()["persona"]["password_masked"] == "••••2026"
         assert secret_pw not in upd_p.text
 
         upd_a = client.put(
@@ -1976,6 +1976,7 @@ def test_eval_04_prepost_quiz_compiler_and_parser_safety(tmp_path: Path):
     init_urban_sim_db(tmp_path)
     proj = ensure_mulberrylane_seed(tmp_path)
     proj.enable_sociological_debrief = False
+    proj.enable_pre_shift_intention_survey = False
     proj.enable_competency_prepost_quiz = True
     proj.pilot_mode = True
     with Session(get_engine(tmp_path)) as sess:
@@ -3222,6 +3223,8 @@ def test_soc_01_debrief_default_compile_and_lifecycle(tmp_path: Path):
     proj = ensure_mulberrylane_seed(tmp_path)
     assert proj.enable_sociological_debrief is True
     assert proj.enable_competency_prepost_quiz is False
+    assert getattr(proj, "enable_pre_shift_intention_survey", True) is True
+    proj.enable_pre_shift_intention_survey = False
 
     with Session(get_engine(tmp_path)) as sess:
         personas = list(sess.exec(select(UrbanSimPersona).where(UrbanSimPersona.project_id == proj.id)).all())

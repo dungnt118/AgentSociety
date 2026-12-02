@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from agentsociety2.agent.base import AgentBase
+from agentsociety2.agent.humanity_config import render_behavioral_framing_block
 
 
 class PublicGoodsAgent(AgentBase):
@@ -202,6 +203,16 @@ This agent participates in a multi-round Public Goods Game. Each round, players 
             self._logger.error(f"[{self.name}] {error_message}")
             raise RuntimeError(f"[{self.name}] {error_message}") from e
 
+    def _behavioral_framing_block(self) -> str:
+        """Render optional Wave H3 human behavioral-economics decision framing."""
+        if not bool((self._config or {}).get("behavioral_framing_enabled", True)):
+            return ""
+        prof = self._profile if isinstance(self._profile, dict) else {}
+        iss = prof.get("identity_spec") if isinstance(prof.get("identity_spec"), dict) else {}
+        l0 = iss.get("l0") if isinstance(iss.get("l0"), dict) else {}
+        be = prof.get("behavioral_economics") or l0.get("behavioral_economics")
+        return render_behavioral_framing_block(be, language="en") if be else ""
+
     async def _decide_contribution(
         self, round_num: int, all_agent_names: list
     ) -> tuple[int, str]:
@@ -210,8 +221,14 @@ This agent participates in a multi-round Public Goods Game. Each round, players 
         history_str = self._build_history_string(all_agent_names)
 
         personality = str(self._profile.get("personality", "unspecified"))
+        framing = self._behavioral_framing_block()
+        persona_line = (
+            f"You are {self.name}; {framing}"
+            if framing
+            else f"You are {self.name}; personality: {personality}."
+        )
         prompt = (
-            f"You are {self.name}; personality: {personality}.\n"
+            f"{persona_line}\n"
             f"Public Goods Game, round {round_num}/{self.num_rounds}: "
             f"{self.num_agents} players each receive {self.initial_endowment} coins. "
             f"Contributions are multiplied by {self.public_pool_multiplier} and "
@@ -360,10 +377,16 @@ This agent participates in a multi-round Public Goods Game. Each round, players 
         total_contribution = self.num_agents * self.initial_endowment
         public_gain = total_contribution * self.public_pool_multiplier
         per_player_gain = public_gain / self.num_agents
+        framing = self._behavioral_framing_block()
+        goal_line = (
+            f"Weigh fairness, group reciprocity, and personal payoff naturally as this person.\n{framing}"
+            if framing
+            else "Your goal is to maximize your personal cumulative coins."
+        )
 
         return (
             f"You are {self._name}, a participant in a {self.num_rounds}-round Public Goods Game.\n"
-            f"Your goal is to maximize your personal cumulative coins.\n"
+            f"{goal_line}\n"
             f"Rules: Each round, you receive {self.initial_endowment} coins.\n"
             f"- You can contribute 0 to {self.initial_endowment} coins to a public fund.\n"
             f"- The total public fund is multiplied by {self.public_pool_multiplier} and equally shared among all players.\n"

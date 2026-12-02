@@ -152,9 +152,15 @@ class HumanStateEnv(EnvBase):
         events_log_path: str | None = None,
         run_dir: str | None = None,
         run_seed: int = 42,
+        work_friction_stress_scale: float = 1.0,
+        emotional_contagion_scale: float = 1.0,
+        recovery_rate_scale: float = 1.0,
         **_: Any,
     ) -> None:
         super().__init__()
+        self._work_friction_stress_scale = max(0.0, min(2.5, float(work_friction_stress_scale if work_friction_stress_scale is not None else 1.0)))
+        self._emotional_contagion_scale = max(0.0, min(2.5, float(emotional_contagion_scale if emotional_contagion_scale is not None else 1.0)))
+        self._recovery_rate_scale = max(0.2, min(2.5, float(recovery_rate_scale if recovery_rate_scale is not None else 1.0)))
         self._personas: dict[int, dict[str, Any]] = {
             int(p["agent_id"]): dict(p)
             for p in (personas or [])
@@ -180,6 +186,9 @@ class HumanStateEnv(EnvBase):
         self._step_idx = 0
 
         self._states: dict[int, dict[str, Any]] = {}
+        self._last_friction_step: dict[int, int] = {}
+        self._last_contagion_step: dict[int, int] = {}
+        self._stress_history: dict[int, list[dict[str, Any]]] = {}
         for aid in sorted(self._personas):
             self._states[aid] = self._initial_agent_state(aid)
 
@@ -266,6 +275,7 @@ class HumanStateEnv(EnvBase):
                 fatigue=float(st["fatigue"]),
                 life_state=ls,
             ),
+            "stress_history": list(self._stress_history.get(aid) or []),
             "rendered_text": format_human_state_prompt(aid, st, age=age),
         }
         atomic_write_text(
@@ -489,17 +499,17 @@ class HumanStateEnv(EnvBase):
                 is_sleeping = t.hour >= 22 or t.hour < 6
 
             if ls == "HOSPITALIZED":
-                st["health"] = _clamp01(float(st["health"]) + 0.14 * step_scale)
-                st["energy"] = _clamp01(float(st["energy"]) + 0.12 * step_scale)
-                st["fatigue"] = _clamp01(float(st["fatigue"]) - 0.15 * step_scale)
-                st["stress"] = _clamp01(float(st["stress"]) - 0.06 * step_scale)
+                st["health"] = _clamp01(float(st["health"]) + 0.14 * self._recovery_rate_scale * step_scale)
+                st["energy"] = _clamp01(float(st["energy"]) + 0.12 * self._recovery_rate_scale * step_scale)
+                st["fatigue"] = _clamp01(float(st["fatigue"]) - 0.15 * self._recovery_rate_scale * step_scale)
+                st["stress"] = _clamp01(float(st["stress"]) - 0.06 * self._recovery_rate_scale * step_scale)
                 st["hunger"] = _clamp01(float(st["hunger"]) + 0.03 * step_scale)
             elif is_sleeping:
-                st["energy"] = _clamp01(float(st["energy"]) + 0.14 * step_scale)
-                st["fatigue"] = _clamp01(float(st["fatigue"]) - 0.16 * step_scale)
+                st["energy"] = _clamp01(float(st["energy"]) + 0.14 * self._recovery_rate_scale * step_scale)
+                st["fatigue"] = _clamp01(float(st["fatigue"]) - 0.16 * self._recovery_rate_scale * step_scale)
                 st["hunger"] = _clamp01(float(st["hunger"]) + 0.04 * step_scale)
                 st["stress"] = _clamp01(
-                    float(st["stress"]) - 0.08 * (1.15 - 0.45 * neuro) * step_scale
+                    float(st["stress"]) - 0.08 * self._recovery_rate_scale * (1.15 - 0.45 * neuro) * step_scale
                 )
                 st["health"] = _clamp01(float(st["health"]) + 0.015 * step_scale)
             else:
@@ -516,7 +526,7 @@ class HumanStateEnv(EnvBase):
                     + 0.035 * max(0.0, float(st["fatigue"]) - 0.25)
                     + 0.025 * max(0.0, float(st["hunger"]) - 0.55)
                 ) * step_scale
-                recovery = 0.018 * (1.15 - 0.55 * neuro) * step_scale
+                recovery = 0.018 * self._recovery_rate_scale * (1.15 - 0.55 * neuro) * step_scale
                 jitter = rng.gauss(0.0, 0.008)
                 st["stress"] = _clamp01(float(st["stress"]) + pressure - recovery + jitter)
 
@@ -531,6 +541,145 @@ class HumanStateEnv(EnvBase):
                 + 0.2 * (1.0 - float(st["stress"]))
             )
             st["mood"] = _clamp01(float(st["mood"]) * 0.7 + target_mood * 0.3)
+
+            # Reactive HumanState from real UX/CSKH/social friction in the previous step (Wave H1)
+            if rdir is not None and ls != "HOSPITALIZED":
+                fb_path = rdir / "agents" / f"agent_{aid:04d}" / "state" / "step_friction_feedback.json"
+                if fb_path.is_file():
+                    try:
+                        fb_data = json.loads(fb_path.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        fb_data = None
+                    if isinstance(fb_data, dict):
+                        try:
+                            fb_step = int(fb_data.get("step_count") or 0)
+                        except (TypeError, ValueError):
+                            fb_step = 0
+                        if fb_step > self._last_friction_step.get(aid, 0):
+                            self._last_friction_step[aid] = fb_step
+                            web_err = max(0, int(fb_data.get("web_error_count") or 0))
+                            perm_den = max(0, int(fb_data.get("permission_denied_count") or 0))
+                            unhelp_sup = max(0, int(fb_data.get("unhelpful_support_count") or 0))
+                            resolved = max(0, int(fb_data.get("task_resolved_count") or 0))
+                            soc_conf = max(0, int(fb_data.get("social_conflict_count") or 0))
+                            pers_blocker = max(0, int(fb_data.get("persistent_blocker_count") or 0))
+
+                            neg_load = (
+                                web_err * 0.11
+                                + perm_den * 0.08
+                                + unhelp_sup * 0.10
+                                + soc_conf * 0.09
+                                + pers_blocker * 0.09
+                            ) * self._work_friction_stress_scale
+                            effective_resolved = 0 if (pers_blocker > 0 and web_err == 0 and resolved <= 0) else resolved
+                            pos_relief = min(0.18, effective_resolved * 0.05) * self._recovery_rate_scale
+                            stress_delta = (
+                                min(0.32, neg_load * (0.75 + 0.60 * neuro))
+                                - pos_relief * (1.10 - 0.30 * neuro)
+                            )
+                            fatigue_delta = min(0.18, (web_err + unhelp_sup) * 0.045)
+                            mood_delta = -min(0.25, neg_load * 0.75) + min(0.14, pos_relief * 0.90)
+
+                            if neg_load > 0 or pos_relief > 0:
+                                st["stress"] = _clamp01(float(st["stress"]) + stress_delta)
+                                st["fatigue"] = _clamp01(float(st["fatigue"]) + fatigue_delta)
+                                st["mood"] = _clamp01(float(st["mood"]) + mood_delta)
+                                reason_parts: list[str] = []
+                                if web_err:
+                                    reason_parts.append(f"{web_err} lỗi thao tác Web")
+                                if perm_den:
+                                    reason_parts.append(f"{perm_den} lỗi thiếu quyền")
+                                if unhelp_sup:
+                                    reason_parts.append(f"{unhelp_sup} lần CSKH chưa giải quyết")
+                                if soc_conf:
+                                    reason_parts.append("căng thẳng/từ chối công việc")
+                                if pers_blocker and not (web_err or perm_den):
+                                    reason_parts.append("vẫn bị chặn thao tác phần mềm chưa gỡ được")
+                                if effective_resolved and not reason_parts:
+                                    reason_parts.append(f"hoàn thành {effective_resolved} đầu việc suôn sẻ")
+                                reason_txt = ", ".join(reason_parts)
+                                st["last_friction_reason"] = reason_txt
+                                if abs(stress_delta) >= 0.03 or neg_load > 0:
+                                    self._emit_human_event(
+                                        aid=aid,
+                                        action="work_friction_impact",
+                                        summary=(
+                                            f"Phản ứng tâm sinh lý ({reason_txt}): "
+                                            f"stress {'+' if stress_delta >= 0 else ''}{stress_delta:.2f}, "
+                                            f"mood {'+' if mood_delta >= 0 else ''}{mood_delta:.2f}"
+                                        ),
+                                        details={
+                                            "feedback_step": fb_step,
+                                            "web_error_count": web_err,
+                                            "permission_denied_count": perm_den,
+                                            "unhelpful_support_count": unhelp_sup,
+                                            "task_resolved_count": resolved,
+                                            "social_conflict_count": soc_conf,
+                                            "stress_delta": round(stress_delta, 4),
+                                            "fatigue_delta": round(fatigue_delta, 4),
+                                            "mood_delta": round(mood_delta, 4),
+                                            "stress_after": float(st["stress"]),
+                                            "mood_after": float(st["mood"]),
+                                        },
+                                    )
+
+                # Emotional contagion feedback from SocialFabricEnv (Wave H2)
+                cg_path = rdir / "agents" / f"agent_{aid:04d}" / "state" / "social_contagion_feedback.json"
+                if cg_path.is_file():
+                    try:
+                        cg_data = json.loads(cg_path.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        cg_data = None
+                    if isinstance(cg_data, dict):
+                        try:
+                            cg_step = int(cg_data.get("step_count") or 0)
+                        except (TypeError, ValueError):
+                            cg_step = 0
+                        if cg_step > self._last_contagion_step.get(aid, 0):
+                            self._last_contagion_step[aid] = cg_step
+                            raw_sd = float(cg_data.get("stress_delta") or 0.0) * self._emotional_contagion_scale
+                            raw_md = float(cg_data.get("mood_delta") or 0.0) * self._emotional_contagion_scale
+                            scale_s = (0.75 + 0.65 * neuro) if raw_sd >= 0 else (1.05 - 0.25 * neuro)
+                            eff_sd = max(-0.20, min(0.28, raw_sd * scale_s))
+                            eff_md = max(-0.22, min(0.22, raw_md * (0.85 + 0.35 * neuro if raw_md < 0 else 1.0)))
+                            if abs(eff_sd) >= 0.005 or abs(eff_md) >= 0.005:
+                                st["stress"] = _clamp01(float(st["stress"]) + eff_sd)
+                                st["mood"] = _clamp01(float(st["mood"]) + eff_md)
+                                reasons_list = [str(r) for r in (cg_data.get("reasons") or []) if str(r).strip()]
+                                reason_cg = ", ".join(reasons_list[:2]) or "lây lan cảm xúc xã hội"
+                                if abs(eff_sd) >= 0.025:
+                                    st["last_friction_reason"] = reason_cg
+                                self._emit_human_event(
+                                    aid=aid,
+                                    action="emotional_contagion_impact",
+                                    summary=(
+                                        f"Lây lan cảm xúc ({reason_cg}): "
+                                        f"stress {'+' if eff_sd >= 0 else ''}{eff_sd:.2f}, "
+                                        f"mood {'+' if eff_md >= 0 else ''}{eff_md:.2f}"
+                                    ),
+                                    details={
+                                        "contagion_step": cg_step,
+                                        "stress_delta": round(eff_sd, 4),
+                                        "mood_delta": round(eff_md, 4),
+                                        "reasons": reasons_list,
+                                        "sources": list(cg_data.get("sources") or []),
+                                        "stress_after": float(st["stress"]),
+                                        "mood_after": float(st["mood"]),
+                                    },
+                                )
+
+            hist = self._stress_history.setdefault(aid, [])
+            hist.append(
+                {
+                    "step": int(self._step_idx),
+                    "sim_time": t.isoformat() if isinstance(t, datetime) else str(t),
+                    "stress": round(float(st["stress"]), 3),
+                    "mood": round(float(st["mood"]), 3),
+                    "reason": str(st.get("last_friction_reason") or "")[:120],
+                }
+            )
+            if len(hist) > 16:
+                self._stress_history[aid] = hist[-16:]
 
             self._recompute_life_state(aid, st, reason_hint=hazard_reason)
             final_ls = normalize_life_state(st["life_state"])
@@ -660,7 +809,13 @@ class HumanStateEnv(EnvBase):
         payload = {
             "step_idx": int(self._step_idx),
             "run_seed": int(self._run_seed),
+            "work_friction_stress_scale": float(self._work_friction_stress_scale),
+            "emotional_contagion_scale": float(self._emotional_contagion_scale),
+            "recovery_rate_scale": float(self._recovery_rate_scale),
             "states": {str(k): dict(v) for k, v in self._states.items()},
+            "last_friction_step": {str(k): int(v) for k, v in self._last_friction_step.items()},
+            "last_contagion_step": {str(k): int(v) for k, v in self._last_contagion_step.items()},
+            "stress_history": {str(k): list(v) for k, v in self._stress_history.items()},
         }
         atomic_write_text(
             self._workspace_root / _STATE_REL,
@@ -677,6 +832,12 @@ class HumanStateEnv(EnvBase):
         self._step_idx = int(data.get("step_idx") or 0)
         if data.get("run_seed") is not None:
             self._run_seed = int(data["run_seed"])
+        if data.get("work_friction_stress_scale") is not None:
+            self._work_friction_stress_scale = float(data["work_friction_stress_scale"])
+        if data.get("emotional_contagion_scale") is not None:
+            self._emotional_contagion_scale = float(data["emotional_contagion_scale"])
+        if data.get("recovery_rate_scale") is not None:
+            self._recovery_rate_scale = float(data["recovery_rate_scale"])
         raw_states = data.get("states") or {}
         for k, v in raw_states.items():
             if not isinstance(v, dict):
@@ -686,5 +847,16 @@ class HumanStateEnv(EnvBase):
             base.update(v)
             base["life_state"] = normalize_life_state(base.get("life_state"))
             self._states[aid] = base
+        raw_last_fb = data.get("last_friction_step") or {}
+        if isinstance(raw_last_fb, dict):
+            self._last_friction_step = {int(k): int(v) for k, v in raw_last_fb.items()}
+        raw_last_cg = data.get("last_contagion_step") or {}
+        if isinstance(raw_last_cg, dict):
+            self._last_contagion_step = {int(k): int(v) for k, v in raw_last_cg.items()}
+        raw_hist = data.get("stress_history") or {}
+        if isinstance(raw_hist, dict):
+            self._stress_history = {
+                int(k): list(v)[-16:] for k, v in raw_hist.items() if isinstance(v, list)
+            }
         self._sync_all_agent_state_files(force_create_dir=False)
         return True

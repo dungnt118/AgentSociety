@@ -346,8 +346,19 @@ class HierarchicalReflectionEngine:
                     break
             if answer:
                 break
+        if not answer and isinstance(parsed, dict):
+            # Tránh chép nguyên khối JSON thô như {"status": "success", "observe_web_app": ...}
+            for sub_key in ("observe_web_app", "login_web_app", "navigate_web_path", "click_web_text"):
+                sub = parsed.get(sub_key)
+                if isinstance(sub, dict) and sub.get("screen_digest"):
+                    answer = f"Trạng thái màn hình {sub_key}: {str(sub['screen_digest'])[:220]}"
+                    break
         if not answer:
-            answer = " ".join(str(obs_text or "").strip().split())
+            raw_clean = " ".join(str(obs_text or "").strip().split())
+            if raw_clean.startswith("{") and len(raw_clean) > 40:
+                answer = "Đã nhận phản hồi có cấu trúc từ kênh hỗ trợ."
+            else:
+                answer = raw_clean
         routes = _extract_web_routes(obs_text, parsed)
         route_hint = f" Đường dẫn liên quan: {', '.join(routes[:3])}." if routes else ""
         clean_ans = " ".join(answer.split())[:480]
@@ -430,6 +441,7 @@ class HierarchicalReflectionEngine:
         step_count: int,
         sim_time: str,
         ok: bool,
+        lesson_id: str | None = None,
     ) -> None:
         emap = PersonalEpistemicMap.load(self.root)
         if emap is None:
@@ -446,14 +458,42 @@ class HierarchicalReflectionEngine:
                 step_count=step_count,
                 sim_time=sim_time,
                 summary_vi=lesson_text[:240],
+                lesson_id=lesson_id,
             )
             if ev:
                 changed = True
         low_lesson = lesson_text.lower()
+        lesson_tokens = set(_tokenize_vi(lesson_text))
+        if not routes and lesson_tokens:
+            for r_key, r_entry in list(emap.web_routes.items()):
+                if r_entry.status == "unknown":
+                    r_tokens = {t for t in _tokenize_vi(r_entry.label) if len(t) >= 2}
+                    overlap = r_tokens & lesson_tokens
+                    if len(overlap) >= 2 or (len(r_tokens) >= 2 and len(overlap) / len(r_tokens) >= 0.5):
+                        ev = emap._upsert_entry(
+                            emap.web_routes,
+                            "web_route",
+                            key=r_key,
+                            label=r_entry.label,
+                            status="learned",
+                            confidence=0.72,
+                            source=source,
+                            step_count=step_count,
+                            sim_time=sim_time,
+                            summary_vi=lesson_text[:240],
+                            lesson_id=lesson_id,
+                        )
+                        if ev:
+                            changed = True
         for p_key, p_entry in list(emap.procedures.items()):
             if p_entry.status == "unknown":
                 tokens = [t for t in re.split(r"[\s_/-]+", p_entry.label.lower()) if len(t) >= 3]
-                if tokens and any(tok in low_lesson for tok in tokens):
+                p_vi_tokens = {t for t in _tokenize_vi(p_entry.label) if len(t) >= 2}
+                vi_overlap = p_vi_tokens & lesson_tokens
+                matched = (tokens and any(tok in low_lesson for tok in tokens)) or (
+                    len(vi_overlap) >= 2
+                )
+                if matched:
                     ev = emap._upsert_entry(
                         emap.procedures,
                         "procedure",
@@ -465,6 +505,7 @@ class HierarchicalReflectionEngine:
                         step_count=step_count,
                         sim_time=sim_time,
                         summary_vi=lesson_text[:240],
+                        lesson_id=lesson_id,
                     )
                     if ev:
                         changed = True
@@ -578,6 +619,7 @@ class HierarchicalReflectionEngine:
                     step_count=step_index,
                     sim_time=sim_time,
                     ok=True,
+                    lesson_id=node.id if node is not None else None,
                 )
 
             is_support_call = fam == "external_channel" or any(
@@ -647,6 +689,7 @@ class HierarchicalReflectionEngine:
                     step_count=step_index,
                     sim_time=sim_time,
                     ok=True,
+                    lesson_id=node.id if node is not None else None,
                 )
 
             elif is_web_call:
@@ -696,6 +739,7 @@ class HierarchicalReflectionEngine:
                         step_count=step_index,
                         sim_time=sim_time,
                         ok=True,
+                        lesson_id=nav_node.id if nav_node is not None else None,
                     )
                 if is_err:
                     if is_text_not_found:
@@ -738,6 +782,7 @@ class HierarchicalReflectionEngine:
                         step_count=step_index,
                         sim_time=sim_time,
                         ok=not is_err,
+                        lesson_id=err_node.id if err_node is not None else None,
                     )
 
         # Kiểm tra thêm phản hồi CSKH bất đồng bộ đến qua observe_atlas_support hoặc observe_urban_inbox
@@ -770,6 +815,7 @@ class HierarchicalReflectionEngine:
                     step_count=step_index,
                     sim_time=sim_time,
                     ok=True,
+                    lesson_id=node.id if node is not None else None,
                 )
             inbox = parsed.get("observe_urban_inbox")
             if not isinstance(inbox, dict):
@@ -812,6 +858,7 @@ class HierarchicalReflectionEngine:
                     step_count=step_index,
                     sim_time=sim_time,
                     ok=True,
+                    lesson_id=node.id if node is not None else None,
                 )
 
         # Bắt thêm các app_route thực tế được ghi lại trong new_episodes nếu bước có thao tác công cụ hoặc chứa URL web đầy đủ
@@ -854,6 +901,7 @@ class HierarchicalReflectionEngine:
                     step_count=step_index,
                     sim_time=sim_time,
                     ok=True,
+                    lesson_id=node.id if node is not None else None,
                 )
 
         return created
@@ -916,6 +964,14 @@ class HierarchicalReflectionEngine:
                 created.append(node)
         return created
 
+    @staticmethod
+    def _strip_duplicate_focal_prefix(text: str) -> str:
+        prefix = "Tổng hợp kinh nghiệm vận hành từ các bài học trước:"
+        s = " ".join(str(text or "").split())
+        while s.startswith(prefix):
+            s = s[len(prefix) :].strip()
+        return s
+
     def _deterministic_focal_fallback(
         self,
         *,
@@ -926,12 +982,11 @@ class HierarchicalReflectionEngine:
         depth1_active = [rn for rn in active_reflections if rn.depth >= 1]
         if len(depth1_active) >= 2:
             top_two = depth1_active[-2:]
+            t0 = self._strip_duplicate_focal_prefix(top_two[0].text)[:120]
+            t1 = self._strip_duplicate_focal_prefix(top_two[1].text)[:120]
             out.append(
                 {
-                    "text": (
-                        f"Tổng hợp kinh nghiệm vận hành từ các bài học trước: "
-                        f"{top_two[0].text[:120]} Kết hợp cùng: {top_two[1].text[:120]}"
-                    ),
+                    "text": f"Tổng hợp kinh nghiệm vận hành từ các bài học trước: {t0} Kết hợp cùng: {t1}",
                     "importance": 0.86,
                     "evidence_refs": [top_two[0].id, top_two[1].id],
                     "target_entity": top_two[-1].target_entity or "topic:tong_hop",
@@ -1057,6 +1112,34 @@ class HierarchicalReflectionEngine:
                 created.append(node)
         return created
 
+    def _append_shift_notes(self, created_nodes: list[ReflectionNode]) -> None:
+        """Ghi nhận ngắn gọn các bài học vận hành/CSKH mới tạo vào `notes/shift_notes.md`."""
+        worthy = [
+            rn
+            for rn in created_nodes
+            if rn.kind in {"post_tool_lesson", "focal_insight"} and str(rn.text or "").strip()
+        ]
+        if not worthy:
+            return
+        notes_path = self.root / "notes" / "shift_notes.md"
+        notes_path.parent.mkdir(parents=True, exist_ok=True)
+        existing = notes_path.read_text(encoding="utf-8", errors="replace") if notes_path.is_file() else ""
+        if not existing.strip():
+            existing = "# Sổ tay Tự học & Kinh nghiệm Trong ca\n\n"
+        existing_lines = {ln.strip() for ln in existing.splitlines() if ln.strip()}
+        new_lines: list[str] = []
+        for rn in worthy:
+            clean = self._strip_duplicate_focal_prefix(rn.text)[:260]
+            if not clean or clean.startswith("{"):
+                continue
+            bullet = f"- [Bước #{rn.step_index} · {rn.target_entity}] {clean}"
+            if bullet not in existing_lines and clean[:80] not in existing:
+                new_lines.append(bullet)
+                existing_lines.add(bullet)
+        if new_lines:
+            updated = existing.rstrip() + "\n" + "\n".join(new_lines) + "\n"
+            atomic_write_text(notes_path, updated)
+
     def project_reflections_to_memory_md(self) -> None:
         """Chiếu tối đa 5 bài học/đúc kết quan trọng nhất vào ``MEMORY.md`` trong giới hạn ký tự."""
         memory_md_path = self.root / "MEMORY.md"
@@ -1076,12 +1159,17 @@ class HierarchicalReflectionEngine:
         section_header = "## Key Lessons And Reflections"
         lines = [section_header]
         for rn in top_refs:
+            clean_txt = self._strip_duplicate_focal_prefix(rn.text)
+            if not clean_txt or clean_txt.startswith("{"):
+                continue
             steps_label = (
                 f" [bước #{','.join(str(s) for s in rn.evidence_steps[:3])}]"
                 if rn.evidence_steps
                 else ""
             )
-            lines.append(f"- [Tầng {rn.depth}{steps_label}] {rn.text}")
+            lines.append(f"- [Tầng {rn.depth}{steps_label}] {clean_txt[:260]}")
+        if len(lines) == 1:
+            return
         new_block = "\n".join(lines).strip()
 
         raw_md = memory_md_path.read_text(encoding="utf-8")
@@ -1186,4 +1274,5 @@ class HierarchicalReflectionEngine:
 
         if created:
             self.project_reflections_to_memory_md()
+            self._append_shift_notes(created)
         return created

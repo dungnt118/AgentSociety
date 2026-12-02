@@ -981,11 +981,11 @@ class LLMClient:
         replay_req_hash = ""
         if replay_mode in {"record", "replay_strict"} and tape_path:
             from agentsociety2.backend.services.urban_sim.reproducibility import (
-                LLMReplayTape,
                 compute_llm_request_hash,
+                get_shared_replay_tape,
             )
 
-            replay_tape = LLMReplayTape(
+            replay_tape = get_shared_replay_tape(
                 tape_path,
                 run_dir=os.getenv("AGENTSOCIETY_RUN_DIR", "").strip() or None,
             )

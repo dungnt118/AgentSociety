@@ -496,6 +496,12 @@ def build_run_scientific_audit(
 ) -> dict[str, Any]:
     """Chạy & cache bộ kiểm toán Gate G3/G4 (8 dạng méo mó + Say–Do Gap + Dual-Model/Whisper) cho 1 phiên chạy."""
     run_dir = Path(run_dir)
+    v3_manifest = _read_json_dict(run_dir / "init" / "v3_manifest.json")
+    manifest_humanity = (
+        v3_manifest.get("humanity_mechanics_config")
+        if isinstance(v3_manifest.get("humanity_mechanics_config"), dict)
+        else None
+    )
     cache_path = run_dir / "scientific_audit_g3.json"
     if cache_path.is_file() and not force_refresh:
         cached = _read_json_dict(cache_path)
@@ -505,6 +511,8 @@ def build_run_scientific_audit(
             and isinstance(cached.get("say_do_gap"), dict)
             and isinstance(cached.get("dual_model_routing"), dict)
         ):
+            if "humanity_mechanics_config" not in cached and manifest_humanity is not None:
+                cached["humanity_mechanics_config"] = manifest_humanity
             return cached
 
     rid = run.id if run is not None else run_dir.name
@@ -517,6 +525,7 @@ def build_run_scientific_audit(
         "run_id": rid,
         "calibration_label": CALIBRATION_UNVERIFIED,
         "calibration_disclaimer": CALIBRATION_DISCLAIMER,
+        "humanity_mechanics_config": manifest_humanity,
         "distortion_audit": dist.model_dump(mode="json"),
         "say_do_gap": say_do.model_dump(mode="json"),
         "dual_model_routing": dual_model_routing,

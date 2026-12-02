@@ -69,12 +69,17 @@ import {
     ZoneType,
 } from "../../../services/urbanSimApi";
 import {
+    computeCommArcPulsePhase,
+    computeCommArcScreenMetrics,
+    prioritizeCommArcs,
+    resolveCommArcPalette,
+} from "../utils/commArcVisuals";
+import {
     CanvasSpeechBubble,
     CanvasThoughtBubble,
     clampPct,
-    computeRadialClusterPositions,
+    computeLivePositionedAgents,
     formatShortAgentName,
-    interpolatePolylineAtFraction,
     PositionedAgent,
     ReplayCommArc,
     ReplayEventBadge,
@@ -82,8 +87,6 @@ import {
 } from "../utils/playbackEngine";
 import {
     compileUrbanWorldScene,
-    type CompiledUrbanWorldScene,
-    resolveZoneAwareAgentPositions,
     routePolylineThroughCorridors,
     sanitizeStageBubbleText,
 } from "../utils/urbanWorldScene";
@@ -166,6 +169,13 @@ interface DigitalUrbanMapCanvasProps {
     onEditZoneDetails?: (zone: ZoneTopologyCard) => void;
     onAssignZonePersonas?: (zone: ZoneTopologyCard) => void;
     onDeleteZone?: (zone: ZoneTopologyCard) => void;
+    externalSelectedZoneId?: string | null;
+    onSelectZoneChange?: (zoneId: string | null) => void;
+    onOpenZoneStampStudio?: (zoneId: string) => void;
+    onLiveDraftChange?: (draft: {
+        polygons: Record<string, PolygonPoint[]>;
+        checkpoints: Record<string, [number, number]>;
+    }) => void;
 }
 
 type ResizeCorner = "nw" | "ne" | "se" | "sw";
@@ -264,6 +274,19 @@ function toZoneTopologyCard(z: UrbanSimZone | ZoneTopologyCard): ZoneTopologyCar
         center_x_pct: z.center_x_pct ?? null,
         center_y_pct: z.center_y_pct ?? null,
         fill_color: z.fill_color ?? null,
+        stamp_image_url: z.stamp_image_url ?? null,
+        stamp_angle_urls: z.stamp_angle_urls ?? null,
+        stamp_scale: z.stamp_scale,
+        stamp_anchor_x: z.stamp_anchor_x,
+        stamp_anchor_y: z.stamp_anchor_y,
+        stamp_source: z.stamp_source ?? null,
+        stamp_model: z.stamp_model ?? null,
+        stamp_version: z.stamp_version,
+        model_3d_spec: z.model_3d_spec ?? null,
+        model_3d_glb_url: z.model_3d_glb_url ?? null,
+        model_3d_source: z.model_3d_source ?? null,
+        model_3d_model: z.model_3d_model ?? null,
+        model_3d_version: z.model_3d_version,
         persona_count: z.persona_count,
         agents_here: [],
         open_incidents: [],
@@ -344,84 +367,6 @@ const CornerResizeHandlesOverlay: React.FC<{
     );
 };
 
-function interpolateAgentAlongPolyline(
-    segment: NonNullable<AgentStatusRow["active_segment"]>,
-    visualSimEpochMs?: number | null,
-    aspectRatio = 1.6
-): { x: number; y: number; inTransit: boolean } | null {
-    const poly = segment.polyline;
-    if (!Array.isArray(poly) || poly.length < 2) return null;
-    const departMs = segment.depart_sim ? Date.parse(segment.depart_sim) : NaN;
-    const arriveMs = segment.arrive_sim ? Date.parse(segment.arrive_sim) : NaN;
-    let frac = 1;
-    let inTransit = Boolean(segment.in_transit);
-    if (
-        typeof visualSimEpochMs === "number" &&
-        Number.isFinite(visualSimEpochMs) &&
-        Number.isFinite(departMs) &&
-        Number.isFinite(arriveMs) &&
-        arriveMs > departMs
-    ) {
-        frac = Math.max(0, Math.min(1, (visualSimEpochMs - departMs) / (arriveMs - departMs)));
-        inTransit = frac > 0 && frac < 0.995;
-    } else if (inTransit) {
-        frac = 0.5;
-    }
-
-    const pt = interpolatePolylineAtFraction(poly, frac, aspectRatio);
-    return { x: pt.x, y: pt.y, inTransit: frac >= 1 ? false : inTransit };
-}
-
-function computeRadialAgentPositions(
-    agents: AgentStatusRow[],
-    zoneCenterMap: Map<string, [number, number]>,
-    isMobile = false,
-    visualSimEpochMs?: number | null,
-    aspectRatio = 1.6,
-    worldScene?: CompiledUrbanWorldScene | null,
-    commPartnerMap?: Map<number, number>
-): PositionedAgent[] {
-    const headingMap = new Map<number, { facingLeft: boolean; headingDeg: number }>();
-    const bases = agents.map((ag) => {
-        const zc = zoneCenterMap.get(ag.current_zone) || [50, 50];
-        let bx = typeof ag.current_x_pct === "number" ? ag.current_x_pct : zc[0];
-        let by = typeof ag.current_y_pct === "number" ? ag.current_y_pct : zc[1];
-        let inTransit = false;
-        let nextAg = ag;
-        if (ag.active_segment) {
-            const routedPoly = worldScene
-                ? routePolylineThroughCorridors(ag.active_segment.polyline, worldScene)
-                : ag.active_segment.polyline;
-            const routedSeg = { ...ag.active_segment, polyline: routedPoly };
-            nextAg = { ...ag, active_segment: routedSeg };
-            const interp = interpolateAgentAlongPolyline(routedSeg, visualSimEpochMs, aspectRatio);
-            if (interp) {
-                bx = interp.x;
-                by = interp.y;
-                inTransit = interp.inTransit;
-                if (Array.isArray(routedPoly) && routedPoly.length >= 2) {
-                    const lastPt = routedPoly[routedPoly.length - 1];
-                    const dx = Number(lastPt[0]) - bx;
-                    const dy = Number(lastPt[1]) - by;
-                    if (Math.hypot(dx, dy) > 0.05) {
-                        headingMap.set(ag.agent_id, {
-                            facingLeft: dx < -0.05,
-                            headingDeg: Math.round((Math.atan2(dy, dx) * 180) / Math.PI),
-                        });
-                    }
-                }
-            }
-        }
-        return { agent: nextAg, baseX: bx, baseY: by, inTransit };
-    });
-
-    const radial = computeRadialClusterPositions(bases, isMobile).map((p) => {
-        const hd = headingMap.get(p.agent.agent_id);
-        return hd ? { ...p, facingLeft: hd.facingLeft, headingDeg: hd.headingDeg } : p;
-    });
-    return resolveZoneAwareAgentPositions(radial, worldScene, isMobile, commPartnerMap);
-}
-
 const MOVEMENT_BADGE_META: Record<string, { label: string; color: string }> = {
     patrolling: { label: "Tuần tra", color: "#fa8c16" },
     working: { label: "Làm việc", color: "#1677ff" },
@@ -476,6 +421,10 @@ export const DigitalUrbanMapCanvas: React.FC<DigitalUrbanMapCanvasProps> = ({
     onEditZoneDetails,
     onAssignZonePersonas,
     onDeleteZone,
+    externalSelectedZoneId,
+    onSelectZoneChange,
+    onOpenZoneStampStudio,
+    onLiveDraftChange,
 }) => {
     const screens = Grid.useBreakpoint();
     const isMobile = screens.md === false;
@@ -499,9 +448,24 @@ export const DigitalUrbanMapCanvas: React.FC<DigitalUrbanMapCanvasProps> = ({
     const [zoom, setZoom] = useState<number>(1);
     const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
     const [editTool, setEditTool] = useState<EditTool>("select");
-    const [selectedZoneId, setSelectedZoneId] = useState<string | null>(null);
+    const [internalSelectedZoneId, setInternalSelectedZoneId] = useState<string | null>(null);
+    const selectedZoneId =
+        externalSelectedZoneId !== undefined ? externalSelectedZoneId : internalSelectedZoneId;
+    const setSelectedZoneId = useCallback(
+        (next: string | null) => {
+            if (externalSelectedZoneId === undefined) {
+                setInternalSelectedZoneId(next);
+            }
+            onSelectZoneChange?.(next);
+        },
+        [externalSelectedZoneId, onSelectZoneChange]
+    );
     const [selectedCpId, setSelectedCpId] = useState<string | null>(null);
     const [failedImageUrl, setFailedImageUrl] = useState<string | null>(null);
+
+    useEffect(() => {
+        onLiveDraftChange?.({ polygons: draftPolygons, checkpoints: draftCpCoords });
+    }, [draftPolygons, draftCpCoords, onLiveDraftChange]);
 
     // Polygon drawing state
     const [drawingPts, setDrawingPts] = useState<PolygonPoint[]>([]);
@@ -552,6 +516,22 @@ export const DigitalUrbanMapCanvas: React.FC<DigitalUrbanMapCanvasProps> = ({
     const [liveMobileCp, setLiveMobileCp] = useState<UrbanSimCheckpoint | null>(null);
     const [liveMobileZone, setLiveMobileZone] = useState<ZoneTopologyCard | null>(null);
     const [liveDesktopCpId, setLiveDesktopCpId] = useState<string | null>(null);
+    const [commAnimSec, setCommAnimSec] = useState<number>(0);
+
+    useEffect(() => {
+        if (mode !== "live" || !showCommArcs || replayCommArcs.length === 0) return;
+        let rafId = 0;
+        let lastCommitMs = 0;
+        const tick = (now: number) => {
+            if (now - lastCommitMs >= 33) {
+                lastCommitMs = now;
+                setCommAnimSec(now / 1000);
+            }
+            rafId = window.requestAnimationFrame(tick);
+        };
+        rafId = window.requestAnimationFrame(tick);
+        return () => window.cancelAnimationFrame(rafId);
+    }, [mode, showCommArcs, replayCommArcs.length]);
 
     const localPolygons = useMemo(() => {
         const out: Record<string, PolygonPoint[]> = {};
@@ -1440,7 +1420,7 @@ export const DigitalUrbanMapCanvas: React.FC<DigitalUrbanMapCanvasProps> = ({
                 return true;
             });
         }
-        return computeRadialAgentPositions(
+        return computeLivePositionedAgents(
             filteredLiveAgents,
             zoneCenterMap,
             isMobile,
@@ -1586,6 +1566,12 @@ export const DigitalUrbanMapCanvas: React.FC<DigitalUrbanMapCanvasProps> = ({
         const clampedY = Math.max(-maxPanY, Math.min(maxPanY, rawPanY));
         return { zoom: fZoom, x: Math.round(clampedX * 10) / 10, y: Math.round(clampedY * 10) / 10 };
     }, [replayMode, followAgentId, boxSize.w, boxSize.h, positionedAgents]);
+
+    const effectiveZoom = Math.max(0.25, followTransform ? followTransform.zoom : zoom);
+    const svgBoxW = boxSize.w > 0 ? boxSize.w : 960;
+    const svgBoxH = boxSize.h > 0 ? boxSize.h : Math.round(960 / Math.max(0.5, aspectRatio));
+    const avgSvgBoxSpan = Math.hypot(svgBoxW, svgBoxH) / Math.SQRT2;
+    const commVbPerScreenPx = 100 / Math.max(120, avgSvgBoxSpan * effectiveZoom);
 
     const hasUnsavedLayout = dirtyZoneIds.size > 0 || dirtyCpIds.size > 0;
     const selectedZoneObj = zones.find((z) => z.id === selectedZoneId) || null;
@@ -2267,51 +2253,57 @@ export const DigitalUrbanMapCanvas: React.FC<DigitalUrbanMapCanvasProps> = ({
                                     );
                                 })}
 
-                            {/* Subtle Replay COMM / Incident Bezier Arcs (capped for Calm Stage) */}
+                            {/* Dashed Replay COMM / Incident Bezier Arcs (Screen-Space Clamped & Aspect-Corrected) */}
                             {mode === "live" &&
                                 showCommArcs &&
-                                [...replayCommArcs]
-                                    .sort((a, b) => {
-                                        const af = a.fromAgentId === effectiveSelectedAgentId || a.toAgentId === effectiveSelectedAgentId ? 0 : 1;
-                                        const bf = b.fromAgentId === effectiveSelectedAgentId || b.toAgentId === effectiveSelectedAgentId ? 0 : 1;
-                                        return af - bf || b.seq - a.seq;
-                                    })
-                                    .slice(0, 4)
-                                    .map((arc) => {
-                                        const mx = (arc.fromX + arc.toX) / 2;
-                                        const my = (arc.fromY + arc.toY) / 2;
-                                        const dx = arc.toX - arc.fromX;
-                                        const dy = arc.toY - arc.fromY;
-                                        const len = Math.max(0.5, Math.hypot(dx, dy));
-                                        const offset = Math.min(10, len * 0.2);
-                                        const cx = mx - (dy / len) * offset;
-                                        const cy = my + (dx / len) * offset;
-                                        const t = arc.progress;
-                                        const dotX = (1 - t) * (1 - t) * arc.fromX + 2 * (1 - t) * t * cx + t * t * arc.toX;
-                                        const dotY = (1 - t) * (1 - t) * arc.fromY + 2 * (1 - t) * t * cy + t * t * arc.toY;
-                                        const isRelated =
-                                            effectiveSelectedAgentId === arc.fromAgentId ||
-                                            effectiveSelectedAgentId === arc.toAgentId;
-                                        return (
-                                            <g key={`comm-arc-${arc.seq}`} style={{ pointerEvents: "none" }}>
-                                                <path
-                                                    d={`M ${arc.fromX} ${arc.fromY} Q ${cx} ${cy} ${arc.toX} ${arc.toY}`}
-                                                    fill="none"
-                                                    stroke={arc.color}
-                                                    strokeWidth={isRelated ? 0.58 : 0.36}
-                                                    strokeOpacity={isRelated ? 0.85 : 0.45}
-                                                />
-                                                <circle
-                                                    cx={dotX}
-                                                    cy={dotY}
-                                                    r={isRelated ? 0.85 : 0.65}
-                                                    fill={arc.color}
-                                                    stroke="#ffffff"
-                                                    strokeWidth={0.22}
-                                                />
-                                            </g>
-                                        );
-                                    })}
+                                prioritizeCommArcs(replayCommArcs, effectiveSelectedAgentId).map((arc) => {
+                                    const mx = (arc.fromX + arc.toX) / 2;
+                                    const my = (arc.fromY + arc.toY) / 2;
+                                    const dx = arc.toX - arc.fromX;
+                                    const dy = arc.toY - arc.fromY;
+                                    const len = Math.max(0.5, Math.hypot(dx, dy));
+                                    const offset = Math.min(10, len * 0.2);
+                                    const cx = mx - (dy / len) * offset;
+                                    const cy = my + (dx / len) * offset;
+                                    const isRelated =
+                                        effectiveSelectedAgentId === arc.fromAgentId ||
+                                        effectiveSelectedAgentId === arc.toAgentId;
+                                    const m = computeCommArcScreenMetrics(effectiveZoom, {
+                                        isHighlighted: isRelated,
+                                        timeSec: commAnimSec,
+                                    });
+                                    const palette = resolveCommArcPalette(arc.stream);
+                                    const t = computeCommArcPulsePhase(commAnimSec, arc.seq);
+                                    const dotX = (1 - t) * (1 - t) * arc.fromX + 2 * (1 - t) * t * cx + t * t * arc.toX;
+                                    const dotY = (1 - t) * (1 - t) * arc.fromY + 2 * (1 - t) * t * cy + t * t * arc.toY;
+                                    const rxVb = (m.beadRadiusPx * 100) / Math.max(120, svgBoxW * effectiveZoom);
+                                    const ryVb = (m.beadRadiusPx * 100) / Math.max(120, svgBoxH * effectiveZoom);
+                                    return (
+                                        <g key={`comm-arc-${arc.seq}`} style={{ pointerEvents: "none" }}>
+                                            <path
+                                                d={`M ${arc.fromX} ${arc.fromY} Q ${cx} ${cy} ${arc.toX} ${arc.toY}`}
+                                                fill="none"
+                                                vectorEffect="non-scaling-stroke"
+                                                stroke={palette.lineColor}
+                                                strokeWidth={m.lineWidthPx / effectiveZoom}
+                                                strokeOpacity={m.opacity}
+                                                strokeLinecap="round"
+                                                strokeDasharray={`${(m.dashPx * commVbPerScreenPx).toFixed(3)} ${(m.gapPx * commVbPerScreenPx).toFixed(3)}`}
+                                                strokeDashoffset={(m.dashOffsetPx * commVbPerScreenPx).toFixed(3)}
+                                            />
+                                            <ellipse
+                                                cx={dotX}
+                                                cy={dotY}
+                                                rx={rxVb}
+                                                ry={ryVb}
+                                                fill={palette.beadColor}
+                                                stroke={palette.beadHaloColor}
+                                                strokeWidth={m.beadStrokePx / effectiveZoom}
+                                                vectorEffect="non-scaling-stroke"
+                                            />
+                                        </g>
+                                    );
+                                })}
                         </svg>
 
                         {/* Layer 3: HTML Overlay — Edit Handles, Corner Resize, Zone Labels, Floating Actions, Checkpoints & Live Avatars */}
@@ -2327,6 +2319,9 @@ export const DigitalUrbanMapCanvas: React.FC<DigitalUrbanMapCanvasProps> = ({
                                     const labelTop = liveBox ? clampPct(liveBox.minY + 0.7, 0.5, 90) : center[1];
                                     const openCnt = "open_incidents" in z ? z.open_incidents.length : 0;
                                     const pCount = personaCountByZone.get(z.zone_key) || 0;
+                                    const angleCnt = z.stamp_image_url
+                                        ? Math.max(1, Object.keys(z.stamp_angle_urls || {}).length || 1)
+                                        : 0;
                                     const zoneHz = mode === "live" ? worldEvents?.zone_hazards?.[z.zone_key] : undefined;
                                     const hzLvl = Number(zoneHz?.hazard_level || 0);
                                     const zBlocked = Boolean(zoneHz?.block_zone || worldEvents?.blocked_zones?.includes(z.zone_key));
@@ -2347,19 +2342,62 @@ export const DigitalUrbanMapCanvas: React.FC<DigitalUrbanMapCanvasProps> = ({
                                                 fontWeight: 600,
                                                 color: hzLvl > 0 ? "#991b1b" : "#0f172a",
                                                 whiteSpace: "nowrap",
-                                                maxWidth: 195,
+                                                maxWidth: 230,
                                                 overflow: "hidden",
                                                 textOverflow: "ellipsis",
                                                 boxShadow: "0 1px 3px rgba(0,0,0,0.08)",
                                                 pointerEvents: "none",
                                                 zIndex: 17,
+                                                display: "inline-flex",
+                                                alignItems: "center",
+                                                gap: 4,
                                             }}
                                         >
-                                            {hzLvl > 0 ? (zBlocked ? "🚫 " : "⚠️ ") : ""}
-                                            {z.name}
-                                            {hzLvl > 0 ? ` · ${Math.round(hzLvl * 100)}%` : ""}
-                                            {mode === "edit" && pCount > 0 ? ` · 👤${pCount}` : ""}
-                                            {openCnt > 0 ? ` (${openCnt})` : ""}
+                                            <span>
+                                                {hzLvl > 0 ? (zBlocked ? "🚫 " : "⚠️ ") : ""}
+                                                {z.name}
+                                                {hzLvl > 0 ? ` · ${Math.round(hzLvl * 100)}%` : ""}
+                                                {mode === "edit" && pCount > 0 ? ` · 👤${pCount}` : ""}
+                                                {openCnt > 0 ? ` (${openCnt})` : ""}
+                                            </span>
+                                            {mode === "edit" && z.stamp_image_url && (
+                                                <span
+                                                    data-testid={`zone-stamp-badge-${z.zone_key}`}
+                                                    style={{
+                                                        fontSize: 9.5,
+                                                        fontWeight: 700,
+                                                        padding: "0 4px",
+                                                        borderRadius: 4,
+                                                        background: angleCnt >= 4 ? "#dcfce7" : "#dbeafe",
+                                                        color: angleCnt >= 4 ? "#15803d" : "#1d4ed8",
+                                                    }}
+                                                >
+                                                    {angleCnt >= 4
+                                                        ? "✨4 góc"
+                                                        : z.stamp_source === "preset"
+                                                          ? "✨Mẫu"
+                                                          : "✨AI"}
+                                                </span>
+                                            )}
+                                            {mode === "edit" && z.model_3d_source && (
+                                                <span
+                                                    data-testid={`zone-3d-badge-${z.zone_key}`}
+                                                    style={{
+                                                        fontSize: 9.5,
+                                                        fontWeight: 700,
+                                                        padding: "0 4px",
+                                                        borderRadius: 4,
+                                                        background: "#ede9fe",
+                                                        color: "#6d28d9",
+                                                    }}
+                                                >
+                                                    {z.model_3d_source === "glb_upload"
+                                                        ? "🧊GLB"
+                                                        : z.model_3d_source === "stamp_billboard"
+                                                          ? "🧊4-View"
+                                                          : "🧊3D"}
+                                                </span>
+                                            )}
                                         </div>
                                     );
                                 })}
@@ -3315,6 +3353,18 @@ export const DigitalUrbanMapCanvas: React.FC<DigitalUrbanMapCanvasProps> = ({
                             </Text>
                         </Space>
                         <Space wrap>
+                            {onOpenZoneStampStudio && (
+                                <Button
+                                    size="small"
+                                    type="primary"
+                                    ghost
+                                    data-testid="2d-zone-open-studio-btn"
+                                    icon={<BgColorsOutlined />}
+                                    onClick={() => onOpenZoneStampStudio(selectedZoneObj.id)}
+                                >
+                                    Nâng cấp Landmark
+                                </Button>
+                            )}
                             {onAssignZonePersonas && (
                                 <Button
                                     size="small"

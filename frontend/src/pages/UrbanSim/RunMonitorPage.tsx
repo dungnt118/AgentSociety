@@ -71,6 +71,7 @@ import { CompetencyEvaluationTab } from "./components/CompetencyEvaluationTab";
 import { DockedMindXRayPanel } from "./components/DockedMindXRayPanel";
 import { PersonaTimelineDrawer } from "./components/PersonaTimelineDrawer";
 import { RunCinemaReplayPlayer } from "./components/RunCinemaReplayPlayer";
+import { RunResearchDashboardsTab } from "./components/RunResearchDashboardsTab";
 import { RunScientificAuditTab } from "./components/RunScientificAuditTab";
 import { UrbanZoneMap } from "./components/UrbanZoneMap";
 import type { CanvasSpeechBubble, ReplayCommArc } from "./utils/playbackEngine";
@@ -306,6 +307,7 @@ const ALLOWED_MONITOR_TABS = new Set([
     "world",
     "competency",
     "scientific_audit",
+    "research_dashboards",
 ]);
 
 export default function RunMonitorPage() {
@@ -1243,13 +1245,34 @@ export default function RunMonitorPage() {
                                 {currentSimParsed && (
                                     <Space size={4}>
                                         {sim_clock?.tick_mode && sim_clock.tick_mode !== "fixed" && (
-                                            <Tag color={sim_clock.tick_mode === "event_crisis" ? "red" : sim_clock.tick_mode === "night_sleep" ? "purple" : "cyan"} style={{ marginInlineEnd: 0, fontSize: 10 }}>
-                                                {sim_clock.tick_mode === "event_crisis"
-                                                    ? "Sự kiện"
-                                                    : sim_clock.tick_mode === "night_sleep"
-                                                      ? "Ngủ đêm"
-                                                      : "Ban ngày"}
-                                            </Tag>
+                                            <Tooltip title={sim_clock.fractal_signal_reason || `Nhịp hiện tại: ${sim_clock.tick_seconds}s`}>
+                                                <Tag
+                                                    color={
+                                                        sim_clock.tick_mode === "event_crisis" || sim_clock.tick_mode === "fractal_hot"
+                                                            ? "red"
+                                                            : sim_clock.tick_mode === "fractal_drainage"
+                                                              ? "orange"
+                                                              : sim_clock.tick_mode === "night_sleep" || sim_clock.tick_mode === "fractal_quiet"
+                                                                ? "purple"
+                                                                : "cyan"
+                                                    }
+                                                    style={{ marginInlineEnd: 0, fontSize: 10 }}
+                                                >
+                                                    {sim_clock.tick_mode === "fractal_hot"
+                                                        ? `Nóng ${sim_clock.tick_seconds}s`
+                                                        : sim_clock.tick_mode === "fractal_drainage"
+                                                          ? `Hạ cánh #${sim_clock.drainage_steps_executed ?? 1}`
+                                                          : sim_clock.tick_mode === "fractal_quiet"
+                                                            ? `Tĩnh ${sim_clock.tick_seconds}s`
+                                                            : sim_clock.tick_mode === "fractal_normal"
+                                                              ? `Fractal ${sim_clock.tick_seconds}s`
+                                                              : sim_clock.tick_mode === "event_crisis"
+                                                                ? "Sự kiện"
+                                                                : sim_clock.tick_mode === "night_sleep"
+                                                                  ? "Ngủ đêm"
+                                                                  : "Ban ngày"}
+                                                </Tag>
+                                            </Tooltip>
                                         )}
                                         <Tag
                                             icon={isDaytime ? <SunOutlined /> : <MoonOutlined />}
@@ -1368,6 +1391,24 @@ export default function RunMonitorPage() {
                         onChange={setActiveTab}
                         items={[
                             {
+                                key: "research_dashboards",
+                                label: (
+                                    <Space size={6}>
+                                        <ExperimentOutlined />
+                                        <span>Nghiên cứu &amp; Cảm xúc (Multi-Dashboard)</span>
+                                    </Space>
+                                ),
+                                children: (
+                                    <RunResearchDashboardsTab
+                                        active={activeTab === "research_dashboards"}
+                                        projectId={projectId}
+                                        runId={runId}
+                                        agents={agent_statuses}
+                                        onInspectAgent={openPersonaTimeline}
+                                    />
+                                ),
+                            },
+                            {
                                 key: "competency",
                                 label: (
                                     <Space size={6}>
@@ -1450,6 +1491,7 @@ export default function RunMonitorPage() {
                                                         onSelectAgent={(aid) => setLiveSelectedAgentId(aid)}
                                                         onQuickWhisperAgent={(ag) => void handleQuickWhisperAgent(ag)}
                                                         onOpenAgentTimeline={openPersonaTimeline}
+                                                        onMapUpdated={() => void fetchIncremental(true)}
                                                     />
                                                 </div>
                                             </Col>
@@ -1943,6 +1985,92 @@ export default function RunMonitorPage() {
                                                 </Card>
                                             </Col>
                                         </Row>
+                                        <Row gutter={[12, 12]}>
+                                            <Col xs={12} sm={6}>
+                                                <Card size="small">
+                                                    <Text type="secondary">Độ tin cậy TB (Trust)</Text>
+                                                    <div style={{ fontSize: 18, fontWeight: 700, color: "#1d4ed8" }}>
+                                                        {((runState?.social_summary?.avg_trust_score ?? 0) * 100).toFixed(0)}%
+                                                    </div>
+                                                </Card>
+                                            </Col>
+                                            <Col xs={12} sm={6}>
+                                                <Card size="small">
+                                                    <Text type="secondary">Lời hứa vỡ</Text>
+                                                    <div style={{ fontSize: 18, fontWeight: 700, color: (runState?.social_summary?.broken_promises_total ?? 0) > 0 ? "#cf1322" : undefined }}>
+                                                        {runState?.social_summary?.broken_promises_total ?? 0}
+                                                    </div>
+                                                </Card>
+                                            </Col>
+                                            <Col xs={12} sm={6}>
+                                                <Card size="small">
+                                                    <Text type="secondary">Biến tấu tin đồn</Text>
+                                                    <div style={{ fontSize: 18, fontWeight: 700, color: "#d46b08" }}>
+                                                        {runState?.social_summary?.rumor_drift_count ?? 0}
+                                                    </div>
+                                                </Card>
+                                            </Col>
+                                            <Col xs={12} sm={6}>
+                                                <Card size="small">
+                                                    <Text type="secondary">Tán gẫu đời thường</Text>
+                                                    <div style={{ fontSize: 18, fontWeight: 700, color: "#389e0d" }}>
+                                                        {runState?.social_summary?.mundane_chats_count ?? 0}
+                                                    </div>
+                                                </Card>
+                                            </Col>
+                                        </Row>
+                                        {(runState?.social_summary?.trust_edges?.length ?? 0) > 0 && (
+                                            <Card size="small" title="Tiến hóa Niềm tin & Ấm áp (Social Trust Graph · Wave H2)">
+                                                <Space direction="vertical" size={6} style={{ width: "100%" }}>
+                                                    {(runState?.social_summary?.trust_edges ?? []).slice(0, 12).map((ed, idx) => (
+                                                        <div key={`${ed.src_id}-${ed.dst_id}-${idx}`} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap", fontSize: 12 }}>
+                                                            <Space size={6} wrap>
+                                                                <Text strong>{ed.src_name}</Text>
+                                                                <Text type="secondary">→</Text>
+                                                                <Text strong>{ed.dst_name}</Text>
+                                                                <Tag style={{ marginInlineEnd: 0, fontSize: 10 }}>{ed.relation}</Tag>
+                                                                <Tag color={ed.last_sentiment === "warm" ? "green" : ed.last_sentiment === "resentful" || ed.last_sentiment === "tense" ? "red" : "default"} style={{ marginInlineEnd: 0, fontSize: 10 }}>
+                                                                    {ed.last_sentiment}
+                                                                </Tag>
+                                                                {ed.broken_promise_count > 0 && (
+                                                                    <Tag color="red" style={{ marginInlineEnd: 0, fontSize: 10 }}>
+                                                                        Vỡ hứa ×{ed.broken_promise_count}
+                                                                    </Tag>
+                                                                )}
+                                                            </Space>
+                                                            <Space size={8}>
+                                                                <Text type="secondary">Tin cậy: <strong>{Math.round(ed.trust_score * 100)}%</strong></Text>
+                                                                <Text type="secondary">Ấm áp: <strong>{ed.emotional_warmth >= 0 ? "+" : ""}{ed.emotional_warmth.toFixed(2)}</strong></Text>
+                                                                <Text type="secondary">({ed.interaction_count} lượt)</Text>
+                                                            </Space>
+                                                        </div>
+                                                    ))}
+                                                </Space>
+                                            </Card>
+                                        )}
+                                        {(runState?.social_summary?.rumor_traces?.length ?? 0) > 0 && (
+                                            <Card size="small" title="Truy vết Biến tấu Tin đồn (Perspective Rumor Drift · Hop 0 → Hop 2+)">
+                                                <Space direction="vertical" size="small" style={{ width: "100%" }}>
+                                                    {(runState?.social_summary?.rumor_traces ?? []).map((tr) => (
+                                                        <Card key={tr.root_item_id} size="small" type="inner" title={`${tr.root_item_id} · ${tr.topic} (Drift tối đa ${(tr.max_drift_score * 100).toFixed(0)}%)`}>
+                                                            <Space direction="vertical" size={4} style={{ width: "100%" }}>
+                                                                {tr.hops.map((hp) => (
+                                                                    <div key={hp.item_id} style={{ fontSize: 12 }}>
+                                                                        <Tag color={hp.hop_count >= 2 ? "orange" : "blue"} style={{ fontSize: 10 }}>Hop {hp.hop_count}</Tag>
+                                                                        <Tag style={{ fontSize: 10 }}>{hp.channel}</Tag>
+                                                                        <Tag style={{ fontSize: 10 }}>Tin: {Math.round(hp.credibility * 100)}%</Tag>
+                                                                        {hp.drift_markers.map((mk) => (
+                                                                            <Tag key={mk} color="volcano" style={{ fontSize: 10 }}>{mk}</Tag>
+                                                                        ))}
+                                                                        <Text style={{ marginLeft: 4 }}>{hp.content}</Text>
+                                                                    </div>
+                                                                ))}
+                                                            </Space>
+                                                        </Card>
+                                                    ))}
+                                                </Space>
+                                            </Card>
+                                        )}
                                         {socialEventsStream.length === 0 ? (
                                             <Empty description="Chưa ghi nhận lan truyền tin hay tương tác mạng xã hội nào trong Run này" />
                                         ) : (

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import threading
 import uuid
@@ -49,13 +50,18 @@ class UrbanSimProject(SQLModel, table=True):
     map_image_updated_at: str | None = None
     llm_config_id: str | None = None
     behavior_llm_config_id: str | None = None
+    stamp_llm_config_id: str | None = None
+    stamp_model_override: str | None = None
     enable_dual_model_behavior: bool = True
+    behavioral_realism_mode: str = "authentic"  # "authentic" | "strict_qa"
     enable_sociological_debrief: bool = True
     enable_pre_shift_intention_survey: bool = True
     enable_competency_prepost_quiz: bool = False
     competency_rubric_json: str | None = None
     map_width_m: float = 300.0
     adaptive_tick_enabled: bool = False
+    fractal_drainage_steps: int = 2
+    humanity_mechanics_json: str | None = None
     sim_days: int = 1
     enable_emergency_skills: bool = False
     created_at: str = Field(default_factory=_utcnow_iso)
@@ -213,6 +219,20 @@ class UrbanSimZone(SQLModel, table=True):
     center_y_pct: float | None = None
     polygon_points_json: str | None = None
     fill_color: str | None = None
+    stamp_image_rel: str | None = None
+    stamp_scale: float = 1.0
+    stamp_anchor_x: float = 0.5
+    stamp_anchor_y: float = 0.85
+    stamp_source: str | None = None
+    stamp_prompt: str | None = None
+    stamp_model: str | None = None
+    stamp_version: int = 0
+    stamp_angle_images_json: str | None = None
+    model_3d_spec_json: str | None = None
+    model_3d_glb_rel: str | None = None
+    model_3d_source: str | None = None
+    model_3d_model: str | None = None
+    model_3d_version: int = 0
 
 
 class UrbanSimCheckpoint(SQLModel, table=True):
@@ -334,6 +354,27 @@ class UrbanSimExperimentBatch(SQLModel, table=True):
     ended_at: str | None = None
 
 
+class UrbanSimResearchDashboard(SQLModel, table=True):
+    """Cấu hình Bộ Dashboard & Bảng hỏi Nghiên cứu Tùy biến theo Tập Đối tượng (Wave H3.5)."""
+
+    __tablename__ = "urban_sim_research_dashboards"
+
+    id: str = Field(default_factory=lambda: _new_id("rdash"), primary_key=True)
+    project_id: str = Field(foreign_key="urban_sim_projects.id", index=True)
+    name: str
+    description: str = ""
+    research_topic: str = ""
+    enabled: bool = True
+    auto_run_post_simulation: bool = True
+    tone_mode: str = "candid_unfiltered"  # "candid_unfiltered" | "balanced_professional"
+    target_selector_json: str = '{"mode": "custom_agents", "agent_ids": []}'
+    activity_categories_json: str = "[]"
+    questions_json: str = "[]"
+    sort_order: int = 0
+    created_at: str = Field(default_factory=_utcnow_iso)
+    updated_at: str = Field(default_factory=_utcnow_iso)
+
+
 def resolve_db_path(workspace_root: Path | None = None) -> Path:
     if workspace_root is not None:
         base = Path(workspace_root).resolve()
@@ -365,6 +406,10 @@ def _ensure_urban_sim_migrations(engine) -> None:
                     "ALTER TABLE urban_sim_projects ADD COLUMN enable_dual_model_behavior INTEGER NOT NULL DEFAULT 1",
                 ),
                 (
+                    "behavioral_realism_mode",
+                    "ALTER TABLE urban_sim_projects ADD COLUMN behavioral_realism_mode TEXT NOT NULL DEFAULT 'authentic'",
+                ),
+                (
                     "enable_competency_prepost_quiz",
                     "ALTER TABLE urban_sim_projects ADD COLUMN enable_competency_prepost_quiz INTEGER NOT NULL DEFAULT 0",
                 ),
@@ -393,6 +438,14 @@ def _ensure_urban_sim_migrations(engine) -> None:
                     "ALTER TABLE urban_sim_projects ADD COLUMN adaptive_tick_enabled INTEGER NOT NULL DEFAULT 0",
                 ),
                 (
+                    "fractal_drainage_steps",
+                    "ALTER TABLE urban_sim_projects ADD COLUMN fractal_drainage_steps INTEGER NOT NULL DEFAULT 2",
+                ),
+                (
+                    "humanity_mechanics_json",
+                    "ALTER TABLE urban_sim_projects ADD COLUMN humanity_mechanics_json TEXT",
+                ),
+                (
                     "sim_days",
                     "ALTER TABLE urban_sim_projects ADD COLUMN sim_days INTEGER NOT NULL DEFAULT 1",
                 ),
@@ -411,6 +464,14 @@ def _ensure_urban_sim_migrations(engine) -> None:
                 (
                     "web_app_profile_json",
                     "ALTER TABLE urban_sim_projects ADD COLUMN web_app_profile_json TEXT",
+                ),
+                (
+                    "stamp_llm_config_id",
+                    "ALTER TABLE urban_sim_projects ADD COLUMN stamp_llm_config_id TEXT",
+                ),
+                (
+                    "stamp_model_override",
+                    "ALTER TABLE urban_sim_projects ADD COLUMN stamp_model_override TEXT",
                 ),
             ]
             for col_name, ddl in project_migrations:
@@ -449,6 +510,20 @@ def _ensure_urban_sim_migrations(engine) -> None:
                     "ALTER TABLE urban_sim_zones ADD COLUMN polygon_points_json TEXT",
                 ),
                 ("fill_color", "ALTER TABLE urban_sim_zones ADD COLUMN fill_color TEXT"),
+                ("stamp_image_rel", "ALTER TABLE urban_sim_zones ADD COLUMN stamp_image_rel TEXT"),
+                ("stamp_scale", "ALTER TABLE urban_sim_zones ADD COLUMN stamp_scale REAL NOT NULL DEFAULT 1.0"),
+                ("stamp_anchor_x", "ALTER TABLE urban_sim_zones ADD COLUMN stamp_anchor_x REAL NOT NULL DEFAULT 0.5"),
+                ("stamp_anchor_y", "ALTER TABLE urban_sim_zones ADD COLUMN stamp_anchor_y REAL NOT NULL DEFAULT 0.85"),
+                ("stamp_source", "ALTER TABLE urban_sim_zones ADD COLUMN stamp_source TEXT"),
+                ("stamp_prompt", "ALTER TABLE urban_sim_zones ADD COLUMN stamp_prompt TEXT"),
+                ("stamp_model", "ALTER TABLE urban_sim_zones ADD COLUMN stamp_model TEXT"),
+                ("stamp_version", "ALTER TABLE urban_sim_zones ADD COLUMN stamp_version INTEGER NOT NULL DEFAULT 0"),
+                ("stamp_angle_images_json", "ALTER TABLE urban_sim_zones ADD COLUMN stamp_angle_images_json TEXT"),
+                ("model_3d_spec_json", "ALTER TABLE urban_sim_zones ADD COLUMN model_3d_spec_json TEXT"),
+                ("model_3d_glb_rel", "ALTER TABLE urban_sim_zones ADD COLUMN model_3d_glb_rel TEXT"),
+                ("model_3d_source", "ALTER TABLE urban_sim_zones ADD COLUMN model_3d_source TEXT"),
+                ("model_3d_model", "ALTER TABLE urban_sim_zones ADD COLUMN model_3d_model TEXT"),
+                ("model_3d_version", "ALTER TABLE urban_sim_zones ADD COLUMN model_3d_version INTEGER NOT NULL DEFAULT 0"),
             ]
             for col_name, ddl in zone_migrations:
                 if col_name not in zone_cols:
@@ -581,6 +656,37 @@ def _ensure_urban_sim_migrations(engine) -> None:
                 )
 
                 if backfill_mulberrylane_identity_specs(session, ml_proj.id) > 0:
+                    changed = True
+
+                existing_rdash = session.exec(
+                    select(UrbanSimResearchDashboard.id).where(
+                        UrbanSimResearchDashboard.project_id == ml_proj.id
+                    )
+                ).first()
+                if existing_rdash is None:
+                    from agentsociety2.backend.services.urban_sim.research_dashboards import (
+                        get_research_dashboard_templates,
+                    )
+
+                    tpls = get_research_dashboard_templates()
+                    for idx, tpl in enumerate(
+                        [t for t in tpls if t.get("template_id") in {"tpl_bql_software_experience", "tpl_resident_pulse"}]
+                    ):
+                        session.add(
+                            UrbanSimResearchDashboard(
+                                project_id=ml_proj.id,
+                                name=str(tpl["name"]),
+                                description=str(tpl.get("description") or ""),
+                                research_topic=str(tpl.get("research_topic") or ""),
+                                enabled=True,
+                                auto_run_post_simulation=True,
+                                tone_mode=str(tpl.get("tone_mode") or "candid_unfiltered"),
+                                target_selector_json=json.dumps(tpl["target_selector"], ensure_ascii=False),
+                                activity_categories_json=json.dumps(tpl["activity_categories"], ensure_ascii=False),
+                                questions_json=json.dumps(tpl["questions"], ensure_ascii=False),
+                                sort_order=idx,
+                            )
+                        )
                     changed = True
 
         if changed:

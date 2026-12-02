@@ -241,6 +241,7 @@ class EvidenceAtlasSupportEnv(EnvBase):
                     "total_asks_by_agent": {str(k): v for k, v in self._total_asks_by_agent.items()},
                     "rate_limit_retries": self._rate_limit_retries,
                     "step_counter": self._step_counter,
+                    "pending_tickets": {str(k): dict(v) for k, v in self._pending_tickets.items()},
                 },
                 ensure_ascii=False,
                 indent=2,
@@ -266,6 +267,11 @@ class EvidenceAtlasSupportEnv(EnvBase):
         )
         self._rate_limit_retries = int(state.get("rate_limit_retries") or 0)
         self._step_counter = int(state.get("step_counter") or 0)
+        raw_pending = state.get("pending_tickets") or {}
+        if isinstance(raw_pending, dict):
+            self._pending_tickets = {
+                str(k): dict(v) for k, v in raw_pending.items() if isinstance(v, dict)
+            }
         return True
 
     async def close(self) -> None:
@@ -803,3 +809,5 @@ class EvidenceAtlasSupportEnv(EnvBase):
             total_atlas_asks=sum(self._total_asks_by_agent.values()),
             rate_limited_retries=self._rate_limit_retries,
         )
+        if self._workspace_root is not None:
+            await self.to_workspace()

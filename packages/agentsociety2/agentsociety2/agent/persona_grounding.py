@@ -17,6 +17,10 @@ import re
 from datetime import UTC, datetime
 from typing import Any, Literal
 
+from agentsociety2.agent.humanity_config import (
+    PopulationTraitPrior,
+    sample_behavioral_economics_traits,
+)
 from agentsociety2.agent.identity import (
     ContradictionItem,
     FrictionThresholds,
@@ -295,6 +299,7 @@ def ground_persona(
     raw_interview_text: str | None = None,
     consent_id: str | None = None,
     survey_priors: dict[str, Any] | None = None,
+    population_prior: PopulationTraitPrior | dict[str, Any] | None = None,
     seed: int = 42,
     existing_psych: dict[str, Any] | None = None,
     experience_hint: str = "auto",
@@ -314,6 +319,12 @@ def ground_persona(
             raise ValueError("Nội dung phỏng vấn quá ngắn (cần tối thiểu 20 ký tự).")
         redacted_text, redaction_counts = anonymize_interview_text(raw_txt)
         spec = _extract_interview_cues(redacted_text, base_meta)
+        spec.l0.behavioral_economics = sample_behavioral_economics_traits(
+            seed=seed,
+            agent_id=agent_id,
+            population_prior=population_prior,
+            big_five=spec.l0.big_five_anchor,
+        )
         spec.l1.consent_id = clean_consent
         spec.l1.anonymized = True
         spec.l1.grounding_mode = "interview_import"
@@ -375,12 +386,20 @@ def ground_persona(
         fatigue_disruption_threshold=round(rng.uniform(0.66, 0.84), 2),
     )
 
+    be_traits = sample_behavioral_economics_traits(
+        seed=seed,
+        agent_id=agent_id,
+        population_prior=population_prior,
+        big_five=bf_anchor,
+    )
+
     spec = PersonIdentitySpec(
         schema_version=1,
         l0=IdentityL0Innate(
             core_traits=list(arch["core_traits"]),
             decision_biases=list(arch["decision_biases"]),
             big_five_anchor=bf_anchor,
+            behavioral_economics=be_traits,
         ),
         l1=IdentityL1Learned(
             life_texture=life_texture[:2000],

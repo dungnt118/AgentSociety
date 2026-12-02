@@ -8,6 +8,19 @@ import type {
 } from "../../../services/urbanSimApi";
 import { UrbanWorldTerrainSvg } from "../components/UrbanWorldTerrainSvg";
 import {
+    computeCommArcPulsePhase,
+    computeCommArcScreenMetrics,
+    prioritizeCommArcs,
+    resolveCommArcPalette,
+} from "./commArcVisuals";
+import {
+    IsoAgentMotionState,
+    IsometricAssetStamp,
+    IsoRotationAngle,
+    MapViewStyle,
+    renderIsometricDioramaFrame,
+} from "./isometricDioramaRenderer";
+import {
     clampPct,
     EvaluatedPlaybackFrame,
     formatShortAgentName,
@@ -37,6 +50,33 @@ const ZONE_PALETTE = [
 
 export type TerrainLightingBucket = "day" | "dusk" | "night";
 export type TerrainBitmapSet = Partial<Record<TerrainLightingBucket, HTMLCanvasElement>>;
+export type ExportLayoutMode = "dashboard" | "clean";
+
+export interface ThreeCameraPose {
+    position: [number, number, number];
+    target: [number, number, number];
+    azimuthDeg: number;
+    polarRad: number;
+    distance: number;
+}
+
+export type ThreeVideoCameraMode = "current" | "follow" | "preset" | "orbit";
+export type ThreeFollowDistancePreset = "keep" | "closeup" | "medium";
+
+export interface ThreeVideoExportCameraConfig {
+    mode: ThreeVideoCameraMode;
+    currentPose?: ThreeCameraPose | null;
+    presetAngle?: IsoRotationAngle;
+    presetTilt?: "perspective" | "birdseye";
+    followDistance?: ThreeFollowDistancePreset;
+    orbitSpeedDegPerSec?: number;
+}
+
+export type ThreeExportFrameRenderer = (
+    frame: EvaluatedPlaybackFrame,
+    elapsedSec: number,
+    dtSec: number
+) => HTMLCanvasElement | null;
 
 export interface CanvasRenderOptions {
     speed: number;
@@ -48,9 +88,18 @@ export interface CanvasRenderOptions {
     showZoneLabels: boolean;
     showAgentNames: boolean;
     showBubbles?: boolean;
+    showAmbience?: boolean;
+    mapViewStyle?: MapViewStyle;
     followAgentId: number | null;
     inspectedAgentId?: number | null;
     terrainBitmaps?: TerrainBitmapSet;
+    isoMotionMap?: Map<number, IsoAgentMotionState>;
+    isoAssetStamps?: Record<string, IsometricAssetStamp>;
+    isoRotation?: IsoRotationAngle;
+    threeFrameRenderer?: ThreeExportFrameRenderer | null;
+    exportElapsedSec?: number;
+    exportDtSec?: number;
+    layoutMode?: ExportLayoutMode;
 }
 
 export interface PlaybackCanvasLayout {
@@ -71,12 +120,29 @@ export function computePlaybackLayout(
     width: number,
     height: number,
     aspectRatio: number,
-    showPip: boolean
+    showPip: boolean,
+    layoutMode: ExportLayoutMode = "dashboard"
 ): PlaybackCanvasLayout {
     const s = width / 1280;
-    const hudH = 54 * s;
-    const bottomH = 44 * s;
-    const pad = 12 * s;
+    if (layoutMode === "clean") {
+        return {
+            s,
+            hudH: 0,
+            bottomH: 0,
+            pad: 0,
+            mainY: 0,
+            mainH: height,
+            rightPanelW: 0,
+            mapX: 0,
+            mapY: 0,
+            mapW: width,
+            mapH: height,
+        };
+    }
+
+    const hudH = Math.round(54 * s);
+    const bottomH = Math.round(32 * s);
+    const pad = Math.round(12 * s);
     const mainY = hudH + pad;
     const mainH = height - hudH - bottomH - pad * 2;
     const rightPanelW = showPip ? Math.round(355 * s) : 0;
@@ -89,8 +155,10 @@ export function computePlaybackLayout(
         mapH = mainH;
         mapW = mapH * ar;
     }
-    const mapX = pad + (mapAvailW - mapW) / 2;
-    const mapY = mainY + (mainH - mapH) / 2;
+    mapW = Math.round(mapW);
+    mapH = Math.round(mapH);
+    const mapX = Math.round(pad + (mapAvailW - mapW) / 2);
+    const mapY = Math.round(mainY + (mainH - mapH) / 2);
     return { s, hudH, bottomH, pad, mainY, mainH, rightPanelW, mapX, mapY, mapW, mapH };
 }
 
@@ -574,9 +642,10 @@ function resolveMindXRayAgent(
         if (id == null) return null;
         return frame.positionedAgents.find((p) => p.agent.agent_id === id)?.agent || null;
     };
+    const followed = pickById(opts.followAgentId) || frame.followedAgent?.agent || null;
+    if (followed) return followed;
     const inspected = pickById(opts.inspectedAgentId);
     if (inspected) return inspected;
-    if (frame.followedAgent?.agent) return frame.followedAgent.agent;
     const thoughtAgentId = frame.activeThoughtBubbles[0]?.agentId ?? frame.activeSpeechBubbles[0]?.agentId;
     const activeThinker = pickById(thoughtAgentId);
     if (activeThinker) return activeThinker;
@@ -1074,91 +1143,142 @@ export function renderPlaybackFrameToCanvas(
     imageCache: PlaybackImageCache
 ): void {
     const ar = Number(data.map?.map_aspect_ratio || 1.6);
+    const layoutMode: ExportLayoutMode = opts.layoutMode || "dashboard";
+    const effectiveShowPip = layoutMode === "clean" ? false : opts.showPip;
     const { s, hudH, bottomH, pad, mainY, mainH, rightPanelW, mapX, mapY, mapW, mapH } =
-        computePlaybackLayout(width, height, ar, opts.showPip);
+        computePlaybackLayout(width, height, ar, effectiveShowPip, layoutMode);
 
     ctx.save();
     ctx.clearRect(0, 0, width, height);
-    ctx.fillStyle = "#eef2f6";
+    ctx.fillStyle = layoutMode === "clean" ? "#0f172a" : "#eef2f6";
     ctx.fillRect(0, 0, width, height);
 
-    // 1. Top Cinema HUD
-    ctx.fillStyle = "#0f172a";
-    ctx.fillRect(0, 0, width, hudH);
+    if (layoutMode === "dashboard") {
+        // 1. Top Cinema HUD
+        ctx.fillStyle = "#0f172a";
+        ctx.fillRect(0, 0, width, hudH);
 
-    ctx.fillStyle = "#f8fafc";
-    ctx.font = `700 ${15 * s}px ${FONT_FAMILY}`;
-    drawTruncatedText(ctx, data.meta.project_name || "UrbanSim Replay", 16 * s, 24 * s, 440 * s);
+        ctx.fillStyle = "#f8fafc";
+        ctx.font = `700 ${15 * s}px ${FONT_FAMILY}`;
+        drawTruncatedText(ctx, data.meta.project_name || "UrbanSim Replay", 16 * s, 24 * s, 440 * s);
 
-    ctx.fillStyle = "#94a3b8";
-    ctx.font = `500 ${11.5 * s}px ${FONT_FAMILY}`;
-    ctx.fillText(
-        `Bước ${frame.metrics.stepIndex}/${frame.metrics.totalTicks} · Tốc độ ${opts.speed}x · ${opts.pacingMode === "paced" ? "Nhịp điện ảnh" : "1:1 Sim-Time"}`,
-        16 * s,
-        43 * s
-    );
+        ctx.fillStyle = "#94a3b8";
+        ctx.font = `500 ${11.5 * s}px ${FONT_FAMILY}`;
+        ctx.fillText(
+            `Bước ${frame.metrics.stepIndex}/${frame.metrics.totalTicks} · Tốc độ ${opts.speed}x · ${opts.pacingMode === "paced" ? "Nhịp điện ảnh" : "1:1 Sim-Time"}`,
+            16 * s,
+            43 * s
+        );
 
-    // Center Digital Clock Pill (dynamically sized to prevent clipping across OS fonts)
-    const clockText = `${frame.clock.isDaytime ? "☀" : "🌙"} ${frame.clock.time} · ${frame.clock.date}`;
-    ctx.font = `700 ${14.5 * s}px ${FONT_FAMILY}`;
-    const clockBoxW = Math.min(340 * s, Math.max(240 * s, ctx.measureText(clockText).width + 32 * s));
-    const clockBoxX = (width - clockBoxW) / 2;
-    drawRoundedRect(ctx, clockBoxX, 8 * s, clockBoxW, 38 * s, 8 * s);
-    ctx.fillStyle = frame.clock.isDaytime ? "#fef3c7" : "#1e1b4b";
-    ctx.fill();
-    ctx.fillStyle = frame.clock.isDaytime ? "#78350f" : "#e0e7ff";
-    ctx.textAlign = "center";
-    ctx.fillText(clockText, width / 2, 32 * s);
-    ctx.textAlign = "left";
+        // Center Digital Clock Pill (dynamically sized to prevent clipping across OS fonts)
+        const clockText = `${frame.clock.isDaytime ? "☀" : "🌙"} ${frame.clock.time} · ${frame.clock.date}`;
+        ctx.font = `700 ${14.5 * s}px ${FONT_FAMILY}`;
+        const clockBoxW = Math.min(340 * s, Math.max(240 * s, ctx.measureText(clockText).width + 32 * s));
+        const clockBoxX = (width - clockBoxW) / 2;
+        drawRoundedRect(ctx, clockBoxX, 8 * s, clockBoxW, 38 * s, 8 * s);
+        ctx.fillStyle = frame.clock.isDaytime ? "#fef3c7" : "#1e1b4b";
+        ctx.fill();
+        ctx.fillStyle = frame.clock.isDaytime ? "#78350f" : "#e0e7ff";
+        ctx.textAlign = "center";
+        ctx.fillText(clockText, width / 2, 32 * s);
+        ctx.textAlign = "left";
 
-    // Right KPI summary
-    ctx.fillStyle = "#cbd5e1";
-    ctx.font = `600 ${11.5 * s}px ${FONT_FAMILY}`;
-    ctx.textAlign = "right";
-    ctx.fillText(
-        `COMM ${frame.metrics.commCount} · Sự vụ ${frame.metrics.incidentCount} · Web ${frame.metrics.webCount} · Atlas ${frame.metrics.atlasCount}`,
-        width - 16 * s,
-        32 * s
-    );
-    ctx.textAlign = "left";
-
-    // 3. Draw Map Container with optional Follow Camera transform
-    ctx.save();
-    drawRoundedRect(ctx, mapX, mapY, mapW, mapH, 10 * s);
-    ctx.fillStyle = "#ffffff";
-    ctx.fill();
-    ctx.clip();
-
-    let camZoom = 1;
-    let camCenterX = mapW / 2;
-    let camCenterY = mapH / 2;
-    if (opts.followAgentId !== null && frame.followedAgent) {
-        camZoom = 1.65;
-        const targetPxX = (frame.followedAgent.renderX / 100) * mapW;
-        const targetPxY = (frame.followedAgent.renderY / 100) * mapH;
-        const halfViewW = mapW / (2 * camZoom);
-        const halfViewH = mapH / (2 * camZoom);
-        camCenterX = Math.max(halfViewW, Math.min(mapW - halfViewW, targetPxX));
-        camCenterY = Math.max(halfViewH, Math.min(mapH - halfViewH, targetPxY));
+        // Right KPI summary
+        ctx.fillStyle = "#cbd5e1";
+        ctx.font = `600 ${11.5 * s}px ${FONT_FAMILY}`;
+        ctx.textAlign = "right";
+        ctx.fillText(
+            `COMM ${frame.metrics.commCount} · Sự vụ ${frame.metrics.incidentCount} · Web ${frame.metrics.webCount} · Atlas ${frame.metrics.atlasCount}`,
+            width - 16 * s,
+            32 * s
+        );
+        ctx.textAlign = "left";
     }
 
-    ctx.translate(mapX + mapW / 2, mapY + mapH / 2);
-    ctx.scale(camZoom, camZoom);
-    ctx.translate(-camCenterX, -camCenterY);
-
-    const toPxX = (pct: number) => (clampPct(pct, 0, 100) / 100) * mapW;
-    const toPxY = (pct: number) => (clampPct(pct, 0, 100) / 100) * mapH;
-
-    // 3a. Background Map Image OR SSOT Website 2.5D Terrain Canvas
+    // 3. Draw Map Container (Unified 3D WebGL OR 2.5D Isometric Diorama OR Top-Down)
     const worldScene = compileUrbanWorldScene(data.zones || [], data.checkpoints || [], ar);
     const mapBmp = imageCache.getCached(data.map?.image_url);
-    const h = frame.clock.hour;
-    const isNight = h >= 19 || h < 5;
-    const isDuskOrDawn = !isNight && ((h >= 17 && h < 19) || (h >= 5 && h < 7));
-    const bucket: TerrainLightingBucket = isNight ? "night" : isDuskOrDawn ? "dusk" : "day";
-    const terrainBmp = !mapBmp ? opts.terrainBitmaps?.[bucket] || opts.terrainBitmaps?.day : undefined;
 
-    if (mapBmp) {
+    ctx.save();
+    if (layoutMode === "clean") {
+        ctx.beginPath();
+        ctx.rect(mapX, mapY, mapW, mapH);
+    } else {
+        drawRoundedRect(ctx, mapX, mapY, mapW, mapH, 10 * s);
+        ctx.fillStyle = "#ffffff";
+        ctx.fill();
+    }
+    ctx.clip();
+
+    let drawnThreeFrame: HTMLCanvasElement | null = null;
+    if (opts.mapViewStyle === "3d" && opts.threeFrameRenderer && !mapBmp) {
+        drawnThreeFrame = opts.threeFrameRenderer(
+            frame,
+            opts.exportElapsedSec ?? 0,
+            opts.exportDtSec ?? 1 / 30
+        );
+    }
+
+    if (drawnThreeFrame) {
+        ctx.drawImage(drawnThreeFrame, mapX, mapY, mapW, mapH);
+    } else if ((opts.mapViewStyle === "isometric" || opts.mapViewStyle === "3d") && !mapBmp) {
+        ctx.translate(mapX, mapY);
+        renderIsometricDioramaFrame(ctx, mapW, mapH, {
+            worldScene,
+            checkpoints: data.checkpoints || [],
+            positionedAgents: frame.positionedAgents,
+            commArcs: frame.activeCommArcs,
+            eventBadges: frame.activeEventBadges,
+            speechBubbles: frame.activeSpeechBubbles,
+            thoughtBubbles: frame.activeThoughtBubbles,
+            worldEvents: frame.worldEvents,
+            clockHour: frame.clock.hour,
+            showAmbience: opts.showAmbience !== false,
+            showCommArcs: opts.showCommArcs,
+            showTrails: opts.showTrails,
+            showCheckpoints: opts.showCheckpoints,
+            showZoneLabels: opts.showZoneLabels,
+            showAgentNames: opts.showAgentNames,
+            showBubbles: opts.showBubbles !== false,
+            followAgentId: opts.followAgentId,
+            selectedAgentId: opts.inspectedAgentId ?? null,
+            hoveredAgentId: null,
+            scientificTruth: data.meta.scientific_truth,
+            motionMap: opts.isoMotionMap,
+            assetStamps: opts.isoAssetStamps,
+            rotation: opts.isoRotation ?? 0,
+            wallTimeMs: opts.exportElapsedSec !== undefined ? opts.exportElapsedSec * 1000 : frame.playheadMs,
+            hideTruthBadge: true,
+        });
+    } else {
+        let camZoom = 1;
+        let camCenterX = mapW / 2;
+        let camCenterY = mapH / 2;
+        if (opts.followAgentId !== null && frame.followedAgent) {
+            camZoom = 1.65;
+            const targetPxX = (frame.followedAgent.renderX / 100) * mapW;
+            const targetPxY = (frame.followedAgent.renderY / 100) * mapH;
+            const halfViewW = mapW / (2 * camZoom);
+            const halfViewH = mapH / (2 * camZoom);
+            camCenterX = Math.max(halfViewW, Math.min(mapW - halfViewW, targetPxX));
+            camCenterY = Math.max(halfViewH, Math.min(mapH - halfViewH, targetPxY));
+        }
+
+        ctx.translate(mapX + mapW / 2, mapY + mapH / 2);
+        ctx.scale(camZoom, camZoom);
+        ctx.translate(-camCenterX, -camCenterY);
+
+        const toPxX = (pct: number) => (clampPct(pct, 0, 100) / 100) * mapW;
+        const toPxY = (pct: number) => (clampPct(pct, 0, 100) / 100) * mapH;
+
+        // 3a. Background Map Image OR SSOT Website 2.5D Terrain Canvas
+        const h = frame.clock.hour;
+        const isNight = h >= 19 || h < 5;
+        const isDuskOrDawn = !isNight && ((h >= 17 && h < 19) || (h >= 5 && h < 7));
+        const bucket: TerrainLightingBucket = isNight ? "night" : isDuskOrDawn ? "dusk" : "day";
+        const terrainBmp = !mapBmp ? opts.terrainBitmaps?.[bucket] || opts.terrainBitmaps?.day : undefined;
+
+        if (mapBmp) {
         ctx.drawImage(mapBmp, 0, 0, mapW, mapH);
         if (isNight) {
             ctx.fillStyle = "rgba(15, 23, 42, 0.16)";
@@ -1390,9 +1510,14 @@ export function renderPlaybackFrameToCanvas(
         }
     }
 
-    // 3e. COMM / Incident Bezier Arcs
-    if (opts.showCommArcs) {
-        for (const arc of frame.activeCommArcs.slice(0, 4)) {
+    // 3e. COMM / Incident Bezier Arcs (Dashed + Screen-Space Clamped Sizing)
+    if (opts.showCommArcs && frame.activeCommArcs.length > 0) {
+        const focusedCommAgentId = opts.followAgentId ?? opts.inspectedAgentId ?? null;
+        const visibleArcs = prioritizeCommArcs(frame.activeCommArcs, focusedCommAgentId);
+        const timeSec = opts.exportElapsedSec !== undefined ? opts.exportElapsedSec : frame.playheadMs / 1000;
+        const scaleHint = Math.max(0.85, Math.min(1.5, s));
+
+        for (const arc of visibleArcs) {
             const fx = toPxX(arc.fromX);
             const fy = toPxY(arc.fromY);
             const tx = toPxX(arc.toX);
@@ -1406,25 +1531,41 @@ export function renderPlaybackFrameToCanvas(
             const cx = mx - (dy / len) * curveOff;
             const cy = my + (dx / len) * curveOff;
 
+            const isRelated =
+                focusedCommAgentId !== null &&
+                (arc.fromAgentId === focusedCommAgentId || arc.toAgentId === focusedCommAgentId);
+            const m = computeCommArcScreenMetrics(camZoom, {
+                isHighlighted: isRelated,
+                timeSec,
+                scaleHint,
+            });
+            const palette = resolveCommArcPalette(arc.stream);
+
+            ctx.save();
             ctx.beginPath();
             ctx.moveTo(fx, fy);
             ctx.quadraticCurveTo(cx, cy, tx, ty);
-            ctx.strokeStyle = arc.color;
-            ctx.globalAlpha = 0.68;
-            ctx.lineWidth = 1.6 * s;
+            ctx.strokeStyle = palette.lineColor;
+            ctx.globalAlpha = m.opacity;
+            ctx.lineWidth = m.lineWidthPx / camZoom;
+            ctx.lineCap = "round";
+            ctx.setLineDash([m.dashPx / camZoom, m.gapPx / camZoom]);
+            ctx.lineDashOffset = m.dashOffsetPx / camZoom;
             ctx.stroke();
-            ctx.globalAlpha = 1;
 
-            const t = arc.progress;
+            const t = computeCommArcPulsePhase(timeSec, arc.seq);
             const px = (1 - t) * (1 - t) * fx + 2 * (1 - t) * t * cx + t * t * tx;
             const py = (1 - t) * (1 - t) * fy + 2 * (1 - t) * t * cy + t * t * ty;
+            ctx.setLineDash([]);
+            ctx.globalAlpha = 1;
             ctx.beginPath();
-            ctx.arc(px, py, 3.2 * s, 0, Math.PI * 2);
-            ctx.fillStyle = arc.color;
+            ctx.arc(px, py, m.beadRadiusPx / camZoom, 0, Math.PI * 2);
+            ctx.fillStyle = palette.beadColor;
             ctx.fill();
-            ctx.strokeStyle = "#ffffff";
-            ctx.lineWidth = 1 * s;
+            ctx.strokeStyle = palette.beadHaloColor;
+            ctx.lineWidth = m.beadStrokePx / camZoom;
             ctx.stroke();
+            ctx.restore();
         }
     }
 
@@ -1467,67 +1608,83 @@ export function renderPlaybackFrameToCanvas(
         drawTruncatedText(ctx, badge.text, bx, Math.max(15 * s, by + 11 * s), bw - 8 * s);
         ctx.textAlign = "left";
     }
+    }
 
     ctx.restore();
 
-    // Map border stroke
-    drawRoundedRect(ctx, mapX, mapY, mapW, mapH, 10 * s);
-    ctx.strokeStyle = "#cbd5e1";
-    ctx.lineWidth = 1.2 * s;
-    ctx.stroke();
+    if (layoutMode === "clean") {
+        // Minimal translucent clock pill top-left in clean fullscreen mode
+        const cleanClockText = `${frame.clock.isDaytime ? "☀" : "🌙"} ${frame.clock.time} · ${frame.clock.date} · B${frame.metrics.stepIndex}/${frame.metrics.totalTicks}`;
+        ctx.font = `700 ${12.5 * s}px ${FONT_FAMILY}`;
+        const pillW = Math.min(360 * s, ctx.measureText(cleanClockText).width + 26 * s);
+        const pillH = Math.round(30 * s);
+        drawRoundedRect(ctx, 14 * s, 14 * s, pillW, pillH, 8 * s);
+        ctx.fillStyle = "rgba(15, 23, 42, 0.78)";
+        ctx.fill();
+        ctx.fillStyle = "#f8fafc";
+        ctx.textAlign = "center";
+        ctx.fillText(cleanClockText, 14 * s + pillW / 2, 14 * s + 19.5 * s);
+        ctx.textAlign = "left";
 
-    // Scientific Truthfulness Badge inside exported video
-    const truthLabel = data.meta.scientific_truth?.calibration_disclaimer || "Khám phá · Chưa hiệu chỉnh thực địa";
-    ctx.font = `600 ${9.5 * s}px ${FONT_FAMILY}`;
-    const truthW = Math.min(280 * s, ctx.measureText(`⚠ ${truthLabel}`).width + 14 * s);
-    drawRoundedRect(ctx, mapX + 10 * s, mapY + mapH - 26 * s, truthW, 18 * s, 5 * s);
-    ctx.fillStyle = "rgba(255, 251, 235, 0.92)";
-    ctx.fill();
-    ctx.strokeStyle = "#f59e0b";
-    ctx.lineWidth = 1;
-    ctx.stroke();
-    ctx.fillStyle = "#92400e";
-    drawTruncatedText(ctx, `⚠ ${truthLabel}`, mapX + 16 * s, mapY + mapH - 14 * s, truthW - 12 * s);
+        if (opts.followAgentId != null && frame.followedAgent?.agent) {
+            const followTxt = `🎯 Theo chân: #${frame.followedAgent.agent.agent_id} ${frame.followedAgent.agent.full_name}`;
+            const fPillW = Math.min(340 * s, ctx.measureText(followTxt).width + 24 * s);
+            const fX = 14 * s + pillW + 8 * s;
+            drawRoundedRect(ctx, fX, 14 * s, fPillW, pillH, 8 * s);
+            ctx.fillStyle = "rgba(37, 99, 235, 0.88)";
+            ctx.fill();
+            ctx.fillStyle = "#ffffff";
+            drawTruncatedText(ctx, followTxt, fX + 12 * s, 14 * s + 19.5 * s, fPillW - 24 * s);
+        }
+    } else {
+        // Map border stroke
+        drawRoundedRect(ctx, mapX, mapY, mapW, mapH, 10 * s);
+        ctx.strokeStyle = "#cbd5e1";
+        ctx.lineWidth = 1.2 * s;
+        ctx.stroke();
 
-    // 4. Right Column: Mini Kính X-Quang + PiP Web App + Live Events
-    if (opts.showPip) {
-        const rx = width - pad - rightPanelW;
-        const gapY = 8 * s;
-        const xrayH = Math.round(mainH * 0.27);
-        const pipH = Math.round(mainH * 0.43);
-        const cuesY = mainY + xrayH + gapY + pipH + gapY;
-        const cuesH = Math.max(80 * s, mainH - xrayH - pipH - gapY * 2);
+        // Scientific Truthfulness Badge inside exported video
+        const truthLabel = data.meta.scientific_truth?.calibration_disclaimer || "Khám phá · Chưa hiệu chỉnh thực địa";
+        ctx.font = `600 ${9.5 * s}px ${FONT_FAMILY}`;
+        const truthW = Math.min(280 * s, ctx.measureText(`⚠ ${truthLabel}`).width + 14 * s);
+        drawRoundedRect(ctx, mapX + 10 * s, mapY + mapH - 26 * s, truthW, 18 * s, 5 * s);
+        ctx.fillStyle = "rgba(255, 251, 235, 0.92)";
+        ctx.fill();
+        ctx.strokeStyle = "#f59e0b";
+        ctx.lineWidth = 1;
+        ctx.stroke();
+        ctx.fillStyle = "#92400e";
+        drawTruncatedText(ctx, `⚠ ${truthLabel}`, mapX + 16 * s, mapY + mapH - 14 * s, truthW - 12 * s);
 
-        const targetAgent = resolveMindXRayAgent(frame, opts);
-        drawMiniMindXRayCard(ctx, rx, mainY, rightPanelW, xrayH, s, targetAgent);
-        drawPipScreenshotBox(ctx, rx, mainY + xrayH + gapY, rightPanelW, pipH, s, data, frame, imageCache);
-        drawRecentCuesList(ctx, rx, cuesY, rightPanelW, cuesH, s, frame.recentCues);
+        // 4. Right Column: Mini Kính X-Quang + PiP Web App + Live Events
+        if (effectiveShowPip) {
+            const rx = width - pad - rightPanelW;
+            const gapY = 8 * s;
+            const xrayH = Math.round(mainH * 0.27);
+            const pipH = Math.round(mainH * 0.43);
+            const cuesY = mainY + xrayH + gapY + pipH + gapY;
+            const cuesH = Math.max(80 * s, mainH - xrayH - pipH - gapY * 2);
+
+            const targetAgent = resolveMindXRayAgent(frame, opts);
+            drawMiniMindXRayCard(ctx, rx, mainY, rightPanelW, xrayH, s, targetAgent);
+            drawPipScreenshotBox(ctx, rx, mainY + xrayH + gapY, rightPanelW, pipH, s, data, frame, imageCache);
+            drawRecentCuesList(ctx, rx, cuesY, rightPanelW, cuesH, s, frame.recentCues);
+        }
+
+        // 5. Compact Bottom Event Subtitle Bar (no fake browser scrubber!)
+        const barY = height - bottomH;
+        ctx.fillStyle = "#0f172a";
+        ctx.fillRect(0, barY, width, bottomH);
+
+        const progX = 16 * s;
+        const progW = width - 32 * s;
+        const latestHeadline = frame.recentCues[0]
+            ? `${frame.recentCues[0].agent_name}: ${frame.recentCues[0].summary}`
+            : `Mô phỏng ${data.meta.project_name}`;
+        ctx.fillStyle = "#e2e8f0";
+        ctx.font = `500 ${11.5 * s}px ${FONT_FAMILY}`;
+        drawTruncatedText(ctx, latestHeadline, progX, barY + Math.round(20 * s), progW);
     }
-
-    // 5. Bottom Progress Scrubber & Live Ticker Bar
-    const barY = height - bottomH;
-    ctx.fillStyle = "#0f172a";
-    ctx.fillRect(0, barY, width, bottomH);
-
-    const progX = 16 * s;
-    const progW = width - 32 * s;
-    const progY = barY + 10 * s;
-    const totalSpan = Math.max(1, data.meta.end_ms - data.meta.start_ms);
-    const pct = Math.max(0, Math.min(1, (frame.playheadMs - data.meta.start_ms) / totalSpan));
-
-    drawRoundedRect(ctx, progX, progY, progW, 6 * s, 3 * s);
-    ctx.fillStyle = "#334155";
-    ctx.fill();
-    drawRoundedRect(ctx, progX, progY, Math.max(6 * s, progW * pct), 6 * s, 3 * s);
-    ctx.fillStyle = "#38bdf8";
-    ctx.fill();
-
-    const latestHeadline = frame.recentCues[0]
-        ? `${frame.recentCues[0].agent_name}: ${frame.recentCues[0].summary}`
-        : `Đang phát lại mô phỏng ${data.meta.project_name}`;
-    ctx.fillStyle = "#e2e8f0";
-    ctx.font = `500 ${11.5 * s}px ${FONT_FAMILY}`;
-    drawTruncatedText(ctx, latestHeadline, progX, barY + 34 * s, progW);
 
     ctx.restore();
 }

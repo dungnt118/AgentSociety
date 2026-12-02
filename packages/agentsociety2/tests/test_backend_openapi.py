@@ -41,7 +41,7 @@ def test_openapi_documents_every_operation_and_parameter(
     schema: dict[str, Any],
 ) -> None:
     tags = {tag["name"] for tag in schema["tags"]}
-    assert len(tags) == 7
+    assert len(tags) == 10
     assert all(tag.get("description") for tag in schema["tags"])
     for operations in schema["paths"].values():
         for operation in operations.values():

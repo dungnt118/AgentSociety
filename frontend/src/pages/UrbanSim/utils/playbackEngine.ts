@@ -12,6 +12,7 @@ import type {
     UrbanSimCheckpoint,
     WorldEventsState,
 } from "../../../services/urbanSimApi";
+import { resolveCommArcColor } from "./commArcVisuals";
 import {
     compileUrbanWorldScene,
     type CompiledUrbanWorldScene,
@@ -699,6 +700,21 @@ export function evaluatePlaybackFrame(
             tickAg.health !== null &&
             tickAg.energy !== null &&
             tickAg.stress !== null;
+        const maxStepIdx = currentTick?.step_index ?? Number.MAX_SAFE_INTEGER;
+        const stressHistory: Array<{ step: number; stress: number; mood: number }> = [];
+        if (hasHuman) {
+            for (const tk of data.ticks || []) {
+                if (tk.step_index > maxStepIdx) break;
+                const aSnap = tk.agents?.[String(meta.agent_id)];
+                if (aSnap && aSnap.stress !== null && aSnap.stress !== undefined) {
+                    stressHistory.push({
+                        step: tk.step_index,
+                        stress: Number(aSnap.stress),
+                        mood: Number(aSnap.mood ?? 0.7),
+                    });
+                }
+            }
+        }
 
         const row: AgentStatusRow = {
             agent_id: meta.agent_id,
@@ -729,6 +745,7 @@ export function evaluatePlaybackFrame(
                       fatigue: Number(tickAg!.fatigue ?? 0),
                       social_need: 0.3,
                       life_state: lifeState,
+                      stress_history: stressHistory.slice(-16),
                   }
                 : null,
             active_segment: activeSeg
@@ -753,6 +770,11 @@ export function evaluatePlaybackFrame(
             thought_source: tickAg?.thought_source ?? null,
             active_llm_role: tickAg?.active_llm_role ?? null,
             active_llm_model: tickAg?.active_llm_model ?? null,
+            chosen_impulse: tickAg?.chosen_impulse ?? null,
+            emotion_tag: tickAg?.emotion_tag ?? null,
+            patience_remaining: tickAg?.patience_remaining ?? null,
+            contradiction_triggered: tickAg?.contradiction_triggered ?? null,
+            behavioral_lane: tickAg?.behavioral_lane ?? null,
             attention_narrowed: Boolean(tickAg?.attention_narrowed),
             routine_disrupted: Boolean(tickAg?.routine_disrupted),
             routine_disruption_reason: tickAg?.routine_disruption_reason ?? null,
@@ -817,8 +839,7 @@ export function evaluatePlaybackFrame(
         if (!fromPos || !toPos) continue;
         const progress = Math.max(0.05, Math.min(1, (playheadMs - cMs) / arcWindowMs));
         const st = (c.stream || "").toUpperCase();
-        const color =
-            st === "INCIDENT" ? "#fa541c" : st === "ATLAS" ? "#0891b2" : st === "SOCIAL" ? "#eb2f96" : "#722ed1";
+        const color = resolveCommArcColor(st);
         activeCommArcs.push({
             seq: c.seq,
             stream: st,
@@ -1069,4 +1090,84 @@ export function evaluatePlaybackFrame(
             movingCount,
         },
     };
+}
+
+function interpolateAgentAlongPolyline(
+    segment: NonNullable<AgentStatusRow["active_segment"]>,
+    visualSimEpochMs?: number | null,
+    aspectRatio = 1.6
+): { x: number; y: number; inTransit: boolean } | null {
+    const poly = segment.polyline;
+    if (!Array.isArray(poly) || poly.length < 2) return null;
+    const departMs = segment.depart_sim ? Date.parse(segment.depart_sim) : NaN;
+    const arriveMs = segment.arrive_sim ? Date.parse(segment.arrive_sim) : NaN;
+    let frac = 1;
+    let inTransit = Boolean(segment.in_transit);
+    if (
+        typeof visualSimEpochMs === "number" &&
+        Number.isFinite(visualSimEpochMs) &&
+        Number.isFinite(departMs) &&
+        Number.isFinite(arriveMs) &&
+        arriveMs > departMs
+    ) {
+        frac = Math.max(0, Math.min(1, (visualSimEpochMs - departMs) / (arriveMs - departMs)));
+        inTransit = frac > 0 && frac < 0.995;
+    } else if (inTransit) {
+        frac = 0.5;
+    }
+    const pt = interpolatePolylineAtFraction(poly, frac, aspectRatio);
+    return { x: pt.x, y: pt.y, inTransit: frac >= 1 ? false : inTransit };
+}
+
+/**
+ * Computes zone-aware radial PositionedAgent[] from live AgentStatusRow[] (shared by Live 2D & Isometric views).
+ */
+export function computeLivePositionedAgents(
+    agents: AgentStatusRow[],
+    zoneCenterMap: Map<string, [number, number]>,
+    isMobile = false,
+    visualSimEpochMs?: number | null,
+    aspectRatio = 1.6,
+    worldScene?: CompiledUrbanWorldScene | null,
+    commPartnerMap?: Map<number, number>
+): PositionedAgent[] {
+    const headingMap = new Map<number, { facingLeft: boolean; headingDeg: number }>();
+    const bases = agents.map((ag) => {
+        const zc = zoneCenterMap.get(ag.current_zone) || [50, 50];
+        let bx = typeof ag.current_x_pct === "number" ? ag.current_x_pct : zc[0];
+        let by = typeof ag.current_y_pct === "number" ? ag.current_y_pct : zc[1];
+        let inTransit = false;
+        let nextAg = ag;
+        if (ag.active_segment) {
+            const routedPoly = worldScene
+                ? routePolylineThroughCorridors(ag.active_segment.polyline, worldScene)
+                : ag.active_segment.polyline;
+            const routedSeg = { ...ag.active_segment, polyline: routedPoly };
+            nextAg = { ...ag, active_segment: routedSeg };
+            const interp = interpolateAgentAlongPolyline(routedSeg, visualSimEpochMs, aspectRatio);
+            if (interp) {
+                bx = interp.x;
+                by = interp.y;
+                inTransit = interp.inTransit;
+                if (Array.isArray(routedPoly) && routedPoly.length >= 2) {
+                    const lastPt = routedPoly[routedPoly.length - 1];
+                    const dx = Number(lastPt[0]) - bx;
+                    const dy = Number(lastPt[1]) - by;
+                    if (Math.hypot(dx, dy) > 0.05) {
+                        headingMap.set(ag.agent_id, {
+                            facingLeft: dx < -0.05,
+                            headingDeg: Math.round((Math.atan2(dy, dx) * 180) / Math.PI),
+                        });
+                    }
+                }
+            }
+        }
+        return { agent: nextAg, baseX: bx, baseY: by, inTransit };
+    });
+
+    const radial = computeRadialClusterPositions(bases, isMobile).map((p) => {
+        const hd = headingMap.get(p.agent.agent_id);
+        return hd ? { ...p, facingLeft: hd.facingLeft, headingDeg: hd.headingDeg } : p;
+    });
+    return resolveZoneAwareAgentPositions(radial, worldScene, isMobile, commPartnerMap);
 }

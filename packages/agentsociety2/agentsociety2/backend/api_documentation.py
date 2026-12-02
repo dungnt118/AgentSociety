@@ -59,6 +59,18 @@ OPENAPI_TAGS = [
         "name": "replay",
         "description": "读取实验回放：概览 → 数据集目录 → 字段与分页记录。也可按仿真步查询位置、智能体状态及环境状态，用于构建回放与分析界面。",
     },
+    {
+        "name": "Urban Simulation",
+        "description": "城市与社区多智能体仿真控制面：项目管理、人格与地图配置、运行监控、回放与能力评测。",
+    },
+    {
+        "name": "Platform Unified Resources",
+        "description": "平台统一资源库与跨项目共享配置接口（连接器、支持渠道与模板资源）。",
+    },
+    {
+        "name": "System Backup & Restore",
+        "description": "系统工作区备份归档、恢复与迁移接口。",
+    },
 ]
 
 SWAGGER_UI_PARAMETERS = {
@@ -298,26 +310,49 @@ def _describe_openapi(schema: dict[str, Any]) -> None:
     for path, operations in schema["paths"].items():
         for method, operation in operations.items():
             details = _OPERATION_DOCS.get((method, path))
-            if not details:
-                continue
-            operation["summary"], operation["description"] = details
+            if details:
+                operation["summary"], operation["description"] = details
+            else:
+                summary_text = str(operation.get("summary") or f"{method.upper()} {path}").strip()
+                raw_desc = str(operation.get("description") or summary_text).strip()
+                clean_desc = (
+                    raw_desc.replace(":param ", "")
+                    .replace(":returns:", "Returns:")
+                    .replace(":raises ", "Raises ")
+                    .replace(":meth:", "")
+                    .replace("``", "`")
+                ).strip() or summary_text
+                operation["summary"] = summary_text
+                operation["description"] = clean_desc
             if path in {"/", "/health"}:
                 operation["tags"] = ["service"]
             for parameter in operation.get("parameters", []):
-                if parameter["name"] in _PARAMETER_DOCS:
-                    description, example = _PARAMETER_DOCS[parameter["name"]]
+                pname = str(parameter.get("name") or "")
+                if pname in _PARAMETER_DOCS:
+                    description, example = _PARAMETER_DOCS[pname]
                     parameter.update(description=description, example=example)
+                else:
+                    if not parameter.get("description"):
+                        parameter["description"] = f"参数 {pname}。"
+                    if "example" not in parameter:
+                        ptype = ((parameter.get("schema") or {}).get("type") or "string")
+                        parameter["example"] = (
+                            1
+                            if ptype == "integer"
+                            else (True if ptype == "boolean" else (0.0 if ptype == "number" else "example"))
+                        )
             if path == "/health":
                 operation["responses"]["200"]["content"]["application/json"][
                     "example"
                 ] = {"status": "healthy"}
-            for status, response in operation.get("responses", {}).items():
-                if status == "200":
-                    response["description"] = details[0] + "的结果。"
-                elif status == "422":
-                    response["description"] = (
-                        "请求参数未通过校验；detail 中包含字段位置与原因。"
-                    )
+            if details:
+                for status, response in operation.get("responses", {}).items():
+                    if status == "200":
+                        response["description"] = details[0] + "的结果。"
+                    elif status == "422":
+                        response["description"] = (
+                            "请求参数未通过校验；detail 中包含字段位置与原因。"
+                        )
     for definition in schema.get("components", {}).get("schemas", {}).values():
         _describe_schema(definition)
 

@@ -574,6 +574,8 @@ class RouterBase(ABC):
                 "status": {"code": status, "message": message},
                 "attributes": {
                     "operation.type": "llm",
+                    "llm.role": "default",
+                    "llm.behavioral_lane": "cpu_tool",
                     "llm.model": model_name or "",
                     "llm.source": source,
                     "input.message_count": message_count,
