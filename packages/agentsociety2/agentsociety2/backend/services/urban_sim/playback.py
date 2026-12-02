@@ -1798,6 +1798,15 @@ def build_run_playback(
         for mv in movement_segments:
             mv.pop("wall_ms", None)
 
+        phys_assets_snap = _safe_read_json(resolved_dir / "state" / "physical_assets_state.json")
+        if not isinstance(phys_assets_snap, dict):
+            phys_assets_snap = {}
+        asset_events = [
+            ev
+            for ev in _stream_urban_events(resolved_dir / "urban_events.jsonl")
+            if str(ev.get("stream") or "").upper() == "ASSET"
+        ]
+
         payload: dict[str, Any] = {
             "meta": {
                 "project_id": project_id,
@@ -1830,6 +1839,8 @@ def build_run_playback(
             "movement_segments": movement_segments,
             "event_cues": capped_cues,
             "hotspots": hotspots,
+            "physical_assets": phys_assets_snap,
+            "asset_events": asset_events,
             "active_intervals": {
                 "raw": raw_active,
                 "paced": paced_active,

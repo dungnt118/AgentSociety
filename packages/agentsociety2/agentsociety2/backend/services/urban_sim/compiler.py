@@ -378,6 +378,7 @@ def compile_run_from_db(
     counterfactual_config: dict[str, Any] | None = None,
     run_dir: Path,
     workspace_root: Path | None = None,
+    session: Any | None = None,
 ) -> CompiledRunBundle:
     """Compile active DB configuration into clean simulation inputs under ``run_dir`` without leaking secrets."""
     run_dir = Path(run_dir).resolve()
@@ -907,6 +908,47 @@ def compile_run_from_db(
                 },
             }
         )
+
+    if bool(getattr(project, "enable_physical_assets", True)):
+        from agentsociety2.backend.services.urban_sim.domain_packs import (
+            serialize_project_assets_for_compile,
+        )
+
+        phys_bundle: dict[str, Any] = {
+            "placed_assets": [],
+            "vehicles": [],
+            "asset_definitions": {},
+        }
+        if session is not None:
+            phys_bundle = serialize_project_assets_for_compile(session, project.id)
+        else:
+            try:
+                from sqlmodel import Session as _SqlSession
+
+                eng = get_engine(workspace_root)
+                with _SqlSession(eng) as _s:
+                    phys_bundle = serialize_project_assets_for_compile(_s, project.id)
+            except Exception:
+                phys_bundle = {
+                    "placed_assets": [],
+                    "vehicles": [],
+                    "asset_definitions": {},
+                }
+        if phys_bundle["placed_assets"] or phys_bundle["vehicles"]:
+            env_modules.append(
+                {
+                    "module_type": "PhysicalAssetEnv",
+                    "kwargs": {
+                        "placed_assets": phys_bundle["placed_assets"],
+                        "vehicles": phys_bundle["vehicles"],
+                        "asset_definitions": phys_bundle["asset_definitions"],
+                        "personas": agent_directory,
+                        "events_log_path": str((run_dir / "urban_events.jsonl").resolve()),
+                        "run_dir": str(run_dir),
+                        "run_seed": int(seed_val),
+                    },
+                }
+            )
 
     receptionist_id = next(
         (p.agent_id for p in active if p.role_code == "BQL_RECEPTIONIST"),

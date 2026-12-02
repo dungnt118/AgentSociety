@@ -36,6 +36,7 @@ import {
     urbanSimApi,
     UrbanSimExperimentBatch,
     UrbanSimProjectSummary,
+    UrbanSimRun,
 } from "../../services/urbanSimApi";
 import {
     CounterfactualPreReleaseCard,
@@ -43,6 +44,7 @@ import {
 } from "./components/CounterfactualPreReleaseCard";
 import { EmpiricalCalibrationGateCard } from "./components/EmpiricalCalibrationGateCard";
 import { HumanityCharterScorecardPanel } from "./components/HumanityCharterScorecardPanel";
+import { ShockVerificationPanel } from "./components/ShockVerificationPanel";
 
 const { Title, Text } = Typography;
 
@@ -60,6 +62,7 @@ const ExperimentLabPage: React.FC = () => {
 
     const [project, setProject] = useState<UrbanSimProjectSummary | null>(null);
     const [batches, setBatches] = useState<UrbanSimExperimentBatch[]>([]);
+    const [projectRuns, setProjectRuns] = useState<UrbanSimRun[]>([]);
     const [dashboards, setDashboards] = useState<ResearchDashboardConfig[]>([]);
     const [userSelectedBatchId, setUserSelectedBatchId] = useState<string | null>(null);
     const selectedBatchId = initialBatchId ?? userSelectedBatchId;
@@ -73,13 +76,15 @@ const ExperimentLabPage: React.FC = () => {
         if (!projectId) return;
         setLoading(true);
         try {
-            const [proj, list, dashRes] = await Promise.all([
+            const [proj, list, dashRes, runList] = await Promise.all([
                 urbanSimApi.getProject(projectId),
                 urbanSimApi.listExperimentBatches(projectId),
                 urbanSimApi.listResearchDashboards(projectId).catch(() => ({ dashboards: [], total_active_personas: 0 })),
+                urbanSimApi.listRuns(projectId).catch(() => []),
             ]);
             setProject(proj);
             setBatches(list);
+            setProjectRuns(runList);
             setDashboards(dashRes.dashboards || []);
             if (!userSelectedBatchId && !initialBatchId && list.length > 0) {
                 setUserSelectedBatchId(list[0].id);
@@ -759,6 +764,12 @@ const ExperimentLabPage: React.FC = () => {
                     </Card>
                 </Form>
             </Modal>
+
+            {projectId && (
+                <div style={{ marginTop: 16 }}>
+                    <ShockVerificationPanel projectId={projectId} runs={projectRuns} />
+                </div>
+            )}
         </div>
     );
 };

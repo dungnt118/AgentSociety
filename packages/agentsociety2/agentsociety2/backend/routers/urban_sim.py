@@ -481,6 +481,9 @@ def _serialize_project_summary(
         ).model_dump(mode="json"),
         "sim_days": int(getattr(project, "sim_days", 1) or 1),
         "enable_emergency_skills": bool(getattr(project, "enable_emergency_skills", False)),
+        "domain_pack_key": getattr(project, "domain_pack_key", None),
+        "enable_physical_assets": bool(getattr(project, "enable_physical_assets", True)),
+        "blueprint_version": int(getattr(project, "blueprint_version", 1) or 1),
         "stats": {
             "total_personas": len(personas),
             "active_personas": sum(1 for p in personas if p.is_active),
@@ -537,6 +540,8 @@ class ProjectCreateRequest(BaseModel):
     humanity_mechanics_config: dict[str, Any] | None = None
     sim_days: int = Field(1, ge=1, le=30)
     enable_emergency_skills: bool = False
+    domain_pack_key: str | None = None
+    enable_physical_assets: bool = True
     seed_mulberrylane_template: bool = False
 
 
@@ -1013,6 +1018,8 @@ async def create_project(payload: ProjectCreateRequest):
             ),
             sim_days=int(payload.sim_days),
             enable_emergency_skills=bool(payload.enable_emergency_skills),
+            domain_pack_key=(payload.domain_pack_key or ("urban_residential_ops_v1" if payload.seed_mulberrylane_template else None)),
+            enable_physical_assets=bool(payload.enable_physical_assets),
         )
         session.add(project)
         session.flush()
@@ -1080,6 +1087,23 @@ async def create_project(payload: ProjectCreateRequest):
             blocked_keywords_json=json.dumps(init_web_profile.blocked_keywords, ensure_ascii=False),
         )
         session.add(atlas_row)
+        session.flush()
+        eff_pack_key = payload.domain_pack_key or (
+            "urban_residential_ops_v1" if payload.seed_mulberrylane_template else None
+        )
+        if eff_pack_key:
+            from agentsociety2.backend.services.urban_sim.domain_packs import (
+                apply_domain_pack_to_project,
+                ensure_builtin_domain_packs,
+            )
+
+            ensure_builtin_domain_packs(session)
+            try:
+                apply_domain_pack_to_project(
+                    session, project, eff_pack_key.strip(), replace_existing=False
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
         session.commit()
         session.refresh(project)
         return {"success": True, "project": _serialize_project_summary(session, project)}
@@ -5204,6 +5228,8 @@ async def get_run_state(
         "applied_commands": [c for c in commands_list if str(c.get("status") or "").upper() == "APPLIED"],
     }
 
+    physical_assets_snap = _read_json_file(run_dir / "state" / "physical_assets_state.json") or None
+
     if since_seq is not None:
         delta_agents = (
             agent_statuses
@@ -5224,6 +5250,7 @@ async def get_run_state(
             "social_summary": social_summary,
             "scientific_truth": scientific_truth,
             "world_events": world_events_payload,
+            "physical_assets": physical_assets_snap,
             "zones": [] if delta_incremental else zone_cards,
             "checkpoints": [] if delta_incremental else checkpoint_cards,
             "agent_statuses": delta_agents,
@@ -5246,6 +5273,7 @@ async def get_run_state(
         "social_summary": social_summary,
         "scientific_truth": scientific_truth,
         "world_events": world_events_payload,
+        "physical_assets": physical_assets_snap,
         "zones": zone_cards,
         "checkpoints": checkpoint_cards,
         "agent_statuses": agent_statuses,
@@ -8885,6 +8913,744 @@ async def export_run_research_dashboard(
                 "Content-Disposition": f'attachment; filename="{run_id}_{dashboard_id}.csv"'
             },
         )
+
+
+# ==================== PHASE 1: DOMAIN PACKS, PHYSICAL ASSETS & VEHICLE FLEET (WI-03) ====================
+
+
+class ApplyDomainPackRequest(BaseModel):
+    pack_key: str = Field(..., min_length=1, max_length=120)
+    replace_existing: bool = False
+
+
+class PlacedAssetCreateRequest(BaseModel):
+    asset_code: str | None = Field(None, max_length=120)
+    asset_key: str = Field(..., min_length=1, max_length=120)
+    name: str = Field(..., min_length=1, max_length=200)
+    category: Literal["portable_tool", "infrastructure", "vehicle", "cosmetic_prop"] = "portable_tool"
+    icon_emoji: str = "📦"
+    zone_key: str = Field(..., min_length=1, max_length=120)
+    x_pct: float = Field(50.0, ge=0.0, le=100.0)
+    y_pct: float = Field(50.0, ge=0.0, le=100.0)
+    floor: int = 0
+    status: Literal["AVAILABLE", "CHECKED_OUT", "DEPLOYED", "IN_USE", "BROKEN", "MAINTENANCE"] = "AVAILABLE"
+    durability: float = Field(100.0, ge=0.0, le=1000.0)
+    queue_capacity: int = Field(0, ge=0, le=500)
+    properties: dict[str, Any] = Field(default_factory=dict)
+
+
+class PlacedAssetUpdateRequest(BaseModel):
+    name: str | None = Field(None, min_length=1, max_length=200)
+    zone_key: str | None = Field(None, min_length=1, max_length=120)
+    x_pct: float | None = Field(None, ge=0.0, le=100.0)
+    y_pct: float | None = Field(None, ge=0.0, le=100.0)
+    floor: int | None = None
+    status: Literal["AVAILABLE", "CHECKED_OUT", "DEPLOYED", "IN_USE", "BROKEN", "MAINTENANCE"] | None = None
+    durability: float | None = Field(None, ge=0.0, le=1000.0)
+    queue_capacity: int | None = Field(None, ge=0, le=500)
+    properties: dict[str, Any] | None = None
+
+
+class VehicleCreateRequest(BaseModel):
+    vehicle_code: str | None = Field(None, max_length=120)
+    asset_key: str = Field(..., min_length=1, max_length=120)
+    name: str = Field(..., min_length=1, max_length=200)
+    vehicle_type: Literal["motorbike", "car", "service_ev", "emergency", "utility"] = "service_ev"
+    icon_emoji: str = "🚗"
+    zone_key: str = Field(..., min_length=1, max_length=120)
+    x_pct: float = Field(50.0, ge=0.0, le=100.0)
+    y_pct: float = Field(50.0, ge=0.0, le=100.0)
+    floor: int = 0
+    speed_mps: float = Field(6.0, ge=0.5, le=50.0)
+    capacity: int = Field(2, ge=1, le=60)
+    fuel_or_battery_pct: float = Field(100.0, ge=0.0, le=100.0)
+    status: Literal["PARKED", "IN_USE", "BROKEN", "MAINTENANCE"] = "PARKED"
+    properties: dict[str, Any] = Field(default_factory=dict)
+
+
+class VehicleUpdateRequest(BaseModel):
+    name: str | None = Field(None, min_length=1, max_length=200)
+    zone_key: str | None = Field(None, min_length=1, max_length=120)
+    x_pct: float | None = Field(None, ge=0.0, le=100.0)
+    y_pct: float | None = Field(None, ge=0.0, le=100.0)
+    floor: int | None = None
+    speed_mps: float | None = Field(None, ge=0.5, le=50.0)
+    capacity: int | None = Field(None, ge=1, le=60)
+    fuel_or_battery_pct: float | None = Field(None, ge=0.0, le=100.0)
+    status: Literal["PARKED", "IN_USE", "BROKEN", "MAINTENANCE"] | None = None
+    properties: dict[str, Any] | None = None
+
+
+def _serialize_placed_asset(row: Any) -> dict[str, Any]:
+    return {
+        "id": row.id,
+        "project_id": row.project_id,
+        "asset_code": row.asset_code,
+        "asset_key": row.asset_key,
+        "name": row.name,
+        "category": row.category,
+        "icon_emoji": row.icon_emoji,
+        "zone_key": row.zone_key,
+        "x_pct": float(row.x_pct),
+        "y_pct": float(row.y_pct),
+        "floor": int(row.floor),
+        "status": row.status,
+        "durability": float(row.durability),
+        "queue_capacity": int(row.queue_capacity),
+        "holder_agent_id": row.holder_agent_id,
+        "properties": _parse_json_dict(row.properties_json),
+        "created_at": row.created_at,
+        "updated_at": row.updated_at,
+    }
+
+
+def _serialize_vehicle(row: Any) -> dict[str, Any]:
+    return {
+        "id": row.id,
+        "project_id": row.project_id,
+        "vehicle_code": row.vehicle_code,
+        "asset_key": row.asset_key,
+        "name": row.name,
+        "vehicle_type": row.vehicle_type,
+        "icon_emoji": row.icon_emoji,
+        "zone_key": row.zone_key,
+        "x_pct": float(row.x_pct),
+        "y_pct": float(row.y_pct),
+        "floor": int(row.floor),
+        "speed_mps": float(row.speed_mps),
+        "capacity": int(row.capacity),
+        "fuel_or_battery_pct": float(row.fuel_or_battery_pct),
+        "status": row.status,
+        "driver_agent_id": row.driver_agent_id,
+        "properties": _parse_json_dict(row.properties_json),
+        "created_at": row.created_at,
+        "updated_at": row.updated_at,
+    }
+
+
+@router.get("/domain-packs")
+async def get_domain_packs():
+    """Liệt kê tất cả Business Domain Packs và thư viện vật thể vật lý kèm theo."""
+    from agentsociety2.backend.services.urban_sim.domain_packs import list_domain_packs
+
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        items = list_domain_packs(session)
+        return {"success": True, "items": items}
+
+
+@router.post("/domain-packs")
+async def create_custom_domain_pack(manifest: dict[str, Any]):
+    """Đăng ký mới hoặc cập nhật một Business Domain Pack tùy chỉnh."""
+    from agentsociety2.backend.services.urban_sim.domain_packs import register_custom_domain_pack
+
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        try:
+            pack = register_custom_domain_pack(session, manifest)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Manifest Domain Pack không hợp lệ: {exc}") from exc
+        return {"success": True, "pack": pack}
+
+
+@router.post("/projects/{project_id}/domain-pack/apply")
+async def apply_project_domain_pack(project_id: str, payload: ApplyDomainPackRequest):
+    """Áp dụng Business Domain Pack (vật thể + đội xe mặc định) vào dự án."""
+    from agentsociety2.backend.services.urban_sim.domain_packs import apply_domain_pack_to_project
+
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        project = _require_project(session, project_id)
+        try:
+            summary = apply_domain_pack_to_project(
+                session,
+                project,
+                payload.pack_key.strip(),
+                replace_existing=bool(payload.replace_existing),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        session.commit()
+        return {"success": True, "result": summary}
+
+
+@router.get("/projects/{project_id}/assets")
+async def list_project_assets(project_id: str):
+    """Liệt kê các vật thể/dụng cụ/hạ tầng vật lý đã đặt trên bản đồ dự án."""
+    from agentsociety2.backend.services.urban_sim.db import UrbanSimPlacedAsset
+
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        _require_project(session, project_id)
+        rows = session.exec(
+            select(UrbanSimPlacedAsset)
+            .where(UrbanSimPlacedAsset.project_id == project_id)
+            .order_by(UrbanSimPlacedAsset.category, UrbanSimPlacedAsset.asset_code)
+        ).all()
+        return {"success": True, "items": [_serialize_placed_asset(r) for r in rows]}
+
+
+@router.post("/projects/{project_id}/assets")
+async def create_project_asset(project_id: str, payload: PlacedAssetCreateRequest):
+    """Đặt mới một vật thể/công cụ/hạ tầng lên bản đồ 2D của dự án."""
+    import uuid as _uuid
+    from agentsociety2.backend.services.urban_sim.db import UrbanSimPlacedAsset
+
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        project = _require_project(session, project_id)
+        acode = (payload.asset_code or "").strip() or f"AST-{payload.asset_key[:8].upper()}-{_uuid.uuid4().hex[:4].upper()}"
+        dup = session.exec(
+            select(UrbanSimPlacedAsset).where(
+                UrbanSimPlacedAsset.project_id == project_id,
+                UrbanSimPlacedAsset.asset_code == acode,
+            )
+        ).first()
+        if dup is not None:
+            raise HTTPException(status_code=409, detail=f"Mã vật thể '{acode}' đã tồn tại trong dự án.")
+        row = UrbanSimPlacedAsset(
+            project_id=project_id,
+            asset_code=acode,
+            asset_key=payload.asset_key.strip(),
+            name=payload.name.strip(),
+            category=payload.category,
+            icon_emoji=payload.icon_emoji.strip() or "📦",
+            zone_key=payload.zone_key.strip(),
+            x_pct=round(float(payload.x_pct), 2),
+            y_pct=round(float(payload.y_pct), 2),
+            floor=int(payload.floor),
+            status=payload.status,
+            durability=float(payload.durability),
+            queue_capacity=int(payload.queue_capacity),
+            properties_json=json.dumps(payload.properties or {}, ensure_ascii=False),
+        )
+        session.add(row)
+        project.blueprint_version = int(getattr(project, "blueprint_version", 1) or 1) + 1
+        project.updated_at = _utcnow_iso()
+        session.add(project)
+        session.commit()
+        session.refresh(row)
+        return {"success": True, "asset": _serialize_placed_asset(row)}
+
+
+@router.put("/projects/{project_id}/assets/{asset_id}")
+async def update_project_asset(project_id: str, asset_id: str, payload: PlacedAssetUpdateRequest):
+    """Cập nhật vị trí (x_pct, y_pct, floor, zone_key) hoặc thuộc tính vật thể trên bản đồ."""
+    from agentsociety2.backend.services.urban_sim.db import UrbanSimPlacedAsset
+
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        project = _require_project(session, project_id)
+        row = session.get(UrbanSimPlacedAsset, asset_id)
+        if row is None or row.project_id != project_id:
+            raise HTTPException(status_code=404, detail="Không tìm thấy vật thể.")
+        if payload.name is not None:
+            row.name = payload.name.strip()
+        if payload.zone_key is not None:
+            row.zone_key = payload.zone_key.strip()
+        if payload.x_pct is not None:
+            row.x_pct = round(float(payload.x_pct), 2)
+        if payload.y_pct is not None:
+            row.y_pct = round(float(payload.y_pct), 2)
+        if payload.floor is not None:
+            row.floor = int(payload.floor)
+        if payload.status is not None:
+            row.status = payload.status
+        if payload.durability is not None:
+            row.durability = float(payload.durability)
+        if payload.queue_capacity is not None:
+            row.queue_capacity = int(payload.queue_capacity)
+        if payload.properties is not None:
+            row.properties_json = json.dumps(payload.properties, ensure_ascii=False)
+        row.updated_at = _utcnow_iso()
+        session.add(row)
+        project.blueprint_version = int(getattr(project, "blueprint_version", 1) or 1) + 1
+        project.updated_at = _utcnow_iso()
+        session.add(project)
+        session.commit()
+        session.refresh(row)
+        return {"success": True, "asset": _serialize_placed_asset(row)}
+
+
+@router.delete("/projects/{project_id}/assets/{asset_id}")
+async def delete_project_asset(project_id: str, asset_id: str):
+    """Xóa một vật thể khỏi bản đồ dự án."""
+    from agentsociety2.backend.services.urban_sim.db import UrbanSimPlacedAsset
+
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        project = _require_project(session, project_id)
+        row = session.get(UrbanSimPlacedAsset, asset_id)
+        if row is None or row.project_id != project_id:
+            raise HTTPException(status_code=404, detail="Không tìm thấy vật thể.")
+        session.delete(row)
+        project.blueprint_version = int(getattr(project, "blueprint_version", 1) or 1) + 1
+        project.updated_at = _utcnow_iso()
+        session.add(project)
+        session.commit()
+        return {"success": True, "deleted_id": asset_id}
+
+
+@router.get("/projects/{project_id}/vehicles")
+async def list_project_vehicles(project_id: str):
+    """Liệt kê đội phương tiện đã đặt trong dự án."""
+    from agentsociety2.backend.services.urban_sim.db import UrbanSimVehicleFleet
+
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        _require_project(session, project_id)
+        rows = session.exec(
+            select(UrbanSimVehicleFleet)
+            .where(UrbanSimVehicleFleet.project_id == project_id)
+            .order_by(UrbanSimVehicleFleet.vehicle_code)
+        ).all()
+        return {"success": True, "items": [_serialize_vehicle(r) for r in rows]}
+
+
+@router.post("/projects/{project_id}/vehicles")
+async def create_project_vehicle(project_id: str, payload: VehicleCreateRequest):
+    """Thêm mới một phương tiện vào bản đồ dự án."""
+    import uuid as _uuid
+    from agentsociety2.backend.services.urban_sim.db import UrbanSimVehicleFleet
+
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        project = _require_project(session, project_id)
+        vcode = (payload.vehicle_code or "").strip() or f"VEH-{payload.vehicle_type[:6].upper()}-{_uuid.uuid4().hex[:4].upper()}"
+        dup = session.exec(
+            select(UrbanSimVehicleFleet).where(
+                UrbanSimVehicleFleet.project_id == project_id,
+                UrbanSimVehicleFleet.vehicle_code == vcode,
+            )
+        ).first()
+        if dup is not None:
+            raise HTTPException(status_code=409, detail=f"Mã phương tiện '{vcode}' đã tồn tại trong dự án.")
+        row = UrbanSimVehicleFleet(
+            project_id=project_id,
+            vehicle_code=vcode,
+            asset_key=payload.asset_key.strip(),
+            name=payload.name.strip(),
+            vehicle_type=payload.vehicle_type,
+            icon_emoji=payload.icon_emoji.strip() or "🚗",
+            zone_key=payload.zone_key.strip(),
+            x_pct=round(float(payload.x_pct), 2),
+            y_pct=round(float(payload.y_pct), 2),
+            floor=int(payload.floor),
+            speed_mps=float(payload.speed_mps),
+            capacity=int(payload.capacity),
+            fuel_or_battery_pct=float(payload.fuel_or_battery_pct),
+            status=payload.status,
+            properties_json=json.dumps(payload.properties or {}, ensure_ascii=False),
+        )
+        session.add(row)
+        project.blueprint_version = int(getattr(project, "blueprint_version", 1) or 1) + 1
+        project.updated_at = _utcnow_iso()
+        session.add(project)
+        session.commit()
+        session.refresh(row)
+        return {"success": True, "vehicle": _serialize_vehicle(row)}
+
+
+@router.put("/projects/{project_id}/vehicles/{vehicle_id}")
+async def update_project_vehicle(project_id: str, vehicle_id: str, payload: VehicleUpdateRequest):
+    """Cập nhật vị trí hoặc thuộc tính phương tiện trên bản đồ."""
+    from agentsociety2.backend.services.urban_sim.db import UrbanSimVehicleFleet
+
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        project = _require_project(session, project_id)
+        row = session.get(UrbanSimVehicleFleet, vehicle_id)
+        if row is None or row.project_id != project_id:
+            raise HTTPException(status_code=404, detail="Không tìm thấy phương tiện.")
+        if payload.name is not None:
+            row.name = payload.name.strip()
+        if payload.zone_key is not None:
+            row.zone_key = payload.zone_key.strip()
+        if payload.x_pct is not None:
+            row.x_pct = round(float(payload.x_pct), 2)
+        if payload.y_pct is not None:
+            row.y_pct = round(float(payload.y_pct), 2)
+        if payload.floor is not None:
+            row.floor = int(payload.floor)
+        if payload.speed_mps is not None:
+            row.speed_mps = float(payload.speed_mps)
+        if payload.capacity is not None:
+            row.capacity = int(payload.capacity)
+        if payload.fuel_or_battery_pct is not None:
+            row.fuel_or_battery_pct = float(payload.fuel_or_battery_pct)
+        if payload.status is not None:
+            row.status = payload.status
+        if payload.properties is not None:
+            row.properties_json = json.dumps(payload.properties, ensure_ascii=False)
+        row.updated_at = _utcnow_iso()
+        session.add(row)
+        project.blueprint_version = int(getattr(project, "blueprint_version", 1) or 1) + 1
+        project.updated_at = _utcnow_iso()
+        session.add(project)
+        session.commit()
+        session.refresh(row)
+        return {"success": True, "vehicle": _serialize_vehicle(row)}
+
+
+@router.delete("/projects/{project_id}/vehicles/{vehicle_id}")
+async def delete_project_vehicle(project_id: str, vehicle_id: str):
+    """Xóa một phương tiện khỏi dự án."""
+    from agentsociety2.backend.services.urban_sim.db import UrbanSimVehicleFleet
+
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        project = _require_project(session, project_id)
+        row = session.get(UrbanSimVehicleFleet, vehicle_id)
+        if row is None or row.project_id != project_id:
+            raise HTTPException(status_code=404, detail="Không tìm thấy phương tiện.")
+        session.delete(row)
+        project.blueprint_version = int(getattr(project, "blueprint_version", 1) or 1) + 1
+        project.updated_at = _utcnow_iso()
+        session.add(project)
+        session.commit()
+        return {"success": True, "deleted_id": vehicle_id}
+
+
+# ==================== PHASE 2: 5-GATE SHOCK VERIFICATION & PROGRESSIVE LAB MEMORY (WI-05) ====================
+
+
+class VerifyShockRequest(BaseModel):
+    baseline_run_id: str | None = None
+    inject_step: int = Field(1, ge=0, le=10000)
+    k_bootstrap: int = Field(10, ge=10, le=500)
+
+
+class LabMemoryIngestRequest(BaseModel):
+    content: str = Field(..., min_length=2, max_length=4000)
+    source_type: Literal["ai_synthetic", "run_extraction", "user_note"] = "user_note"
+    persona_agent_id: int | None = None
+    role_code: str | None = None
+    topic: str = Field("general", max_length=80)
+
+
+class LabMemoryGenerateRequest(BaseModel):
+    seed: int = Field(42, ge=0, le=2_147_483_647)
+    count: int = Field(6, ge=1, le=20)
+
+
+@router.post("/projects/{project_id}/runs/{run_id}/verify-shock")
+async def verify_run_shock(project_id: str, run_id: str, payload: VerifyShockRequest | None = None):
+    """Chạy bộ kiểm chứng 5 cổng sau tiêm sự kiện (readonly=True, 0-byte mutation, INV-H05/H06/H07)."""
+    from agentsociety2.evaluation.shock_verification import verify_shock_run
+
+    req = payload or VerifyShockRequest()
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        _, _, run_dir = _require_run_and_dir(session, ws, project_id, run_id)
+        base_dir = None
+        if req.baseline_run_id:
+            _, _, base_dir = _require_run_and_dir(session, ws, project_id, req.baseline_run_id)
+    report = verify_shock_run(
+        run_dir,
+        baseline_run_dir=base_dir,
+        inject_step=int(req.inject_step),
+        k_bootstrap=int(req.k_bootstrap),
+    )
+    return {"success": True, "report": report}
+
+
+@router.get("/projects/{project_id}/lab-memory")
+async def get_project_lab_memory(project_id: str, limit: int = Query(100, ge=1, le=500)):
+    """Liệt kê Bộ nhớ Phòng Lab tích lũy (luôn gắn nhãn UNVERIFIED_EXPLORATORY, LRU/quota 500 bản ghi)."""
+    from agentsociety2.backend.services.urban_sim.progressive_lab_memory import list_lab_memory
+
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        _require_project(session, project_id)
+        data = list_lab_memory(session, project_id, limit=limit)
+        return {"success": True, **data}
+
+
+@router.post("/projects/{project_id}/lab-memory/ingest")
+async def ingest_project_lab_memory(project_id: str, payload: LabMemoryIngestRequest):
+    """Nạp ghi chú/quan sát vận hành mới vào Bộ nhớ Phòng Lab (tự ẩn danh PII, ép nhãn UNVERIFIED_EXPLORATORY)."""
+    from agentsociety2.backend.services.urban_sim.progressive_lab_memory import ingest_lab_memory_note
+
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        _require_project(session, project_id)
+        try:
+            res = ingest_lab_memory_note(
+                session,
+                project_id,
+                content=payload.content,
+                source_type=payload.source_type,
+                persona_agent_id=payload.persona_agent_id,
+                role_code=payload.role_code,
+                topic=payload.topic,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        session.commit()
+        return {"success": True, **res}
+
+
+@router.post("/projects/{project_id}/lab-memory/generate")
+async def generate_project_lab_memory(project_id: str, payload: LabMemoryGenerateRequest | None = None):
+    """AI chủ động sinh dữ liệu phòng lab tổng hợp theo ngữ cảnh dự án (luôn gắn UNVERIFIED_EXPLORATORY)."""
+    from agentsociety2.backend.services.urban_sim.progressive_lab_memory import generate_synthetic_lab_records
+
+    req = payload or LabMemoryGenerateRequest()
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        _require_project(session, project_id)
+        res = generate_synthetic_lab_records(session, project_id, seed=req.seed, count=req.count)
+        session.commit()
+        return {"success": True, **res}
+
+
+@router.post("/projects/{project_id}/lab-memory/extract-run/{run_id}")
+async def extract_project_lab_memory_from_run(project_id: str, run_id: str):
+    """Đúc kết tự động mẫu hành vi từ 1 Run đã chạy vào Bộ nhớ Phòng Lab (readonly=True)."""
+    from agentsociety2.backend.services.urban_sim.progressive_lab_memory import extract_lab_patterns_from_run
+
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        _require_project(session, project_id)
+        _, _, run_dir = _require_run_and_dir(session, ws, project_id, run_id)
+        res = extract_lab_patterns_from_run(session, project_id, run_dir)
+        session.commit()
+        return {"success": True, **res}
+
+
+@router.delete("/projects/{project_id}/lab-memory/{record_id}")
+async def delete_project_lab_memory_record(project_id: str, record_id: str):
+    """Xóa một bản ghi khỏi Bộ nhớ Phòng Lab."""
+    from agentsociety2.backend.services.urban_sim.db import UrbanSimLabMemoryRecord
+
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        _require_project(session, project_id)
+        row = session.get(UrbanSimLabMemoryRecord, record_id)
+        if row is None or row.project_id != project_id:
+            raise HTTPException(status_code=404, detail="Không tìm thấy bản ghi Bộ nhớ Phòng Lab.")
+        session.delete(row)
+        session.commit()
+        return {"success": True, "deleted_id": record_id}
+
+
+# ==================== PHASE 3 (WI-07): SCENARIO BLUEPRINT V2, .ASPACK.ZIP & AI MULTIMODAL CO-SETUP ====================
+
+
+class StudioAiDraftRequest(BaseModel):
+    prompt: str = ""
+    image_base64: str | None = None
+    image_filename: str | None = None
+    csv_text: str | None = None
+    csv_filename: str | None = None
+    extra_filenames: list[str] = Field(default_factory=list)
+    target_scopes: list[str] = Field(default_factory=lambda: ["zones", "assets", "personas", "events"])
+
+
+class StudioApplyDiffRequest(BaseModel):
+    expected_version: int = Field(..., ge=1)
+    draft_blueprint: dict[str, Any]
+    reason: str = "studio_apply"
+    merge_mode: str = "merge"
+
+
+class StudioUndoRequest(BaseModel):
+    expected_version: int | None = Field(default=None, ge=1)
+
+
+@router.get("/projects/{project_id}/blueprint")
+async def get_project_blueprint(project_id: str):
+    """Đọc ScenarioBlueprint v2 SSOT (0 bí mật *_enc) + danh sách Undo Snapshots."""
+    from agentsociety2.backend.services.urban_sim.scenario_blueprint import (
+        build_scenario_blueprint_v2,
+        list_undo_snapshots,
+    )
+
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        bp = build_scenario_blueprint_v2(session, project_id, strip_pii=True)
+        snaps = list_undo_snapshots(session, project_id)
+        return {
+            "success": True,
+            "blueprint_version": bp["blueprint_version"],
+            "blueprint": bp,
+            "snapshots": snaps,
+        }
+
+
+@router.get("/projects/{project_id}/blueprint/export")
+async def export_project_aspack(project_id: str):
+    """Xuất gói ScenarioBlueprint v2 (.aspack.zip) tẩy sạch 100% *_enc & PII kèm SHA-256 manifest (FND-03)."""
+    from agentsociety2.backend.services.urban_sim.scenario_blueprint import export_aspack_zip_bytes
+
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        zip_bytes, manifest = export_aspack_zip_bytes(session, project_id)
+    slug = str(manifest.get("project_slug") or project_id)
+    ver = int(manifest.get("blueprint_version") or 1)
+    fname = f"{slug}-v{ver}.aspack.zip"
+    return Response(
+        content=zip_bytes,
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": f'attachment; filename="{fname}"',
+            "X-Aspack-Sha256": str(manifest.get("sha256") or ""),
+        },
+    )
+
+
+@router.post("/projects/{project_id}/blueprint/import")
+async def import_project_aspack(
+    project_id: str,
+    file: UploadFile = File(...),
+    expected_version: int | None = Query(default=None, ge=1),
+    merge_mode: str = Query(default="replace"),
+):
+    """Nhập .aspack.zip an toàn qua staging dir + path_security + SHA-256 + 1 SQLite transaction (FND-03)."""
+    from agentsociety2.backend.services.urban_sim.scenario_blueprint import import_aspack_zip_atomic
+
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(status_code=400, detail="Tệp .aspack.zip rỗng.")
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        res = import_aspack_zip_atomic(
+            session,
+            project_id,
+            raw,
+            workspace_root=ws,
+            expected_version=expected_version,
+            merge_mode=merge_mode if merge_mode in {"replace", "merge"} else "replace",
+        )
+        session.commit()
+        return {"success": True, **res}
+
+
+@router.post("/projects/{project_id}/studio/ai-draft")
+async def generate_studio_ai_draft(project_id: str, payload: StudioAiDraftRequest):
+    """AI Multimodal Co-Setup v1 (chỉ Ảnh + Văn bản + CSV theo DEC-05) -> Staging Draft + Visual Diff Trước/Sau."""
+    from agentsociety2.backend.services.urban_sim.ai_multimodal_cosetup import (
+        generate_multimodal_cosetup_draft,
+    )
+
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        res = generate_multimodal_cosetup_draft(
+            session,
+            project_id,
+            prompt=payload.prompt,
+            image_base64=payload.image_base64,
+            image_filename=payload.image_filename,
+            csv_text=payload.csv_text,
+            csv_filename=payload.csv_filename,
+            extra_filenames=payload.extra_filenames,
+            target_scopes=payload.target_scopes,
+        )
+        return {"success": True, **res}
+
+
+@router.post("/projects/{project_id}/studio/apply-diff")
+async def apply_studio_blueprint_diff(project_id: str, payload: StudioApplyDiffRequest):
+    """Áp dụng Staging Draft vào Dự án với Optimistic Lock blueprint_version (409 nếu xung đột) + Undo Snapshot."""
+    from agentsociety2.backend.services.urban_sim.scenario_blueprint import (
+        apply_blueprint_draft_atomic,
+    )
+
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        res = apply_blueprint_draft_atomic(
+            session,
+            project_id,
+            payload.draft_blueprint,
+            expected_version=payload.expected_version,
+            reason=payload.reason,
+            merge_mode=payload.merge_mode if payload.merge_mode in {"replace", "merge"} else "merge",
+        )
+        session.commit()
+        return {"success": True, **res}
+
+
+@router.get("/projects/{project_id}/studio/snapshots")
+async def list_project_studio_snapshots(project_id: str):
+    """Liệt kê lịch sử Undo Snapshots của Scenario Studio."""
+    from agentsociety2.backend.services.urban_sim.scenario_blueprint import list_undo_snapshots
+
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        items = list_undo_snapshots(session, project_id)
+        return {"success": True, "items": items}
+
+
+@router.post("/projects/{project_id}/studio/undo/{snapshot_id}")
+async def undo_project_studio_snapshot(
+    project_id: str,
+    snapshot_id: str,
+    payload: StudioUndoRequest | None = None,
+):
+    """Hoàn tác nguyên tử ScenarioBlueprint v2 về một bản lưu Undo trước đó."""
+    from agentsociety2.backend.services.urban_sim.scenario_blueprint import undo_to_snapshot_atomic
+
+    req = payload or StudioUndoRequest()
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        res = undo_to_snapshot_atomic(
+            session,
+            project_id,
+            snapshot_id,
+            expected_version=req.expected_version,
+        )
+        session.commit()
+        return {"success": True, **res}
+
+
 
 
 

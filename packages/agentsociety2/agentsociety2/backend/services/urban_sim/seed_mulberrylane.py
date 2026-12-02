@@ -925,6 +925,15 @@ def ensure_mulberrylane_seed(workspace_root: Path | None = None) -> UrbanSimProj
         )
 
         backfill_mulberrylane_identity_specs(session, project.id)
+        from agentsociety2.backend.services.urban_sim.domain_packs import (
+            apply_domain_pack_to_project,
+            ensure_builtin_domain_packs,
+        )
+
+        ensure_builtin_domain_packs(session)
+        apply_domain_pack_to_project(
+            session, project, "urban_residential_ops_v1", replace_existing=False
+        )
         session.commit()
         session.refresh(project)
         return project

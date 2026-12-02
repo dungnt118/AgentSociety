@@ -105,6 +105,9 @@ export interface UrbanSimProjectSummary {
     humanity_mechanics_config?: HumanityMechanicsConfig;
     sim_days?: number;
     enable_emergency_skills?: boolean;
+    domain_pack_key?: string | null;
+    enable_physical_assets?: boolean;
+    blueprint_version?: number;
     stats: UrbanSimProjectStats;
     latest_run: UrbanSimRun | null;
     created_at: string;
@@ -1890,6 +1893,7 @@ export interface UrbanSimRunState {
     };
     scientific_truth?: RunScientificTruthSummary | null;
     world_events?: WorldEventsState;
+    physical_assets?: PhysicalAssetsLiveSnapshot | null;
     zones: ZoneTopologyCard[];
     checkpoints?: UrbanSimCheckpoint[];
     recent_movements?: RecentMovementEvent[];
@@ -3116,6 +3120,8 @@ export const urbanSimApi = {
             slug: string;
             name: string;
             web_app_preset?: WebAppPresetKey;
+            domain_pack_key?: string | null;
+            enable_physical_assets?: boolean;
             seed_mulberrylane_template?: boolean;
         }
     ): Promise<UrbanSimProjectSummary> => {
@@ -4050,9 +4056,28 @@ export const urbanSimApi = {
         runId: string,
         payload: {
             command_id?: string;
+            injection_tier?: "zone" | "point_asset" | "agent_group" | "domino";
             template_key: string;
             target_zones?: string[];
             target_checkpoints?: string[];
+            target_x_pct?: number;
+            target_y_pct?: number;
+            target_floor?: number;
+            target_asset_code?: string;
+            target_vehicle_code?: string;
+            asset_damage_delta?: number;
+            asset_force_status?: string;
+            target_agent_ids?: number[];
+            target_predicate?: Record<string, unknown>;
+            whisper_thought?: string;
+            sensory_profile?: {
+                sight_radius_pct?: number;
+                hearing_radius_pct?: number;
+                smell_radius_pct?: number;
+                digital_broadcast?: boolean;
+                same_floor_only_sight?: boolean;
+            };
+            domino_rules?: Array<Record<string, unknown>>;
             severity?: number;
             note?: string;
         }
@@ -4459,4 +4484,590 @@ export const urbanSimApi = {
         format: "csv" | "json" = "csv"
     ): string =>
         `${API_BASE}/projects/${encodeURIComponent(projectId)}/runs/${encodeURIComponent(runId)}/research-dashboards/${encodeURIComponent(dashboardId)}/export?format=${format}`,
+
+    // ==================== PHASE 1: DOMAIN PACKS, PHYSICAL ASSETS & VEHICLE FLEET ====================
+    listDomainPacks: async (): Promise<DomainPackSummary[]> => {
+        const res = await requestJson<{ success: boolean; items: DomainPackSummary[] }>(
+            `${API_BASE}/domain-packs`
+        );
+        return res.items || [];
+    },
+    applyDomainPack: async (
+        projectId: string,
+        packKey: string,
+        replaceExisting = false
+    ): Promise<{
+        success: boolean;
+        result: {
+            pack_key: string;
+            pack_name: string;
+            added_assets: number;
+            added_vehicles: number;
+            total_assets: number;
+            total_vehicles: number;
+            blueprint_version: number;
+        };
+    }> => {
+        return requestJson(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/domain-pack/apply`,
+            {
+                method: "POST",
+                body: JSON.stringify({ pack_key: packKey, replace_existing: replaceExisting }),
+            }
+        );
+    },
+    listProjectAssets: async (projectId: string): Promise<UrbanSimPlacedAsset[]> => {
+        const res = await requestJson<{ success: boolean; items: UrbanSimPlacedAsset[] }>(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/assets`
+        );
+        return res.items || [];
+    },
+    createProjectAsset: async (
+        projectId: string,
+        payload: {
+            asset_code?: string;
+            asset_key: string;
+            name: string;
+            category: AssetCategory;
+            icon_emoji?: string;
+            zone_key: string;
+            x_pct: number;
+            y_pct: number;
+            floor?: number;
+            status?: string;
+            durability?: number;
+            queue_capacity?: number;
+            properties?: Record<string, unknown>;
+        }
+    ): Promise<{ success: boolean; asset: UrbanSimPlacedAsset }> => {
+        return requestJson(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/assets`,
+            { method: "POST", body: JSON.stringify(payload) }
+        );
+    },
+    updateProjectAsset: async (
+        projectId: string,
+        assetId: string,
+        payload: {
+            name?: string;
+            zone_key?: string;
+            x_pct?: number;
+            y_pct?: number;
+            floor?: number;
+            status?: string;
+            durability?: number;
+            queue_capacity?: number;
+            properties?: Record<string, unknown>;
+        }
+    ): Promise<{ success: boolean; asset: UrbanSimPlacedAsset }> => {
+        return requestJson(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/assets/${encodeURIComponent(assetId)}`,
+            { method: "PUT", body: JSON.stringify(payload) }
+        );
+    },
+    deleteProjectAsset: async (
+        projectId: string,
+        assetId: string
+    ): Promise<{ success: boolean; deleted_id: string }> => {
+        return requestJson(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/assets/${encodeURIComponent(assetId)}`,
+            { method: "DELETE" }
+        );
+    },
+    listProjectVehicles: async (projectId: string): Promise<UrbanSimVehicle[]> => {
+        const res = await requestJson<{ success: boolean; items: UrbanSimVehicle[] }>(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/vehicles`
+        );
+        return res.items || [];
+    },
+    createProjectVehicle: async (
+        projectId: string,
+        payload: {
+            vehicle_code?: string;
+            asset_key: string;
+            name: string;
+            vehicle_type: VehicleType;
+            icon_emoji?: string;
+            zone_key: string;
+            x_pct: number;
+            y_pct: number;
+            floor?: number;
+            speed_mps?: number;
+            capacity?: number;
+            fuel_or_battery_pct?: number;
+            status?: string;
+            properties?: Record<string, unknown>;
+        }
+    ): Promise<{ success: boolean; vehicle: UrbanSimVehicle }> => {
+        return requestJson(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/vehicles`,
+            { method: "POST", body: JSON.stringify(payload) }
+        );
+    },
+    updateProjectVehicle: async (
+        projectId: string,
+        vehicleId: string,
+        payload: {
+            name?: string;
+            zone_key?: string;
+            x_pct?: number;
+            y_pct?: number;
+            floor?: number;
+            speed_mps?: number;
+            capacity?: number;
+            fuel_or_battery_pct?: number;
+            status?: string;
+            properties?: Record<string, unknown>;
+        }
+    ): Promise<{ success: boolean; vehicle: UrbanSimVehicle }> => {
+        return requestJson(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/vehicles/${encodeURIComponent(vehicleId)}`,
+            { method: "PUT", body: JSON.stringify(payload) }
+        );
+    },
+    deleteProjectVehicle: async (
+        projectId: string,
+        vehicleId: string
+    ): Promise<{ success: boolean; deleted_id: string }> => {
+        return requestJson(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/vehicles/${encodeURIComponent(vehicleId)}`,
+            { method: "DELETE" }
+        );
+    },
+
+    // ==================== PHASE 2: 5-GATE SHOCK VERIFICATION & PROGRESSIVE LAB MEMORY ====================
+    verifyRunShock: async (
+        projectId: string,
+        runId: string,
+        payload?: {
+            baseline_run_id?: string | null;
+            inject_step?: number;
+            k_bootstrap?: number;
+        }
+    ): Promise<{ success: boolean; report: ShockVerificationReport }> => {
+        return requestJson(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/runs/${encodeURIComponent(runId)}/verify-shock`,
+            { method: "POST", body: JSON.stringify(payload || {}) }
+        );
+    },
+    listLabMemory: async (projectId: string, limit = 100): Promise<LabMemoryListResponse> => {
+        return requestJson(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/lab-memory?limit=${limit}`
+        );
+    },
+    ingestLabMemory: async (
+        projectId: string,
+        payload: {
+            content: string;
+            source_type?: "ai_synthetic" | "run_extraction" | "user_note";
+            persona_agent_id?: number;
+            role_code?: string;
+            topic?: string;
+        }
+    ): Promise<{ success: boolean; record: LabMemoryRecord; evicted_count: number }> => {
+        return requestJson(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/lab-memory/ingest`,
+            { method: "POST", body: JSON.stringify(payload) }
+        );
+    },
+    generateLabMemory: async (
+        projectId: string,
+        payload?: { seed?: number; count?: number }
+    ): Promise<{
+        success: boolean;
+        created_count: number;
+        evicted_count: number;
+        calibration_label: string;
+        records: LabMemoryRecord[];
+    }> => {
+        return requestJson(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/lab-memory/generate`,
+            { method: "POST", body: JSON.stringify(payload || { seed: 42, count: 6 }) }
+        );
+    },
+    extractLabMemoryFromRun: async (
+        projectId: string,
+        runId: string
+    ): Promise<{ success: boolean; extracted_count: number; evicted_count: number; records: LabMemoryRecord[] }> => {
+        return requestJson(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/lab-memory/extract-run/${encodeURIComponent(runId)}`,
+            { method: "POST" }
+        );
+    },
+    deleteLabMemory: async (
+        projectId: string,
+        recordId: string
+    ): Promise<{ success: boolean; deleted_id: string }> => {
+        return requestJson(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/lab-memory/${encodeURIComponent(recordId)}`,
+            { method: "DELETE" }
+        );
+    },
+    getProjectBlueprint: async (
+        projectId: string
+    ): Promise<{
+        success: boolean;
+        blueprint_version: number;
+        blueprint: ScenarioBlueprintV2;
+        snapshots: BlueprintSnapshotItem[];
+    }> => {
+        return requestJson(`${API_BASE}/projects/${encodeURIComponent(projectId)}/blueprint`);
+    },
+    getBlueprintExportUrl: (projectId: string): string =>
+        `${API_BASE}/projects/${encodeURIComponent(projectId)}/blueprint/export`,
+    importBlueprintZip: async (
+        projectId: string,
+        file: File,
+        options?: { expected_version?: number; merge_mode?: "replace" | "merge" }
+    ): Promise<{
+        success: boolean;
+        blueprint_version: number;
+        previous_version: number;
+        snapshot_id: string;
+        verified_sha256: string;
+        diff_summary: BlueprintDiffSummary;
+        blueprint: ScenarioBlueprintV2;
+    }> => {
+        const fd = new FormData();
+        fd.append("file", file);
+        const qs = new URLSearchParams();
+        if (options?.expected_version !== undefined) qs.set("expected_version", String(options.expected_version));
+        if (options?.merge_mode) qs.set("merge_mode", options.merge_mode);
+        const url = `${API_BASE}/projects/${encodeURIComponent(projectId)}/blueprint/import${qs.toString() ? `?${qs.toString()}` : ""}`;
+        const res = await fetch(url, { method: "POST", body: fd });
+        const text = await res.text();
+        let data: Record<string, unknown>;
+        try {
+            data = JSON.parse(text);
+        } catch {
+            data = { detail: text };
+        }
+        if (!res.ok) {
+            throw new Error(String(data.detail || `Import thất bại (HTTP ${res.status})`));
+        }
+        return data as {
+            success: boolean;
+            blueprint_version: number;
+            previous_version: number;
+            snapshot_id: string;
+            verified_sha256: string;
+            diff_summary: BlueprintDiffSummary;
+            blueprint: ScenarioBlueprintV2;
+        };
+    },
+    generateStudioAiDraft: async (
+        projectId: string,
+        payload: {
+            prompt: string;
+            image_base64?: string | null;
+            image_filename?: string | null;
+            csv_text?: string | null;
+            csv_filename?: string | null;
+            extra_filenames?: string[];
+            target_scopes?: string[];
+        }
+    ): Promise<AiMultimodalDraftResponse> => {
+        return requestJson(`${API_BASE}/projects/${encodeURIComponent(projectId)}/studio/ai-draft`, {
+            method: "POST",
+            body: JSON.stringify(payload),
+        });
+    },
+    applyStudioDiff: async (
+        projectId: string,
+        payload: {
+            expected_version: number;
+            draft_blueprint: ScenarioBlueprintV2;
+            reason?: string;
+            merge_mode?: "replace" | "merge";
+        }
+    ): Promise<{
+        success: boolean;
+        blueprint_version: number;
+        previous_version: number;
+        snapshot_id: string;
+        diff_summary: BlueprintDiffSummary;
+        blueprint: ScenarioBlueprintV2;
+    }> => {
+        return requestJson(`${API_BASE}/projects/${encodeURIComponent(projectId)}/studio/apply-diff`, {
+            method: "POST",
+            body: JSON.stringify(payload),
+        });
+    },
+    listStudioSnapshots: async (
+        projectId: string
+    ): Promise<{ success: boolean; items: BlueprintSnapshotItem[] }> => {
+        return requestJson(`${API_BASE}/projects/${encodeURIComponent(projectId)}/studio/snapshots`);
+    },
+    undoStudioSnapshot: async (
+        projectId: string,
+        snapshotId: string,
+        expectedVersion?: number
+    ): Promise<{
+        success: boolean;
+        blueprint_version: number;
+        restored_from_snapshot_id: string;
+        restored_from_version: number;
+        blueprint: ScenarioBlueprintV2;
+    }> => {
+        return requestJson(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/studio/undo/${encodeURIComponent(snapshotId)}`,
+            {
+                method: "POST",
+                body: JSON.stringify(expectedVersion !== undefined ? { expected_version: expectedVersion } : {}),
+            }
+        );
+    },
 };
+
+export interface ShockVerificationGate {
+    gate: string;
+    title_vi: string;
+    status: "PASS" | "FAIL" | "NOT_RUN" | "INCONCLUSIVE" | string;
+    passed: boolean;
+    summary_vi: string;
+    [key: string]: unknown;
+}
+
+export interface ShockVerificationReport {
+    schema_version: number;
+    run_id: string;
+    calibration_label: string;
+    readonly_verified: boolean;
+    overall_status: "PASS" | "NEEDS_REVIEW" | string;
+    gates: ShockVerificationGate[];
+}
+
+export interface LabMemoryRecord {
+    id: string;
+    project_id: string;
+    source_type: "ai_synthetic" | "run_extraction" | "user_note" | string;
+    persona_agent_id?: number | null;
+    role_code?: string | null;
+    topic: string;
+    content: string;
+    calibration_label: string;
+    pii_redactions: Record<string, number>;
+    metadata: Record<string, unknown>;
+    created_at: string;
+}
+
+export interface LabMemoryListResponse {
+    success?: boolean;
+    items: LabMemoryRecord[];
+    total_count: number;
+    max_quota: number;
+    calibration_label: string;
+}
+
+export type AssetCategory = "portable_tool" | "infrastructure" | "vehicle" | "cosmetic_prop";
+export type VehicleType = "motorbike" | "car" | "service_ev" | "emergency" | "utility";
+
+export interface AssetDefinitionItem {
+    id: string;
+    pack_key: string;
+    asset_key: string;
+    name: string;
+    category: AssetCategory;
+    icon_emoji: string;
+    description: string;
+    portable: boolean;
+    required_roles: string[];
+    queue_capacity: number;
+    service_duration_s: number;
+    travel_mode?: string | null;
+    speed_mps?: number | null;
+    max_durability: number;
+    properties: Record<string, unknown>;
+}
+
+export interface DomainPackSummary {
+    id: string;
+    pack_key: string;
+    name: string;
+    industry: string;
+    version: string;
+    description: string;
+    is_builtin: boolean;
+    total_definitions: number;
+    category_counts: Record<string, number>;
+    assets: AssetDefinitionItem[];
+    created_at: string;
+    updated_at: string;
+}
+
+export interface UrbanSimPlacedAsset {
+    id: string;
+    project_id: string;
+    asset_code: string;
+    asset_key: string;
+    name: string;
+    category: AssetCategory;
+    icon_emoji: string;
+    zone_key: string;
+    x_pct: number;
+    y_pct: number;
+    floor: number;
+    status: string;
+    durability: number;
+    queue_capacity: number;
+    holder_agent_id?: number | null;
+    properties: Record<string, unknown>;
+    created_at?: string;
+    updated_at?: string;
+}
+
+export interface UrbanSimVehicle {
+    id: string;
+    project_id: string;
+    vehicle_code: string;
+    asset_key: string;
+    name: string;
+    vehicle_type: VehicleType;
+    icon_emoji: string;
+    zone_key: string;
+    x_pct: number;
+    y_pct: number;
+    floor: number;
+    speed_mps: number;
+    capacity: number;
+    fuel_or_battery_pct: number;
+    status: string;
+    driver_agent_id?: number | null;
+    properties: Record<string, unknown>;
+    created_at?: string;
+    updated_at?: string;
+}
+
+export interface PhysicalAssetsLiveSnapshot {
+    step_idx: number;
+    sim_time?: string | null;
+    assets: Record<
+        string,
+        {
+            asset_code: string;
+            asset_key: string;
+            name: string;
+            category: string;
+            icon_emoji?: string;
+            zone_key: string;
+            x_pct: number;
+            y_pct: number;
+            floor: number;
+            status: string;
+            durability: number;
+            holder_agent_id?: number | null;
+            queue?: number[];
+            queue_capacity?: number;
+        }
+    >;
+    vehicles: Record<
+        string,
+        {
+            vehicle_code: string;
+            name: string;
+            vehicle_type: string;
+            icon_emoji?: string;
+            zone_key: string;
+            x_pct: number;
+            y_pct: number;
+            floor: number;
+            speed_mps: number;
+            status: string;
+            driver_agent_id?: number | null;
+            fuel_or_battery_pct: number;
+        }
+    >;
+    agent_inventory: Record<string, string[]>;
+    agent_vehicles: Record<
+        string,
+        {
+            vehicle_code: string;
+            vehicle_type: string;
+            travel_mode: string;
+            speed_mps: number;
+        }
+    >;
+    agent_queue_waits: Record<
+        string,
+        {
+            asset_code: string;
+            wait_ticks: number;
+            queue_position: number;
+        }
+    >;
+}
+
+export interface ScenarioBlueprintV2 {
+    schema_version: string;
+    blueprint_version: number;
+    calibration_label: string;
+    exported_at?: string;
+    project: Record<string, unknown>;
+    zones: Array<Record<string, unknown>>;
+    checkpoints: Array<Record<string, unknown>>;
+    personas: Array<Record<string, unknown>>;
+    placed_assets: Array<Record<string, unknown>>;
+    vehicles: Array<Record<string, unknown>>;
+    event_templates: Array<Record<string, unknown>>;
+    event_schedules: Array<Record<string, unknown>>;
+    connectors?: Array<Record<string, unknown>>;
+    atlas_config?: Record<string, unknown> | null;
+}
+
+export interface BlueprintEntityDiff {
+    added: Array<{ key: string; label: string; after: Record<string, unknown> }>;
+    modified: Array<{
+        key: string;
+        label: string;
+        changed_fields: string[];
+        before: Record<string, unknown>;
+        after: Record<string, unknown>;
+    }>;
+    removed: Array<{ key: string; label: string; before: Record<string, unknown> }>;
+}
+
+export interface BlueprintDiffSummary {
+    total_added: number;
+    total_modified: number;
+    total_removed: number;
+    has_changes: boolean;
+}
+
+export interface BlueprintDiff {
+    entities: Record<string, BlueprintEntityDiff>;
+    summary: BlueprintDiffSummary;
+}
+
+export interface BlueprintSnapshotItem {
+    id: string;
+    project_id: string;
+    blueprint_version: number;
+    reason: string;
+    created_at: string;
+    counts: {
+        zones: number;
+        personas: number;
+        placed_assets: number;
+        vehicles: number;
+        event_templates: number;
+    };
+}
+
+export interface AiMultimodalDraftResponse {
+    success: boolean;
+    base_blueprint_version: number;
+    calibration_label: string;
+    synthesis_mode: string;
+    supported_modalities: string[];
+    input_summary: {
+        has_prompt: boolean;
+        has_image: boolean;
+        image_meta?: { filename: string; width: number; height: number; aspect_ratio: number; bytes: number } | null;
+        has_csv: boolean;
+        csv_filename?: string | null;
+    };
+    pii_redactions: Record<string, number>;
+    lanes_preview: Array<{ lane_id: string; from_zone: string; to_zone: string; mode: string }>;
+    diff: BlueprintDiff;
+    draft_blueprint: ScenarioBlueprintV2;
+}

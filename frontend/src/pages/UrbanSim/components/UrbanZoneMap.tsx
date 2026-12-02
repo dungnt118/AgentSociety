@@ -37,13 +37,17 @@ import type { UploadProps } from "antd";
 import React, { useCallback, useMemo, useState } from "react";
 import {
     AgentStatusRow,
+    AssetDefinitionItem,
     DigitalMapMeta,
+    PhysicalAssetsLiveSnapshot,
     PolygonPoint,
     RecentMovementEvent,
     RunScientificTruthSummary,
     urbanSimApi,
     UrbanSimCheckpoint,
     UrbanSimPersona,
+    UrbanSimPlacedAsset,
+    UrbanSimVehicle,
     UrbanSimZone,
     WorldEventsState,
     ZoneTopologyCard,
@@ -58,6 +62,7 @@ import {
     ReplayEventBadge,
 } from "../utils/playbackEngine";
 import { compileUrbanWorldScene } from "../utils/urbanWorldScene";
+import { AssetPaletteDrawer } from "./AssetPaletteDrawer";
 import { DigitalUrbanMapCanvas } from "./DigitalUrbanMapCanvas";
 import { IsometricUrbanMapCanvas } from "./IsometricUrbanMapCanvas";
 import { LandmarkStampStudioModal } from "./LandmarkStampStudioModal";
@@ -110,6 +115,9 @@ interface UrbanZoneMapProps {
     topologyZones?: ZoneTopologyCard[];
     staticZones?: UrbanSimZone[];
     checkpoints?: UrbanSimCheckpoint[];
+    placedAssets?: UrbanSimPlacedAsset[];
+    vehicles?: UrbanSimVehicle[];
+    livePhysicalAssets?: PhysicalAssetsLiveSnapshot | null;
     staticPersonas?: UrbanSimPersona[];
     agentStatuses?: AgentStatusRow[];
     recentMovements?: RecentMovementEvent[];
@@ -130,6 +138,7 @@ interface UrbanZoneMapProps {
     onQuickWhisperAgent?: (agent: AgentStatusRow) => void;
     onOpenAgentTimeline?: (agentId: number) => void;
     onMapUpdated?: (hasImage: boolean) => void;
+    onAssetsChanged?: () => void;
 }
 
 type EditMapLayoutMode = "split" | "2d" | "25d" | "3d";
@@ -143,6 +152,9 @@ export const UrbanZoneMap: React.FC<UrbanZoneMapProps> = ({
     topologyZones,
     staticZones,
     checkpoints = [],
+    placedAssets = [],
+    vehicles = [],
+    livePhysicalAssets = null,
     staticPersonas,
     agentStatuses = [],
     recentMovements = [],
@@ -163,6 +175,7 @@ export const UrbanZoneMap: React.FC<UrbanZoneMapProps> = ({
     onQuickWhisperAgent,
     onOpenAgentTimeline,
     onMapUpdated,
+    onAssetsChanged,
 }) => {
     const screens = Grid.useBreakpoint();
     const isMobile = screens.md === false;
@@ -181,6 +194,8 @@ export const UrbanZoneMap: React.FC<UrbanZoneMapProps> = ({
     const [deletingZone, setDeletingZone] = useState<ZoneTopologyCard | null>(null);
     const [deletingBusy, setDeletingBusy] = useState(false);
     const [stampStudioOpen, setStampStudioOpen] = useState(false);
+    const [assetPaletteOpen, setAssetPaletteOpen] = useState(false);
+    const [pendingPlaceAssetDef, setPendingPlaceAssetDef] = useState<AssetDefinitionItem | null>(null);
     const [editLayoutMode, setEditLayoutMode] = useState<EditMapLayoutMode>("split");
     const [editSplitPreviewDim, setEditSplitPreviewDim] = useState<"25d" | "3d">("25d");
     const [showPreviewPersonas, setShowPreviewPersonas] = useState<boolean>(true);
@@ -886,6 +901,12 @@ export const UrbanZoneMap: React.FC<UrbanZoneMapProps> = ({
             runId={runId}
             zones={cards}
             checkpoints={checkpoints}
+            placedAssets={placedAssets}
+            vehicles={vehicles}
+            livePhysicalAssets={livePhysicalAssets}
+            pendingPlaceAssetDef={pendingPlaceAssetDef}
+            onOpenAssetPalette={editableMap ? () => setAssetPaletteOpen(true) : undefined}
+            onAssetsChanged={onAssetsChanged}
             personas={staticPersonas}
             digitalMap={digitalMap}
             hasZoneMapImage={hasZoneMapImage}
@@ -1462,6 +1483,22 @@ export const UrbanZoneMap: React.FC<UrbanZoneMapProps> = ({
                     onMapUpdated?.(hasZoneMapImage);
                 }}
             />
+
+            {editableMap && (
+                <AssetPaletteDrawer
+                    open={assetPaletteOpen}
+                    projectId={projectId}
+                    placedAssets={placedAssets}
+                    vehicles={vehicles}
+                    selectedAssetDef={pendingPlaceAssetDef}
+                    onSelectAssetDef={setPendingPlaceAssetDef}
+                    onClose={() => setAssetPaletteOpen(false)}
+                    onAssetsChanged={() => {
+                        onAssetsChanged?.();
+                        onMapUpdated?.(hasZoneMapImage);
+                    }}
+                />
+            )}
         </Space>
     );
 };

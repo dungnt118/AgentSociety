@@ -29,6 +29,27 @@ PURPOSE_TO_STATUS: dict[str, str] = {
     "moving": "moving",
 }
 
+TRAVEL_MODE_SPEED_MPS: dict[str, float] = {
+    "walk": 1.25,
+    "motorbike": 8.5,
+    "car": 10.0,
+    "service_ev": 5.5,
+    "emergency": 12.0,
+    "utility": 4.2,
+}
+
+
+def _infer_zone_floor(zone_key: str, zone_meta: dict[str, Any] | None = None) -> int:
+    if isinstance(zone_meta, dict) and zone_meta.get("floor") is not None:
+        try:
+            return int(zone_meta["floor"])
+        except (TypeError, ValueError):
+            pass
+    zk = str(zone_key or "").strip().upper()
+    if zk in {"SEC_CONTROL", "PARKING_B1", "BASEMENT_B1"} or "BASEMENT" in zk or zk.endswith("_B1"):
+        return -1
+    return 0
+
 
 def map_purpose_to_movement_status(purpose: str | None, *, fallback: str = "moving") -> str:
     clean = str(purpose or "").strip().lower()
@@ -144,6 +165,7 @@ class SpatialMovementEngine:
 
         self.blocked_zones: set[str] = set()
         self.blocked_checkpoints: set[str] = set()
+        self.congested_nodes: dict[str, float] = {}
         self.active_segments: dict[int, dict[str, Any]] = {}
         self.nodes: dict[str, dict[str, Any]] = {}
         self.adj: dict[str, list[tuple[str, float]]] = {}
@@ -175,8 +197,17 @@ class SpatialMovementEngine:
         for zkey, z in self.zones.items():
             zx = float(z.get("center_x_pct") if z.get("center_x_pct") is not None else 50.0)
             zy = float(z.get("center_y_pct") if z.get("center_y_pct") is not None else 50.0)
+            zfloor = _infer_zone_floor(zkey, z)
             nid = f"zone:{zkey}"
-            self.nodes[nid] = {"id": nid, "kind": "zone", "key": zkey, "zone_key": zkey, "x": zx, "y": zy}
+            self.nodes[nid] = {
+                "id": nid,
+                "kind": "zone",
+                "key": zkey,
+                "zone_key": zkey,
+                "x": zx,
+                "y": zy,
+                "floor": zfloor,
+            }
             self.adj[nid] = []
             poly = z.get("polygon_points")
             if isinstance(poly, list) and len(poly) >= 3:
@@ -191,8 +222,17 @@ class SpatialMovementEngine:
             cx = float(cp.get("x_pct") if cp.get("x_pct") is not None else 50.0)
             cy = float(cp.get("y_pct") if cp.get("y_pct") is not None else 50.0)
             zkey = str(cp.get("zone_key") or "")
+            cp_floor = int(cp["floor"]) if cp.get("floor") is not None else _infer_zone_floor(zkey, self.zones.get(zkey))
             nid = f"cp:{ckey}"
-            self.nodes[nid] = {"id": nid, "kind": "cp", "key": ckey, "zone_key": zkey, "x": cx, "y": cy}
+            self.nodes[nid] = {
+                "id": nid,
+                "kind": "cp",
+                "key": ckey,
+                "zone_key": zkey,
+                "x": cx,
+                "y": cy,
+                "floor": cp_floor,
+            }
             self.adj[nid] = []
 
         zone_ids = [nid for nid, info in self.nodes.items() if info["kind"] == "zone"]
@@ -352,7 +392,19 @@ class SpatialMovementEngine:
                     heapq.heappush(pq, (nd, v))
         return None
 
-    def _persona_speed_mps(self, agent_id: int, purpose: str) -> float:
+    def _persona_speed_mps(
+        self,
+        agent_id: int,
+        purpose: str,
+        *,
+        travel_mode: str = "walk",
+        speed_override_mps: float | None = None,
+    ) -> float:
+        mode = str(travel_mode or "walk").strip().lower()
+        if speed_override_mps is not None and float(speed_override_mps) > 0:
+            return max(0.35, round(float(speed_override_mps), 3))
+        if mode != "walk" and mode in TRAVEL_MODE_SPEED_MPS:
+            return max(0.5, round(float(TRAVEL_MODE_SPEED_MPS[mode]), 3))
         meta = self.personas.get(int(agent_id), {})
         age = meta.get("age", meta.get("trait_age"))
         health = float(meta.get("health", 1.0) if meta.get("health") is not None else 1.0)
@@ -374,6 +426,9 @@ class SpatialMovementEngine:
         activity: str = "",
         now: datetime | None = None,
         tick_budget_seconds: int = 300,
+        travel_mode: str = "walk",
+        speed_override_mps: float | None = None,
+        target_floor: int | None = None,
     ) -> dict[str, Any]:
         """Compute walkway route + ETA + segment, enforcing self-loop guard & hazard blocking."""
         cur_zone = str(current_pos.get("zone_key") or target_zone)
@@ -452,7 +507,26 @@ class SpatialMovementEngine:
             ),
             2,
         )
-        speed_mps = self._persona_speed_mps(agent_id, purpose)
+        eff_mode = str(travel_mode or "walk").strip().lower()
+        speed_mps = self._persona_speed_mps(
+            agent_id,
+            purpose,
+            travel_mode=eff_mode,
+            speed_override_mps=speed_override_mps,
+        )
+        # Apply node congestion penalty if any node on path is congested
+        congestion_mult = 1.0
+        for nid in path_nodes:
+            pen = self.congested_nodes.get(nid)
+            if pen is not None:
+                congestion_mult = min(congestion_mult, max(0.25, min(1.0, float(pen))))
+        speed_mps = max(0.35, round(speed_mps * congestion_mult, 3))
+        dest_floor = (
+            int(target_floor)
+            if target_floor is not None
+            else int(self.nodes.get(target_node, {}).get("floor", _infer_zone_floor(target_zone, self.zones.get(target_zone))))
+        )
+        cur_floor = int(current_pos.get("floor", _infer_zone_floor(cur_zone, self.zones.get(cur_zone))))
         eta_seconds = round(max(5.0, distance_m / speed_mps), 2)
         now_dt = now if isinstance(now, datetime) else datetime.now()
         arrive_dt = now_dt + timedelta(seconds=eta_seconds)
@@ -472,6 +546,8 @@ class SpatialMovementEngine:
             "path_nodes": path_nodes,
             "distance_m": distance_m,
             "speed_mps": speed_mps,
+            "travel_mode": eff_mode,
+            "destination_floor": dest_floor,
             "eta_seconds": eta_seconds,
             "depart_sim": now_dt.isoformat(),
             "arrive_sim": arrive_dt.isoformat(),
@@ -494,9 +570,11 @@ class SpatialMovementEngine:
             "trapped": False,
             "in_transit": in_transit,
             "movement_status": mv_status,
+            "travel_mode": eff_mode,
             "tick_end_x_pct": round(float(target_xy[0]), 2) if not in_transit else tick_x,
             "tick_end_y_pct": round(float(target_xy[1]), 2) if not in_transit else tick_y,
             "tick_end_zone": target_zone if not in_transit else cur_zone,
+            "tick_end_floor": dest_floor if not in_transit else cur_floor,
             "tick_end_checkpoint_key": target_checkpoint_key if not in_transit else None,
             "tick_end_checkpoint_name": target_checkpoint_name if not in_transit else None,
             "segment": seg,
@@ -606,6 +684,7 @@ class SpatialMovementEngine:
                 pos["x_pct"] = nx
                 pos["y_pct"] = ny
                 pos["zone_key"] = dz
+                pos["floor"] = int(seg.get("destination_floor", _infer_zone_floor(dz, self.zones.get(dz))))
                 pos["checkpoint_key"] = dcp
                 pos["checkpoint_name"] = dcp_name
                 pos["movement_status"] = "dwelling" if dcp else "idle"

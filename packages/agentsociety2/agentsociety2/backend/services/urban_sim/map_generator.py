@@ -1015,3 +1015,85 @@ async def generate_checkpoints_draft(
         "used_vision": used_vision,
         "fallback_reason": fallback_reason,
     }
+
+
+def suggest_multimodal_lanes_and_assets(
+    zones: list[dict[str, Any]],
+    checkpoints: list[dict[str, Any]],
+    placed_assets: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Suggest multi-modal movement lanes and missing physical assets per zone type (Phase 3 WI-07)."""
+    lanes: list[dict[str, Any]] = []
+    zone_centers: list[tuple[str, str, float, float]] = []
+    for z in zones:
+        zk = str(z.get("zone_key") or "").strip()
+        if not zk:
+            continue
+        cx = float(z.get("center_x_pct") if z.get("center_x_pct") is not None else 50.0)
+        cy = float(z.get("center_y_pct") if z.get("center_y_pct") is not None else 50.0)
+        zt = str(z.get("zone_type") or "OTHER").upper()
+        zone_centers.append((zk, zt, cx, cy))
+
+    for i in range(len(zone_centers)):
+        zk1, zt1, x1, y1 = zone_centers[i]
+        for j in range(i + 1, min(len(zone_centers), i + 3)):
+            zk2, zt2, x2, y2 = zone_centers[j]
+            mode = "foot"
+            if zt1 in {"PARKING", "SECURITY"} or zt2 in {"PARKING", "SECURITY"}:
+                mode = "service_ev"
+            elif zt1 == "TOWER" and zt2 in {"LOBBY", "TOWER"}:
+                mode = "elevator_shaft"
+            lanes.append(
+                {
+                    "lane_id": f"LANE_{zk1}_{zk2}",
+                    "from_zone": zk1,
+                    "to_zone": zk2,
+                    "mode": mode,
+                    "points": [[round(x1, 2), round(y1, 2)], [round(x2, 2), round(y2, 2)]],
+                }
+            )
+
+    existing_keys_by_zone: dict[str, set[str]] = {}
+    for ast in placed_assets:
+        zk = str(ast.get("zone_key") or "").strip()
+        ak = str(ast.get("asset_key") or "").strip()
+        if zk and ak:
+            existing_keys_by_zone.setdefault(zk, set()).add(ak)
+
+    recommendations_by_type: dict[str, tuple[str, str, str, str, int]] = {
+        "SECURITY": ("parking_barrier_auto", "Barie Kiểm soát Ra vào", "infrastructure", "🚧", -1),
+        "PARKING": ("ev_charging_station", "Trạm Sạc Xe điện", "infrastructure", "🔌", -1),
+        "TECHNICAL": ("multimeter_kit", "Bộ Đồng hồ Đo điện & Cờ lê", "portable_tool", "🧰", 0),
+        "LOBBY": ("reception_desk_terminal", "Quầy Lễ tân & Tiếp nhận", "infrastructure", "🛎️", 0),
+        "TOWER": ("passenger_elevator", "Thang máy Hành khách", "infrastructure", "🛗", 0),
+    }
+    suggested_assets: list[dict[str, Any]] = []
+    for zk, zt, cx, cy in zone_centers:
+        rec = recommendations_by_type.get(zt)
+        if not rec:
+            continue
+        akey, name, cat, emoji, floor = rec
+        if akey in existing_keys_by_zone.get(zk, set()):
+            continue
+        suggested_assets.append(
+            {
+                "asset_code": f"AST-AI-{normalize_map_key(zk, prefix='Z')[:12]}",
+                "asset_key": akey,
+                "name": f"{name} ({zk})",
+                "category": cat,
+                "icon_emoji": emoji,
+                "zone_key": zk,
+                "x_pct": round(min(95.0, max(5.0, cx + 2.0)), 2),
+                "y_pct": round(min(95.0, max(5.0, cy + 2.0)), 2),
+                "floor": floor,
+                "status": "AVAILABLE",
+                "durability": 100.0,
+                "queue_capacity": 4 if cat == "infrastructure" else 0,
+            }
+        )
+
+    return {
+        "lanes": lanes[:24],
+        "suggested_assets": suggested_assets[:16],
+        "checkpoint_count": len(checkpoints),
+    }

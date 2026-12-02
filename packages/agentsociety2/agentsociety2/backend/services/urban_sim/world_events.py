@@ -65,9 +65,22 @@ class EventSchedulePayload(BaseModel):
 
 class EventInjectCommandPayload(BaseModel):
     command_id: str | None = Field(default=None, max_length=80)
+    injection_tier: str = Field(default="zone", max_length=32)
     template_key: str = Field(..., min_length=2, max_length=64)
     target_zones: list[str] = Field(default_factory=list)
     target_checkpoints: list[str] = Field(default_factory=list)
+    target_x_pct: float | None = Field(default=None, ge=0.0, le=100.0)
+    target_y_pct: float | None = Field(default=None, ge=0.0, le=100.0)
+    target_floor: int | None = None
+    target_asset_code: str | None = Field(default=None, max_length=120)
+    target_vehicle_code: str | None = Field(default=None, max_length=120)
+    asset_damage_delta: float | None = Field(default=None, ge=0.0, le=100.0)
+    asset_force_status: str | None = Field(default=None, max_length=32)
+    target_agent_ids: list[int] = Field(default_factory=list)
+    target_predicate: dict[str, Any] | None = None
+    whisper_thought: str | None = Field(default=None, max_length=400)
+    sensory_profile: dict[str, Any] | None = None
+    domino_rules: list[dict[str, Any]] = Field(default_factory=list)
     severity: float | None = Field(default=None, ge=0.1, le=1.0)
     note: str = ""
 
@@ -500,13 +513,35 @@ def enqueue_event_command(
             if str(existing.get("command_id") or "") == cmd_id:
                 return dict(existing), True
 
+        raw_tier = str(payload.get("injection_tier") or "zone").strip().lower()
+        if raw_tier not in {"zone", "point_asset", "agent_group", "domino"}:
+            raw_tier = "zone"
+        raw_agents = payload.get("target_agent_ids") or []
+        target_agent_ids = sorted({int(x) for x in raw_agents if str(x).strip().lstrip("-").isdigit()})
+        sensory_profile = payload.get("sensory_profile") if isinstance(payload.get("sensory_profile"), dict) else None
+        domino_rules = [r for r in (payload.get("domino_rules") or []) if isinstance(r, dict)]
+        target_predicate = payload.get("target_predicate") if isinstance(payload.get("target_predicate"), dict) else None
+
         rec = {
             "command_id": cmd_id,
+            "injection_tier": raw_tier,
             "template_key": str(payload.get("template_key") or "").strip(),
             "target_zones": [str(z).strip() for z in (payload.get("target_zones") or []) if str(z).strip()],
             "target_checkpoints": [
                 str(c).strip().upper() for c in (payload.get("target_checkpoints") or []) if str(c).strip()
             ],
+            "target_x_pct": float(payload["target_x_pct"]) if payload.get("target_x_pct") is not None else None,
+            "target_y_pct": float(payload["target_y_pct"]) if payload.get("target_y_pct") is not None else None,
+            "target_floor": int(payload["target_floor"]) if payload.get("target_floor") is not None else None,
+            "target_asset_code": str(payload.get("target_asset_code") or "").strip() or None,
+            "target_vehicle_code": str(payload.get("target_vehicle_code") or "").strip() or None,
+            "asset_damage_delta": float(payload["asset_damage_delta"]) if payload.get("asset_damage_delta") is not None else None,
+            "asset_force_status": str(payload.get("asset_force_status") or "").strip().upper() or None,
+            "target_agent_ids": target_agent_ids,
+            "target_predicate": target_predicate,
+            "whisper_thought": str(payload.get("whisper_thought") or "").strip()[:400] or None,
+            "sensory_profile": sensory_profile,
+            "domino_rules": domino_rules,
             "severity": payload.get("severity"),
             "note": str(payload.get("note") or "").strip()[:300],
             "status": "PENDING",

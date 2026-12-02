@@ -42,9 +42,9 @@ import {
     UrbanSimProjectSummary,
     UrbanSimZone,
 } from "../../services/urbanSimApi";
+import { VisualDominoEventGraph, VisualEventPhase } from "./components/VisualDominoEventGraph";
 
 const { Title, Text } = Typography;
-const { TextArea } = Input;
 
 const EventStudioPage: React.FC = () => {
     const { projectId } = useParams<{ projectId: string }>();
@@ -59,6 +59,7 @@ const EventStudioPage: React.FC = () => {
 
     const [tplModalOpen, setTplModalOpen] = useState(false);
     const [editingTpl, setEditingTpl] = useState<UrbanSimEventTemplate | null>(null);
+    const [tplPhases, setTplPhases] = useState<VisualEventPhase[]>([]);
     const [tplForm] = Form.useForm();
 
     const [schDrawerOpen, setSchDrawerOpen] = useState(false);
@@ -102,64 +103,61 @@ const EventStudioPage: React.FC = () => {
 
     const openCreateTemplate = () => {
         setEditingTpl(null);
+        const defaultPhases: VisualEventPhase[] = [
+            {
+                phase_name: "onset",
+                duration_minutes: 15,
+                hazard_level: 0.45,
+                health_loss_per_hour: 0.05,
+                stress_gain_per_hour: 0.18,
+                fatigue_gain_per_hour: 0.08,
+                block_zone: false,
+                close_checkpoints: true,
+                sensory_cue: "Xuất hiện dấu hiệu sự cố ban đầu.",
+            },
+            {
+                phase_name: "peak",
+                duration_minutes: 45,
+                hazard_level: 0.85,
+                health_loss_per_hour: 0.14,
+                stress_gain_per_hour: 0.32,
+                fatigue_gain_per_hour: 0.16,
+                block_zone: true,
+                close_checkpoints: true,
+                sensory_cue: "Sự cố đạt đỉnh, lối đi chính bị phong tỏa.",
+            },
+            {
+                phase_name: "subsiding",
+                duration_minutes: 25,
+                hazard_level: 0.25,
+                health_loss_per_hour: 0.02,
+                stress_gain_per_hour: 0.06,
+                fatigue_gain_per_hour: 0.04,
+                block_zone: false,
+                close_checkpoints: false,
+                sensory_cue: "Sự cố giảm dần sau khi được xử lý.",
+            },
+        ];
+        setTplPhases(defaultPhases);
         tplForm.setFieldsValue({
             template_key: "",
             name: "",
             category: "hazard",
             description: "",
             severity_default: 0.75,
-            phases_json: JSON.stringify(
-                [
-                    {
-                        phase_name: "onset",
-                        duration_minutes: 15,
-                        hazard_level: 0.45,
-                        health_loss_per_hour: 0.05,
-                        stress_gain_per_hour: 0.18,
-                        fatigue_gain_per_hour: 0.08,
-                        block_zone: false,
-                        close_checkpoints: true,
-                        sensory_cue: "Xuất hiện dấu hiệu sự cố ban đầu.",
-                    },
-                    {
-                        phase_name: "peak",
-                        duration_minutes: 45,
-                        hazard_level: 0.85,
-                        health_loss_per_hour: 0.14,
-                        stress_gain_per_hour: 0.32,
-                        fatigue_gain_per_hour: 0.16,
-                        block_zone: true,
-                        close_checkpoints: true,
-                        sensory_cue: "Sự cố đạt đỉnh, lối đi chính bị phong tỏa.",
-                    },
-                    {
-                        phase_name: "subsiding",
-                        duration_minutes: 25,
-                        hazard_level: 0.25,
-                        health_loss_per_hour: 0.02,
-                        stress_gain_per_hour: 0.06,
-                        fatigue_gain_per_hour: 0.04,
-                        block_zone: false,
-                        close_checkpoints: false,
-                        sensory_cue: "Sự cố giảm dần sau khi được xử lý.",
-                    },
-                ],
-                null,
-                2
-            ),
         });
         setTplModalOpen(true);
     };
 
     const openEditTemplate = (tpl: UrbanSimEventTemplate) => {
         setEditingTpl(tpl);
+        setTplPhases((tpl.phases || []) as VisualEventPhase[]);
         tplForm.setFieldsValue({
             template_key: tpl.template_key,
             name: tpl.name,
             category: tpl.category,
             description: tpl.description,
             severity_default: tpl.severity_default,
-            phases_json: JSON.stringify(tpl.phases || [], null, 2),
         });
         setTplModalOpen(true);
     };
@@ -168,22 +166,13 @@ const EventStudioPage: React.FC = () => {
         if (!projectId) return;
         try {
             const vals = await tplForm.validateFields();
-            let parsedPhases: unknown[] = [];
-            try {
-                const raw = JSON.parse(String(vals.phases_json || "[]"));
-                if (!Array.isArray(raw)) throw new Error("phases phải là mảng JSON");
-                parsedPhases = raw;
-            } catch (e) {
-                message.error(e instanceof Error ? e.message : "JSON pha sự kiện không hợp lệ");
-                return;
-            }
             const payload = {
                 template_key: vals.template_key,
                 name: vals.name,
                 category: vals.category,
                 description: vals.description || "",
                 severity_default: Number(vals.severity_default || 0.7),
-                phases: parsedPhases,
+                phases: tplPhases,
             };
             if (editingTpl) {
                 await urbanSimApi.updateEventTemplate(projectId, editingTpl.id, payload);
@@ -632,9 +621,12 @@ const EventStudioPage: React.FC = () => {
                     <Form.Item name="description" label="Mô tả nghiệp vụ">
                         <Input />
                     </Form.Item>
-                    <Form.Item name="phases_json" label="Cấu hình các pha (JSON Array)" rules={[{ required: true }]}>
-                        <TextArea rows={10} style={{ fontFamily: "monospace", fontSize: 12 }} />
-                    </Form.Item>
+                    <VisualDominoEventGraph
+                        phases={tplPhases}
+                        onChangePhases={setTplPhases}
+                        availableZones={zones.map((z) => ({ zone_key: z.zone_key, name: z.name }))}
+                        availableTemplates={templates.map((t) => ({ template_key: t.template_key, name: t.name }))}
+                    />
                 </Form>
             </Modal>
 

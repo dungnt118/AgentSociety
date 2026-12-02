@@ -655,6 +655,7 @@ class UrbanSimLifecycleManager:
                         counterfactual_config=counterfactual_config,
                         run_dir=run_dir,
                         workspace_root=ws,
+                        session=session,
                     )
                 except ValueError as exc:
                     raise HTTPException(status_code=400, detail=str(exc)) from exc

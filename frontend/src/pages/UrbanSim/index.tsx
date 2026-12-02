@@ -44,14 +44,17 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { useNavigate, useSearchParams } from "react-router";
 import {
     DigitalMapMeta,
+    DomainPackSummary,
     HumanityMechanicsConfig,
     PreflightReport,
     ResearchDashboardConfig,
     urbanSimApi,
     UrbanSimCheckpoint,
     UrbanSimPersona,
+    UrbanSimPlacedAsset,
     UrbanSimProjectSummary,
     UrbanSimRun,
+    UrbanSimVehicle,
     UrbanSimZone,
     WebAppPresetKey,
 } from "../../services/urbanSimApi";
@@ -103,6 +106,7 @@ interface NewProjectValues {
     name: string;
     description?: string;
     web_app_preset?: WebAppPresetKey;
+    domain_pack_key?: string | null;
     default_portal_url: string;
     seed_mulberrylane_template: boolean;
     enable_sociological_debrief?: boolean;
@@ -251,6 +255,9 @@ export default function UrbanSimConsolePage() {
     const [runs, setRuns] = useState<UrbanSimRun[]>([]);
     const [zones, setZones] = useState<UrbanSimZone[]>([]);
     const [checkpoints, setCheckpoints] = useState<UrbanSimCheckpoint[]>([]);
+    const [placedAssets, setPlacedAssets] = useState<UrbanSimPlacedAsset[]>([]);
+    const [vehicles, setVehicles] = useState<UrbanSimVehicle[]>([]);
+    const [domainPacks, setDomainPacks] = useState<DomainPackSummary[]>([]);
     const [digitalMapMeta, setDigitalMapMeta] = useState<DigitalMapMeta | undefined>(undefined);
     const [hasDigitalMap, setHasDigitalMap] = useState<boolean>(false);
     const [personas, setPersonas] = useState<UrbanSimPersona[]>([]);
@@ -333,8 +340,17 @@ export default function UrbanSimConsolePage() {
         });
     }, []);
 
+    const reloadPhysicalAssets = useCallback(async (projectId: string) => {
+        const [assetsList, vehList] = await Promise.all([
+            urbanSimApi.listProjectAssets(projectId).catch(() => []),
+            urbanSimApi.listProjectVehicles(projectId).catch(() => []),
+        ]);
+        setPlacedAssets(assetsList);
+        setVehicles(vehList);
+    }, []);
+
     const loadProjectDetails = useCallback(async (projectId: string) => {
-        const [projDetail, pf, runList, zoneRes, cpRes, personaList, rdRes] = await Promise.all([
+        const [projDetail, pf, runList, zoneRes, cpRes, personaList, rdRes, assetsList, vehList, packsList] = await Promise.all([
             urbanSimApi.getProject(projectId),
             urbanSimApi.getPreflight(projectId),
             urbanSimApi.listRuns(projectId),
@@ -342,12 +358,18 @@ export default function UrbanSimConsolePage() {
             urbanSimApi.listCheckpoints(projectId).catch(() => ({ has_digital_map: false, items: [] })),
             urbanSimApi.listPersonas(projectId).catch(() => []),
             urbanSimApi.listResearchDashboards(projectId).catch(() => ({ dashboards: [], total_active_personas: 0 })),
+            urbanSimApi.listProjectAssets(projectId).catch(() => []),
+            urbanSimApi.listProjectVehicles(projectId).catch(() => []),
+            urbanSimApi.listDomainPacks().catch(() => []),
         ]);
         setProjects((prev) => prev.map((p) => (p.id === projectId ? projDetail : p)));
         setPreflight(pf);
         setRuns(runList);
         setZones(zoneRes.items || []);
         setCheckpoints(cpRes.items || []);
+        setPlacedAssets(assetsList);
+        setVehicles(vehList);
+        setDomainPacks(packsList);
         setResearchDashboards(rdRes.dashboards || []);
         const resolvedHasDigitalMap = Boolean(
             zoneRes.has_digital_map ?? cpRes.has_digital_map ?? projDetail.has_digital_map
@@ -893,6 +915,22 @@ export default function UrbanSimConsolePage() {
                                 </Button>
                                 <Button icon={<ExperimentOutlined />} onClick={() => navigate(`/urban-sim/${selectedId}/experiments`)}>
                                     Phòng thí nghiệm (A/B)
+                                </Button>
+                                <Button
+                                    type="primary"
+                                    ghost
+                                    icon={<ThunderboltOutlined />}
+                                    onClick={() => navigate(`/urban-sim/${selectedId}/studio`)}
+                                >
+                                    Scenario Studio (Kéo-Thả ↔ AI)
+                                </Button>
+                                <Button
+                                    onClick={() => {
+                                        window.open(urbanSimApi.getBlueprintExportUrl(selectedId), "_blank");
+                                        message.success("Đang tải gói .aspack.zip (đã tẩy sạch 100% *_enc & PII).");
+                                    }}
+                                >
+                                    Xuất .aspack.zip
                                 </Button>
                             </Space>
                         </Card>
@@ -1565,9 +1603,12 @@ export default function UrbanSimConsolePage() {
                                 digitalMap={digitalMapMeta}
                                 staticZones={zones}
                                 checkpoints={checkpoints}
+                                placedAssets={placedAssets}
+                                vehicles={vehicles}
                                 staticPersonas={personas}
                                 editableMap
                                 onMapUpdated={() => void reloadDigitalMap(selectedProject.id)}
+                                onAssetsChanged={() => void reloadPhysicalAssets(selectedProject.id)}
                             />
                         </div>
 
@@ -1599,6 +1640,7 @@ export default function UrbanSimConsolePage() {
                     layout="vertical"
                     initialValues={{
                         web_app_preset: "generic_web_app",
+                        domain_pack_key: "urban_residential_ops_v1",
                         default_portal_url: "",
                         seed_mulberrylane_template: false,
                         enable_sociological_debrief: true,
@@ -1646,6 +1688,29 @@ export default function UrbanSimConsolePage() {
                                 { value: "no_web_app", label: "Không dùng Web App (Chỉ mô phỏng xã hội & kênh API/giao tiếp)" },
                                 { value: "demego_qltn_pilot", label: "Thí điểm Demego QLTN (MulberryLane Pilot)" },
                             ]}
+                        />
+                    </Form.Item>
+                    <Form.Item
+                        name="domain_pack_key"
+                        label="Gói Nghiệp vụ & Thư viện Vật thể (Business Domain Pack)"
+                        extra="Nạp sẵn thư viện công cụ cầm tay, hạ tầng hàng đợi và đội phương tiện đặc thù của ngành vào dự án mới."
+                    >
+                        <Select
+                            allowClear
+                            placeholder="Không nạp gói vật thể mặc định"
+                            options={
+                                domainPacks.length > 0
+                                    ? domainPacks.map((dp) => ({
+                                          value: dp.pack_key,
+                                          label: `${dp.name} (${dp.total_definitions} hạng mục)`,
+                                      }))
+                                    : [
+                                          {
+                                              value: "urban_residential_ops_v1",
+                                              label: "Quản lý Vận hành Khu Đô thị & Chung cư (v1 · 36 hạng mục)",
+                                          },
+                                      ]
+                            }
                         />
                     </Form.Item>
                     <Form.Item

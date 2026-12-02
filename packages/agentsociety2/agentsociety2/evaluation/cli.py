@@ -173,3 +173,45 @@ def run_ablation_cli(argv: list[str] | None = None) -> int:
     )
     print(json.dumps({"success": True, "output_dir": str(out_dir), "exit_gate_passed": report_payload.get("exit_gate_passed")}, ensure_ascii=False))
     return 0
+
+
+def run_verify_shock_cli(argv: list[str] | None = None) -> int:
+    """CLI subcommand: ``agentsociety2 verify-shock <run_dir>`` (Phase 2 WI-05)."""
+    from agentsociety2.evaluation.shock_verification import (
+        render_shock_verification_html,
+        verify_shock_run,
+    )
+
+    parser = argparse.ArgumentParser(
+        prog="agentsociety2 verify-shock",
+        description="Kiểm chứng khoa học 5 cổng sau tiêm sự kiện vi mô (readonly=True, 0-byte mutation).",
+    )
+    parser.add_argument("run_dir", type=str, help="Đường dẫn thư mục run sau tiêm sự kiện")
+    parser.add_argument("--baseline-run-dir", type=str, default=None, help="Run đối chứng cùng seed (Gate 4 A/B)")
+    parser.add_argument("--inject-step", type=int, default=1, help="Bước bắt đầu tiêm sự kiện")
+    parser.add_argument("--k-bootstrap", type=int, default=10, help="Số lần bootstrap đa seed (K >= 10)")
+    parser.add_argument("--output-json", type=str, default=None, help="Đường dẫn xuất JSON")
+    parser.add_argument("--output-html", type=str, default=None, help="Đường dẫn xuất HTML tự chứa")
+    args = parser.parse_args(argv)
+
+    rdir = Path(args.run_dir).resolve()
+    if not rdir.is_dir():
+        print(f"Error: run_dir does not exist: {rdir}", file=sys.stderr)
+        return 2
+    bdir = Path(args.baseline_run_dir).resolve() if args.baseline_run_dir else None
+    report = verify_shock_run(
+        rdir,
+        baseline_run_dir=bdir,
+        inject_step=int(args.inject_step),
+        k_bootstrap=int(args.k_bootstrap),
+    )
+    if args.output_json:
+        out_j = Path(args.output_json).resolve()
+        out_j.parent.mkdir(parents=True, exist_ok=True)
+        out_j.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    if args.output_html:
+        out_h = Path(args.output_html).resolve()
+        out_h.parent.mkdir(parents=True, exist_ok=True)
+        out_h.write_text(render_shock_verification_html(report), encoding="utf-8")
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0

@@ -44,6 +44,7 @@ import {
     Select,
     Space,
     Spin,
+    Switch,
     Table,
     Tabs,
     Tag,
@@ -361,8 +362,20 @@ export default function RunMonitorPage() {
     const [injectDrawerOpen, setInjectDrawerOpen] = useState(false);
     const [eventTemplates, setEventTemplates] = useState<UrbanSimEventTemplate[]>([]);
     const [injectTemplateKey, setInjectTemplateKey] = useState<string>("flood_basement_b1");
+    const [injectTier, setInjectTier] = useState<"zone" | "point_asset" | "agent_group" | "domino">("zone");
     const [injectZones, setInjectZones] = useState<string[]>([]);
     const [injectCheckpoints, setInjectCheckpoints] = useState<string[]>([]);
+    const [injectAssetCode, setInjectAssetCode] = useState<string | undefined>(undefined);
+    const [injectX, setInjectX] = useState<number>(50);
+    const [injectY, setInjectY] = useState<number>(50);
+    const [injectFloor, setInjectFloor] = useState<number>(0);
+    const [injectTargetAgents, setInjectTargetAgents] = useState<number[]>([]);
+    const [injectWhisperThought, setInjectWhisperThought] = useState<string>("");
+    const [injectSightRadius, setInjectSightRadius] = useState<number>(18);
+    const [injectHearRadius, setInjectHearRadius] = useState<number>(28);
+    const [injectDigitalBroadcast, setInjectDigitalBroadcast] = useState<boolean>(false);
+    const [injectDominoDelay, setInjectDominoDelay] = useState<number>(15);
+    const [injectDominoSpawn, setInjectDominoSpawn] = useState<string>("power_water_outage");
     const [injectSeverity, setInjectSeverity] = useState<number>(0.8);
     const [injectNote, setInjectNote] = useState<string>("");
     const [injectBusy, setInjectBusy] = useState(false);
@@ -608,9 +621,34 @@ export default function RunMonitorPage() {
             const cmdId = `ui_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
             const res = await urbanSimApi.injectWorldEvent(projectId, runId, {
                 command_id: cmdId,
+                injection_tier: injectTier,
                 template_key: injectTemplateKey,
                 target_zones: injectZones,
                 target_checkpoints: injectCheckpoints,
+                target_x_pct: injectTier === "point_asset" ? injectX : undefined,
+                target_y_pct: injectTier === "point_asset" ? injectY : undefined,
+                target_floor: injectTier === "point_asset" ? injectFloor : undefined,
+                target_asset_code: injectTier === "point_asset" ? injectAssetCode : undefined,
+                asset_force_status: injectTier === "point_asset" && injectAssetCode ? "BROKEN" : undefined,
+                target_agent_ids: injectTier === "agent_group" ? injectTargetAgents : undefined,
+                whisper_thought: injectTier === "agent_group" && injectWhisperThought.trim() ? injectWhisperThought.trim() : undefined,
+                sensory_profile: {
+                    sight_radius_pct: injectSightRadius,
+                    hearing_radius_pct: injectHearRadius,
+                    smell_radius_pct: 22,
+                    digital_broadcast: injectDigitalBroadcast,
+                    same_floor_only_sight: true,
+                },
+                domino_rules:
+                    injectTier === "domino"
+                        ? [
+                              {
+                                  delay_minutes: injectDominoDelay,
+                                  spawn_template_key: injectDominoSpawn,
+                                  target_zones: injectZones,
+                              },
+                          ]
+                        : undefined,
                 severity: injectSeverity,
                 note: injectNote,
             });
@@ -709,7 +747,7 @@ export default function RunMonitorPage() {
         );
     }
 
-    const { run, sim_clock, cost, project, digital_map, stream_counts, world_events, zones, checkpoints, recent_movements, recent_comm_arcs, scientific_truth, incidents, agent_statuses } = runState;
+    const { run, sim_clock, cost, project, digital_map, stream_counts, world_events, physical_assets, zones, checkpoints, recent_movements, recent_comm_arcs, scientific_truth, incidents, agent_statuses } = runState;
     const webAppName = project.web_app_name || "Ứng dụng Web";
     const openIncidentsCount = incidents.filter((i) => i.status !== "RESOLVED").length;
     const budget = Number(project.max_cost_usd_per_run || 0);
@@ -1478,6 +1516,7 @@ export default function RunMonitorPage() {
                                                         agentStatuses={agent_statuses}
                                                         recentMovements={recent_movements || []}
                                                         worldEvents={world_events}
+                                                        livePhysicalAssets={physical_assets ?? null}
                                                         replayCommArcs={liveCommArcs}
                                                         speechBubbles={liveSpeechBubbles}
                                                         selectedAgentId={liveSelectedAgentId}
@@ -2206,6 +2245,22 @@ export default function RunMonitorPage() {
                         description="Hỗ trợ bơm cả khi RUNNING, PAUSING hoặc PAUSED. Mỗi lệnh có command_id duy nhất nên không bị áp trùng nếu restart/resume."
                     />
                     <div>
+                        <Text strong>Tầng tiêm sự kiện vi mô (4 Tầng · AC-04):</Text>
+                        <Segmented
+                            block
+                            size="small"
+                            style={{ marginTop: 4 }}
+                            value={injectTier}
+                            onChange={(v) => setInjectTier(v as "zone" | "point_asset" | "agent_group" | "domino")}
+                            options={[
+                                { label: "1. Vùng", value: "zone" },
+                                { label: "2. Tọa độ/Vật thể", value: "point_asset" },
+                                { label: "3. Cá nhân", value: "agent_group" },
+                                { label: "4. Domino", value: "domino" },
+                            ]}
+                        />
+                    </div>
+                    <div>
                         <Text strong>Chọn Mẫu sự kiện:</Text>
                         <Select
                             style={{ width: "100%", marginTop: 4 }}
@@ -2246,6 +2301,98 @@ export default function RunMonitorPage() {
                             }))}
                         />
                     </div>
+                    {injectTier === "point_asset" && (
+                        <Card size="small" title="Tầng 2: Tọa độ (x, y, floor) & Vật thể đích">
+                            <Space direction="vertical" size={8} style={{ width: "100%" }}>
+                                <Select
+                                    allowClear
+                                    style={{ width: "100%" }}
+                                    placeholder="Chọn vật thể vật lý cần làm hỏng (tùy chọn)"
+                                    value={injectAssetCode}
+                                    onChange={(val) => {
+                                        setInjectAssetCode(val);
+                                        const liveA = val ? physical_assets?.assets?.[val] : undefined;
+                                        if (liveA) {
+                                            setInjectX(liveA.x_pct);
+                                            setInjectY(liveA.y_pct);
+                                            setInjectFloor(liveA.floor);
+                                        }
+                                    }}
+                                    options={Object.values(physical_assets?.assets || {}).map((a) => ({
+                                        value: a.asset_code,
+                                        label: `${a.icon_emoji || "📦"} ${a.name} (${a.asset_code} · Tầng ${a.floor})`,
+                                    }))}
+                                />
+                                <Row gutter={8}>
+                                    <Col span={8}>
+                                        <Text style={{ fontSize: 11 }}>X (%)</Text>
+                                        <InputNumber min={0} max={100} value={injectX} onChange={(v) => setInjectX(Number(v ?? 50))} style={{ width: "100%" }} />
+                                    </Col>
+                                    <Col span={8}>
+                                        <Text style={{ fontSize: 11 }}>Y (%)</Text>
+                                        <InputNumber min={0} max={100} value={injectY} onChange={(v) => setInjectY(Number(v ?? 50))} style={{ width: "100%" }} />
+                                    </Col>
+                                    <Col span={8}>
+                                        <Text style={{ fontSize: 11 }}>Tầng (floor)</Text>
+                                        <InputNumber min={-3} max={40} value={injectFloor} onChange={(v) => setInjectFloor(Number(v ?? 0))} style={{ width: "100%" }} />
+                                    </Col>
+                                </Row>
+                            </Space>
+                        </Card>
+                    )}
+                    {injectTier === "agent_group" && (
+                        <Card size="small" title="Tầng 3: Tiêm đích danh Cá nhân / Nhóm">
+                            <Space direction="vertical" size={8} style={{ width: "100%" }}>
+                                <Select
+                                    mode="multiple"
+                                    style={{ width: "100%" }}
+                                    placeholder="Chọn nhân vật chịu tác động trực tiếp"
+                                    value={injectTargetAgents}
+                                    onChange={setInjectTargetAgents}
+                                    options={agent_statuses.map((a) => ({
+                                        value: a.agent_id,
+                                        label: `#${a.agent_id} ${a.full_name} (${a.role_title})`,
+                                    }))}
+                                />
+                                <Input.TextArea
+                                    rows={2}
+                                    value={injectWhisperThought}
+                                    onChange={(e) => setInjectWhisperThought(e.target.value)}
+                                    placeholder="Suy nghĩ / tín hiệu trực tiếp tới đúng nhân vật đã chọn..."
+                                />
+                            </Space>
+                        </Card>
+                    )}
+                    {injectTier === "domino" && (
+                        <Card size="small" title="Tầng 4: Luật Chuỗi Domino Dây chuyền">
+                            <Row gutter={8}>
+                                <Col span={10}>
+                                    <Text style={{ fontSize: 11 }}>Độ trễ (phút)</Text>
+                                    <InputNumber min={1} max={180} value={injectDominoDelay} onChange={(v) => setInjectDominoDelay(Number(v ?? 15))} style={{ width: "100%" }} />
+                                </Col>
+                                <Col span={14}>
+                                    <Text style={{ fontSize: 11 }}>Sự kiện kích hoạt kế tiếp</Text>
+                                    <Input value={injectDominoSpawn} onChange={(e) => setInjectDominoSpawn(e.target.value)} />
+                                </Col>
+                            </Row>
+                        </Card>
+                    )}
+                    <Card size="small" title="Bán kính Cảm nhận Đa giác quan (Zero-Telepathy · INV-P02)">
+                        <Row gutter={8}>
+                            <Col span={8}>
+                                <Text style={{ fontSize: 11 }}>Nhìn (%)</Text>
+                                <InputNumber min={2} max={100} value={injectSightRadius} onChange={(v) => setInjectSightRadius(Number(v ?? 18))} style={{ width: "100%" }} />
+                            </Col>
+                            <Col span={8}>
+                                <Text style={{ fontSize: 11 }}>Nghe (%)</Text>
+                                <InputNumber min={2} max={100} value={injectHearRadius} onChange={(v) => setInjectHearRadius(Number(v ?? 28))} style={{ width: "100%" }} />
+                            </Col>
+                            <Col span={8}>
+                                <Text style={{ fontSize: 11, display: "block" }}>Loa/App</Text>
+                                <Switch checked={injectDigitalBroadcast} onChange={setInjectDigitalBroadcast} checkedChildren="Bật" unCheckedChildren="Tắt" />
+                            </Col>
+                        </Row>
+                    </Card>
                     <div>
                         <Text strong>Mức độ (Severity 0.1 → 1.0):</Text>
                         <InputNumber

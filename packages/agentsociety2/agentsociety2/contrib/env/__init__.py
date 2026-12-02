@@ -12,6 +12,7 @@ from agentsociety2.contrib.env.implicit_association_test import (
     ImplicitAssociationTestEnv,
 )
 from agentsociety2.contrib.env.mobility_space.environment import MobilitySpace
+from agentsociety2.contrib.env.physical_asset_env import PhysicalAssetEnv
 from agentsociety2.contrib.env.prisoners_dilemma import PrisonersDilemmaEnv
 from agentsociety2.contrib.env.public_goods import PublicGoodsEnv
 from agentsociety2.contrib.env.reputation_game import ReputationGameEnv
@@ -40,6 +41,7 @@ __all__ = [
     "HumanStateEnv",
     "ImplicitAssociationTestEnv",
     "MobilitySpace",
+    "PhysicalAssetEnv",
     "PrisonersDilemmaEnv",
     "PublicGoodsEnv",
     "ReputationGameEnv",

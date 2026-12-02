@@ -18,11 +18,13 @@ STANDARD_STREAMS: tuple[str, ...] = (
     "WORLD",
     "SOCIAL",
     "HUMAN",
+    "ASSET",
     "SYSTEM",
 )
 
 REGISTERED_ENV_STATE_MODULES: tuple[str, ...] = (
     "UrbanCommAndIncidentEnv",
+    "PhysicalAssetEnv",
     "WebAppBrowserEnv",
     "DemegoWebPortalEnv",
     "EvidenceAtlasSupportEnv",
@@ -206,6 +208,7 @@ class IncrementalEventsIndex:
                     "world_events": 0,
                     "social_events": 0,
                     "human_events": 0,
+                    "asset_events": 0,
                     "system_events": 0,
                     "last_seq": -1,
                     "last_event": None,
@@ -232,6 +235,8 @@ class IncrementalEventsIndex:
                 bucket["social_events"] += 1
             elif st == "HUMAN":
                 bucket["human_events"] += 1
+            elif st == "ASSET":
+                bucket["asset_events"] += 1
             elif st == "SYSTEM":
                 bucket["system_events"] += 1
 

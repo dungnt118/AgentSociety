@@ -623,6 +623,44 @@ class HumanStateEnv(EnvBase):
                                         },
                                     )
 
+                # Queue-wait stress & fatigue from PhysicalAssetEnv IPC SSOT (Phase 1 WI-02)
+                phys_path = rdir / "state" / "physical_assets_state.json"
+                if phys_path.is_file():
+                    try:
+                        phys_data = json.loads(phys_path.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        phys_data = None
+                    if isinstance(phys_data, dict):
+                        q_waits = phys_data.get("agent_queue_waits")
+                        if isinstance(q_waits, dict):
+                            q_entry = q_waits.get(str(aid))
+                            if isinstance(q_entry, dict):
+                                wait_ticks = int(q_entry.get("wait_ticks") or 0)
+                                if wait_ticks >= 1:
+                                    capped_w = min(4, wait_ticks)
+                                    q_stress_delta = round(0.045 * capped_w * (0.70 + 0.60 * neuro), 4)
+                                    q_fatigue_delta = round(0.020 * capped_w, 4)
+                                    st["stress"] = _clamp01(float(st["stress"]) + q_stress_delta)
+                                    st["fatigue"] = _clamp01(float(st["fatigue"]) + q_fatigue_delta)
+                                    st["mood"] = _clamp01(float(st["mood"]) - q_stress_delta * 0.55)
+                                    if q_stress_delta >= 0.03:
+                                        acode = str(q_entry.get("asset_code") or "")
+                                        self._emit_human_event(
+                                            aid=aid,
+                                            action="asset_queue_wait_stress",
+                                            summary=(
+                                                f"Căng thẳng do chờ hàng đợi tại [{acode}] ({wait_ticks} lượt): "
+                                                f"stress +{q_stress_delta:.2f}, fatigue +{q_fatigue_delta:.2f}"
+                                            ),
+                                            details={
+                                                "asset_code": acode,
+                                                "wait_ticks": wait_ticks,
+                                                "stress_delta": q_stress_delta,
+                                                "fatigue_delta": q_fatigue_delta,
+                                                "stress_after": float(st["stress"]),
+                                            },
+                                        )
+
                 # Emotional contagion feedback from SocialFabricEnv (Wave H2)
                 cg_path = rdir / "agents" / f"agent_{aid:04d}" / "state" / "social_contagion_feedback.json"
                 if cg_path.is_file():

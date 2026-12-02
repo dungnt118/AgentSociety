@@ -14,6 +14,7 @@ import {
     PushpinOutlined,
     RobotOutlined,
     SaveOutlined,
+    ToolOutlined,
     UndoOutlined,
     UserAddOutlined,
     ZoomInOutlined,
@@ -50,6 +51,7 @@ import { MarkdownRichTextEditor } from "../../../components/MarkdownRichTextEdit
 import { MarkdownWithMermaid } from "../../../components/MarkdownWithMermaid";
 import {
     AgentStatusRow,
+    AssetDefinitionItem,
     CheckpointCategory,
     DigitalMapGenerateResponse,
     DigitalMapMeta,
@@ -57,13 +59,17 @@ import {
     GeneratedMapZoneDraft,
     getRunMapImageUrl,
     getZoneMapImageUrl,
+    PhysicalAssetsLiveSnapshot,
     PolygonPoint,
     RecentMovementEvent,
     RunScientificTruthSummary,
     urbanSimApi,
     UrbanSimCheckpoint,
     UrbanSimPersona,
+    UrbanSimPlacedAsset,
+    UrbanSimVehicle,
     UrbanSimZone,
+    VehicleType,
     WorldEventsState,
     ZoneTopologyCard,
     ZoneType,
@@ -126,7 +132,7 @@ const ZONE_COLORS = [
     "#2563eb", "#8b5cf6", "#10b981", "#14b8a6", "#ec4899",
 ];
 
-type EditTool = "select" | "draw_polygon" | "point_prompt" | "place_checkpoint";
+type EditTool = "select" | "draw_polygon" | "point_prompt" | "place_checkpoint" | "place_asset";
 
 interface DigitalUrbanMapCanvasProps {
     mode: "edit" | "live";
@@ -134,6 +140,12 @@ interface DigitalUrbanMapCanvasProps {
     runId?: string;
     zones: Array<UrbanSimZone | ZoneTopologyCard>;
     checkpoints: UrbanSimCheckpoint[];
+    placedAssets?: UrbanSimPlacedAsset[];
+    vehicles?: UrbanSimVehicle[];
+    livePhysicalAssets?: PhysicalAssetsLiveSnapshot | null;
+    pendingPlaceAssetDef?: AssetDefinitionItem | null;
+    onOpenAssetPalette?: () => void;
+    onAssetsChanged?: () => void;
     personas?: UrbanSimPersona[];
     digitalMap?: DigitalMapMeta;
     hasZoneMapImage: boolean;
@@ -386,6 +398,12 @@ export const DigitalUrbanMapCanvas: React.FC<DigitalUrbanMapCanvasProps> = ({
     runId,
     zones,
     checkpoints,
+    placedAssets = [],
+    vehicles = [],
+    livePhysicalAssets = null,
+    pendingPlaceAssetDef = null,
+    onOpenAssetPalette,
+    onAssetsChanged,
     digitalMap,
     hasZoneMapImage,
     hasDigitalMap,
@@ -896,6 +914,66 @@ export const DigitalUrbanMapCanvas: React.FC<DigitalUrbanMapCanvasProps> = ({
                 return;
             }
             openCpModal(null, xp, yp);
+            return;
+        }
+        if (editTool === "place_asset" || (editTool === "select" && Boolean(pendingPlaceAssetDef))) {
+            if (!pendingPlaceAssetDef) {
+                onOpenAssetPalette?.();
+                message.info("Hãy chọn một vật thể hoặc phương tiện trong Thư viện Vật thể trước khi bấm đặt lên bản đồ.");
+                return;
+            }
+            let targetZoneKey = zones[0]?.zone_key || "LOBBY_MAIN";
+            let bestDist = Number.POSITIVE_INFINITY;
+            for (const z of zones) {
+                const cx = z.center_x_pct ?? 50;
+                const cy = z.center_y_pct ?? 50;
+                const dist = Math.hypot(xp - cx, yp - cy);
+                if (dist < bestDist) {
+                    bestDist = dist;
+                    targetZoneKey = z.zone_key;
+                }
+            }
+            const defaultFloor = targetZoneKey === "SEC_CONTROL" ? -1 : 0;
+            if (pendingPlaceAssetDef.category === "vehicle") {
+                const vtype = (pendingPlaceAssetDef.travel_mode || "service_ev") as VehicleType;
+                void urbanSimApi
+                    .createProjectVehicle(projectId, {
+                        asset_key: pendingPlaceAssetDef.asset_key,
+                        name: pendingPlaceAssetDef.name,
+                        vehicle_type: vtype,
+                        icon_emoji: pendingPlaceAssetDef.icon_emoji,
+                        zone_key: targetZoneKey,
+                        x_pct: xp,
+                        y_pct: yp,
+                        floor: defaultFloor,
+                        speed_mps: pendingPlaceAssetDef.speed_mps || 6.0,
+                        capacity: Number((pendingPlaceAssetDef.properties as Record<string, unknown>)?.capacity || 2),
+                    })
+                    .then(() => {
+                        message.success(`Đã đặt phương tiện "${pendingPlaceAssetDef.name}" tại ${targetZoneKey}.`);
+                        onAssetsChanged?.();
+                    })
+                    .catch((err) => message.error(err instanceof Error ? err.message : "Đặt phương tiện thất bại."));
+            } else {
+                void urbanSimApi
+                    .createProjectAsset(projectId, {
+                        asset_key: pendingPlaceAssetDef.asset_key,
+                        name: pendingPlaceAssetDef.name,
+                        category: pendingPlaceAssetDef.category,
+                        icon_emoji: pendingPlaceAssetDef.icon_emoji,
+                        zone_key: targetZoneKey,
+                        x_pct: xp,
+                        y_pct: yp,
+                        floor: defaultFloor,
+                        queue_capacity: pendingPlaceAssetDef.queue_capacity || 0,
+                        properties: pendingPlaceAssetDef.properties || {},
+                    })
+                    .then(() => {
+                        message.success(`Đã đặt vật thể "${pendingPlaceAssetDef.name}" tại ${targetZoneKey}.`);
+                        onAssetsChanged?.();
+                    })
+                    .catch((err) => message.error(err instanceof Error ? err.message : "Đặt vật thể thất bại."));
+            }
             return;
         }
     };
@@ -1611,8 +1689,29 @@ export const DigitalUrbanMapCanvas: React.FC<DigitalUrbanMapCanvasProps> = ({
                                         value: "place_checkpoint",
                                         disabled: !hasDigitalMap,
                                     },
+                                    {
+                                        label: (
+                                            <Tooltip title="Chọn vật thể/phương tiện từ Thư viện và bấm lên bản đồ để đặt">
+                                                <Space size={4}>
+                                                    <ToolOutlined />
+                                                    Đặt Vật thể
+                                                </Space>
+                                            </Tooltip>
+                                        ),
+                                        value: "place_asset",
+                                    },
                                 ]}
                             />
+                            {onOpenAssetPalette && (
+                                <Button
+                                    size="small"
+                                    type={pendingPlaceAssetDef ? "primary" : "default"}
+                                    icon={<ToolOutlined />}
+                                    onClick={onOpenAssetPalette}
+                                >
+                                    Thư viện Vật thể ({placedAssets.length + vehicles.length})
+                                </Button>
+                            )}
                             <Button
                                 size="small"
                                 icon={<RobotOutlined />}
@@ -1943,7 +2042,7 @@ export const DigitalUrbanMapCanvas: React.FC<DigitalUrbanMapCanvasProps> = ({
                                   ? "pan-y"
                                   : "none",
                             cursor:
-                                editTool === "draw_polygon" || editTool === "point_prompt" || editTool === "place_checkpoint"
+                                editTool === "draw_polygon" || editTool === "point_prompt" || editTool === "place_checkpoint" || editTool === "place_asset"
                                     ? "crosshair"
                                     : "default",
                         }}
@@ -2507,6 +2606,257 @@ export const DigitalUrbanMapCanvas: React.FC<DigitalUrbanMapCanvasProps> = ({
                                         </React.Fragment>
                                     );
                                 })}
+
+                            {/* Physical Assets & Vehicle Fleet Markers (Phase 1 WI-03) */}
+                            {(() => {
+                                const displayAssets: UrbanSimPlacedAsset[] =
+                                    placedAssets.length > 0
+                                        ? placedAssets
+                                        : Object.values(livePhysicalAssets?.assets || {}).map((a) => ({
+                                              id: a.asset_code,
+                                              project_id: projectId,
+                                              asset_code: a.asset_code,
+                                              asset_key: a.asset_key,
+                                              name: a.name,
+                                              category: (a.category || "portable_tool") as UrbanSimPlacedAsset["category"],
+                                              icon_emoji: a.icon_emoji || "📦",
+                                              zone_key: a.zone_key,
+                                              x_pct: a.x_pct,
+                                              y_pct: a.y_pct,
+                                              floor: a.floor,
+                                              status: a.status,
+                                              durability: a.durability,
+                                              queue_capacity: a.queue_capacity || 0,
+                                              holder_agent_id: a.holder_agent_id ?? null,
+                                              properties: {},
+                                          }));
+                                const displayVehicles: UrbanSimVehicle[] =
+                                    vehicles.length > 0
+                                        ? vehicles
+                                        : Object.values(livePhysicalAssets?.vehicles || {}).map((v) => ({
+                                              id: v.vehicle_code,
+                                              project_id: projectId,
+                                              vehicle_code: v.vehicle_code,
+                                              asset_key: v.vehicle_type,
+                                              name: v.name,
+                                              vehicle_type: (v.vehicle_type || "service_ev") as VehicleType,
+                                              icon_emoji: v.icon_emoji || "🚗",
+                                              zone_key: v.zone_key,
+                                              x_pct: v.x_pct,
+                                              y_pct: v.y_pct,
+                                              floor: v.floor,
+                                              speed_mps: v.speed_mps,
+                                              capacity: 2,
+                                              fuel_or_battery_pct: v.fuel_or_battery_pct,
+                                              status: v.status,
+                                              driver_agent_id: v.driver_agent_id ?? null,
+                                              properties: {},
+                                          }));
+                                if (displayAssets.length === 0 && displayVehicles.length === 0) return null;
+                                return (
+                                <>
+                                    {displayAssets.map((ast) => {
+                                        const liveAst = livePhysicalAssets?.assets?.[ast.asset_code];
+                                        const effStatus = String(liveAst?.status || ast.status || "AVAILABLE").toUpperCase();
+                                        const queueLen = Array.isArray(liveAst?.queue) ? liveAst.queue.length : 0;
+                                        const dotColor =
+                                            effStatus === "BROKEN"
+                                                ? "#ef4444"
+                                                : effStatus === "CHECKED_OUT" || effStatus === "DEPLOYED" || effStatus === "IN_USE"
+                                                  ? "#f59e0b"
+                                                  : "#10b981";
+                                        return (
+                                            <Popover
+                                                key={`asset-${ast.id}`}
+                                                trigger="click"
+                                                title={
+                                                    <Space size={6}>
+                                                        <span>{ast.icon_emoji}</span>
+                                                        <span>{ast.name}</span>
+                                                    </Space>
+                                                }
+                                                content={
+                                                    <Space direction="vertical" size={4} style={{ fontSize: 12, maxWidth: 240 }}>
+                                                        <div>
+                                                            <Tag>{ast.asset_code}</Tag>
+                                                            <Tag color={dotColor}>{effStatus}</Tag>
+                                                        </div>
+                                                        <div>Khu vực: {ast.zone_key} · Tầng {ast.floor}</div>
+                                                        {ast.queue_capacity > 0 && (
+                                                            <div>Hàng đợi: {queueLen}/{ast.queue_capacity}</div>
+                                                        )}
+                                                        {liveAst?.holder_agent_id != null && (
+                                                            <div>Đang cầm bởi: Agent #{liveAst.holder_agent_id}</div>
+                                                        )}
+                                                        {mode === "edit" && (
+                                                            <Popconfirm
+                                                                title={`Xóa "${ast.name}"?`}
+                                                                okText="Xóa"
+                                                                cancelText="Hủy"
+                                                                onConfirm={() => {
+                                                                    void urbanSimApi
+                                                                        .deleteProjectAsset(projectId, ast.id)
+                                                                        .then(() => {
+                                                                            message.success(`Đã xóa "${ast.name}".`);
+                                                                            onAssetsChanged?.();
+                                                                        })
+                                                                        .catch((err) =>
+                                                                            message.error(
+                                                                                err instanceof Error ? err.message : "Xóa thất bại"
+                                                                            )
+                                                                        );
+                                                                }}
+                                                            >
+                                                                <Button size="small" danger icon={<DeleteOutlined />}>
+                                                                    Xóa vật thể
+                                                                </Button>
+                                                            </Popconfirm>
+                                                        )}
+                                                    </Space>
+                                                }
+                                            >
+                                                <div
+                                                    data-testid={`physical-asset-${ast.asset_code}`}
+                                                    onClick={(e) => e.stopPropagation()}
+                                                    style={{
+                                                        position: "absolute",
+                                                        left: `${ast.x_pct}%`,
+                                                        top: `${ast.y_pct}%`,
+                                                        transform: "translate(-50%, -50%)",
+                                                        zIndex: 13,
+                                                        cursor: "pointer",
+                                                        pointerEvents: "auto",
+                                                    }}
+                                                    title={`${ast.name} (${effStatus})`}
+                                                >
+                                                    <div
+                                                        style={{
+                                                            display: "inline-flex",
+                                                            alignItems: "center",
+                                                            gap: 2,
+                                                            padding: "1px 5px",
+                                                            borderRadius: 10,
+                                                            background: "rgba(255,255,255,0.92)",
+                                                            border: `1.5px solid ${dotColor}`,
+                                                            boxShadow: "0 1px 4px rgba(15,23,42,0.18)",
+                                                            fontSize: 12,
+                                                            lineHeight: 1.2,
+                                                        }}
+                                                    >
+                                                        <span>{ast.icon_emoji}</span>
+                                                        <span
+                                                            style={{
+                                                                width: 6,
+                                                                height: 6,
+                                                                borderRadius: "50%",
+                                                                background: dotColor,
+                                                                display: "inline-block",
+                                                            }}
+                                                        />
+                                                        {queueLen > 0 && (
+                                                            <span style={{ fontSize: 10, fontWeight: 700, color: "#b45309" }}>
+                                                                Q:{queueLen}
+                                                            </span>
+                                                        )}
+                                                    </div>
+                                                </div>
+                                            </Popover>
+                                        );
+                                    })}
+                                    {displayVehicles.map((veh) => {
+                                        const liveVeh = livePhysicalAssets?.vehicles?.[veh.vehicle_code];
+                                        const effStatus = String(liveVeh?.status || veh.status || "PARKED").toUpperCase();
+                                        const dotColor =
+                                            effStatus === "BROKEN"
+                                                ? "#ef4444"
+                                                : effStatus === "IN_USE"
+                                                  ? "#f59e0b"
+                                                  : "#0ea5e9";
+                                        return (
+                                            <Popover
+                                                key={`veh-${veh.id}`}
+                                                trigger="click"
+                                                title={
+                                                    <Space size={6}>
+                                                        <span>{veh.icon_emoji}</span>
+                                                        <span>{veh.name}</span>
+                                                    </Space>
+                                                }
+                                                content={
+                                                    <Space direction="vertical" size={4} style={{ fontSize: 12, maxWidth: 240 }}>
+                                                        <div>
+                                                            <Tag>{veh.vehicle_code}</Tag>
+                                                            <Tag color={dotColor}>{effStatus}</Tag>
+                                                        </div>
+                                                        <div>
+                                                            Loại: {veh.vehicle_type} · {veh.speed_mps} m/s
+                                                        </div>
+                                                        <div>Khu vực: {veh.zone_key} · Tầng {veh.floor}</div>
+                                                        <div>Pin/Nhiên liệu: {Math.round(liveVeh?.fuel_or_battery_pct ?? veh.fuel_or_battery_pct)}%</div>
+                                                        {mode === "edit" && (
+                                                            <Popconfirm
+                                                                title={`Xóa phương tiện "${veh.name}"?`}
+                                                                okText="Xóa"
+                                                                cancelText="Hủy"
+                                                                onConfirm={() => {
+                                                                    void urbanSimApi
+                                                                        .deleteProjectVehicle(projectId, veh.id)
+                                                                        .then(() => {
+                                                                            message.success(`Đã xóa "${veh.name}".`);
+                                                                            onAssetsChanged?.();
+                                                                        })
+                                                                        .catch((err) =>
+                                                                            message.error(
+                                                                                err instanceof Error ? err.message : "Xóa thất bại"
+                                                                            )
+                                                                        );
+                                                                }}
+                                                            >
+                                                                <Button size="small" danger icon={<DeleteOutlined />}>
+                                                                    Xóa phương tiện
+                                                                </Button>
+                                                            </Popconfirm>
+                                                        )}
+                                                    </Space>
+                                                }
+                                            >
+                                                <div
+                                                    data-testid={`physical-vehicle-${veh.vehicle_code}`}
+                                                    onClick={(e) => e.stopPropagation()}
+                                                    style={{
+                                                        position: "absolute",
+                                                        left: `${veh.x_pct}%`,
+                                                        top: `${veh.y_pct}%`,
+                                                        transform: "translate(-50%, -50%)",
+                                                        zIndex: 13,
+                                                        cursor: "pointer",
+                                                        pointerEvents: "auto",
+                                                    }}
+                                                    title={`${veh.name} (${veh.speed_mps} m/s · ${effStatus})`}
+                                                >
+                                                    <div
+                                                        style={{
+                                                            display: "inline-flex",
+                                                            alignItems: "center",
+                                                            gap: 2,
+                                                            padding: "1px 6px",
+                                                            borderRadius: 10,
+                                                            background: "rgba(240,253,244,0.95)",
+                                                            border: `1.5px solid ${dotColor}`,
+                                                            boxShadow: "0 1px 4px rgba(15,23,42,0.2)",
+                                                            fontSize: 13,
+                                                            lineHeight: 1.2,
+                                                        }}
+                                                    >
+                                                        <span>{veh.icon_emoji}</span>
+                                                    </div>
+                                                </div>
+                                            </Popover>
+                                        );
+                                    })}
+                                </>
+                                );
+                            })()}
 
                             {/* Checkpoints / Pins */}
                             {(mode === "edit" || effectiveShowCheckpoints) &&

@@ -784,6 +784,26 @@ class UrbanCommAndIncidentEnv(EnvBase):
             inc = self._incidents.get(incident_id.strip())
             if inc is None:
                 return {"ok": False, "error": f"Không tìm thấy sự vụ {incident_id}"}
+
+            # Physical tool constraint check (INV-P01 / Phase 1 WI-02)
+            if st == "RESOLVED":
+                tool_block = self._check_incident_required_tool_locked(aid, inc)
+                if tool_block is not None:
+                    actor_name, actor_role = self._persona_label(aid)
+                    append_urban_event(
+                        self._events_log_path,
+                        stream="INCIDENT",
+                        agent_id=aid,
+                        agent_name=actor_name,
+                        role_title=actor_role,
+                        action="manage_incident",
+                        summary=f"[{inc.incident_id}] Bị chặn hoàn tất: thiếu dụng cụ chuyên dụng ({', '.join(tool_block.get('required_tags', []))})",
+                        sim_time=self.t,
+                        ok=False,
+                        details={"incident_id": inc.incident_id, **tool_block},
+                    )
+                    return tool_block
+
             inc.status = st
             if assign_to_agent_id is not None:
                 inc.assigned_to_id = int(assign_to_agent_id)
@@ -821,6 +841,80 @@ class UrbanCommAndIncidentEnv(EnvBase):
             details=inc_dump,
         )
         return {"ok": True, "incident": inc_dump}
+
+    def _read_physical_assets_state(self) -> dict[str, Any] | None:
+        rdir = self._resolve_agents_run_dir()
+        if rdir is None:
+            return None
+        p = rdir / "state" / "physical_assets_state.json"
+        if not p.is_file():
+            return None
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else None
+        except (OSError, ValueError):
+            return None
+
+    def _check_incident_required_tool_locked(self, aid: int, inc: UrbanIncident) -> dict[str, Any] | None:
+        """Enforce physical tool possession/deployment before resolving technical/safety incidents (INV-P01)."""
+        phys = self._read_physical_assets_state()
+        if not phys:
+            return None
+        assets_map = phys.get("assets")
+        if not isinstance(assets_map, dict) or not assets_map:
+            return None
+
+        text_blob = f"{inc.title} {inc.description}".lower()
+        tag_rules: list[tuple[tuple[str, ...], str]] = [
+            (("chập điện", "mất điện", "tủ điện", "bóng đèn", "điện hành lang", "electrical"), "electrical"),
+            (("rò rỉ nước", "vỡ ống", "áp lực nước", "tụt áp", "bơm nước", "ngập nước", "plumbing"), "plumbing"),
+            (("cháy", "khói", "pccc", "hỏa hoạn", "báo cháy", "fire"), "fire"),
+            (("thang máy", "kẹt thang", "rung lắc", "cabin", "elevator"), "elevator"),
+        ]
+        required_tags: list[str] = []
+        for keywords, tag in tag_rules:
+            if any(kw in text_blob for kw in keywords):
+                required_tags.append(tag)
+        if not required_tags:
+            return None
+
+        # Only enforce if at least one portable tool with those tags exists in the project's physical assets
+        eligible_assets = [
+            a
+            for a in assets_map.values()
+            if isinstance(a, dict)
+            and a.get("portable")
+            and set(required_tags).intersection({str(t).lower() for t in (a.get("tags") or [])})
+        ]
+        if not eligible_assets:
+            return None
+
+        inv_codes = set((phys.get("agent_inventory") or {}).get(str(aid)) or [])
+        for code in inv_codes:
+            ast = assets_map.get(code)
+            if isinstance(ast, dict) and ast.get("status") != "BROKEN":
+                if set(required_tags).intersection({str(t).lower() for t in (ast.get("tags") or [])}):
+                    return None
+
+        # Also allow if an eligible tool is already DEPLOYED in the incident's zone or for this incident
+        for ast in eligible_assets:
+            if ast.get("status") == "DEPLOYED" and (
+                ast.get("deployed_zone") == inc.zone_key
+                or ast.get("deployed_incident_id") == inc.incident_id
+            ):
+                return None
+
+        suggested = [f"{a.get('asset_code')} ({a.get('name')})" for a in eligible_assets[:3]]
+        return {
+            "ok": False,
+            "code": "MISSING_REQUIRED_TOOL",
+            "required_tags": required_tags,
+            "suggested_assets": suggested,
+            "error": (
+                f"Không thể đánh dấu RESOLVED cho sự vụ '{inc.title}' vì bạn chưa mang theo hoặc triển khai "
+                f"dụng cụ chuyên dụng phù hợp ({', '.join(suggested)}). Hãy gọi checkout_asset_tool / deploy_asset_tool trước."
+            ),
+        }
 
     def _sync_world_hazards_locked(self) -> dict[str, Any] | None:
         rdir = self._resolve_agents_run_dir()
@@ -881,6 +975,17 @@ class UrbanCommAndIncidentEnv(EnvBase):
         sp_meta["health"] = health_val
         sp_meta["fatigue"] = fatigue_val
 
+        # Read active vehicle travel mode from PhysicalAssetEnv IPC SSOT (WI-02)
+        travel_mode = "walk"
+        speed_override: float | None = None
+        phys_state = self._read_physical_assets_state()
+        if isinstance(phys_state, dict):
+            veh_info = (phys_state.get("agent_vehicles") or {}).get(str(aid))
+            if isinstance(veh_info, dict):
+                travel_mode = str(veh_info.get("travel_mode") or "walk")
+                if veh_info.get("speed_mps"):
+                    speed_override = float(veh_info["speed_mps"])
+
         plan = self._spatial_engine.start_move(
             agent_id=aid,
             current_pos=prev_pos,
@@ -892,6 +997,8 @@ class UrbanCommAndIncidentEnv(EnvBase):
             activity=activity,
             now=now_dt if isinstance(now_dt, datetime) else None,
             tick_budget_seconds=self._tick_seconds_hint,
+            travel_mode=travel_mode,
+            speed_override_mps=speed_override,
         )
         if plan.get("already_here"):
             return plan, None
@@ -917,6 +1024,7 @@ class UrbanCommAndIncidentEnv(EnvBase):
             "x_pct": end_x,
             "y_pct": end_y,
             "zone_key": end_zone,
+            "floor": int(plan.get("tick_end_floor", prev_pos.get("floor", 0))),
             "checkpoint_key": end_cp,
             "checkpoint_name": end_cp_name,
             "activity": activity or (target_checkpoint_name or ""),
@@ -1325,6 +1433,7 @@ class UrbanCommAndIncidentEnv(EnvBase):
                     "zone_key": self._agent_zones.get(aid, self._default_zone_key()),
                     "x_pct": (self._agent_positions.get(aid) or {}).get("x_pct"),
                     "y_pct": (self._agent_positions.get(aid) or {}).get("y_pct"),
+                    "floor": int((self._agent_positions.get(aid) or {}).get("floor", 0)),
                     "checkpoint_key": (self._agent_positions.get(aid) or {}).get("checkpoint_key"),
                     "movement_status": (self._agent_positions.get(aid) or {}).get("movement_status", "idle"),
                     "trapped": bool((self._spatial_engine.active_segments.get(aid) or {}).get("trapped", False)),

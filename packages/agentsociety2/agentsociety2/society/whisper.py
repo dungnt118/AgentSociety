@@ -8,6 +8,7 @@ của tác tử. Tác tử vẫn tự quyết định hành động tiếp theo 
 from __future__ import annotations
 
 import json
+import math
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -138,3 +139,89 @@ def list_whisper_events(workspace_root: Path) -> list[dict[str, Any]]:
         except ValueError:
             continue
     return out
+
+
+def select_agents_by_predicate(
+    personas: dict[int, dict[str, Any]] | list[dict[str, Any]],
+    positions: dict[str, dict[str, Any]] | None,
+    predicate: dict[str, Any] | None,
+) -> list[int]:
+    """Deterministically select agent_ids matching a Layer-3 predicate (role/group/zone/floor/radius)."""
+    if not predicate:
+        return []
+    if isinstance(personas, list):
+        pmap = {int(p["agent_id"]): dict(p) for p in personas if p.get("agent_id") is not None}
+    else:
+        pmap = {int(k): dict(v) for k, v in personas.items()}
+    pos_map = positions or {}
+
+    want_role = str(predicate.get("role_code") or "").strip().upper()
+    want_group = str(predicate.get("group_type") or "").strip().upper()
+    want_zone = str(predicate.get("zone_key") or "").strip()
+    want_floor = predicate.get("floor")
+    cx = predicate.get("x_pct")
+    cy = predicate.get("y_pct")
+    rad = predicate.get("radius_pct")
+
+    matched: list[int] = []
+    for aid in sorted(pmap):
+        meta = pmap[aid]
+        if want_role and str(meta.get("role_code") or "").strip().upper() != want_role:
+            continue
+        if want_group and str(meta.get("group_type") or "").strip().upper() != want_group:
+            continue
+        pos = pos_map.get(str(aid)) if isinstance(pos_map, dict) else None
+        cur_zone = str((pos or {}).get("zone_key") or meta.get("home_zone") or "")
+        cur_floor = int((pos or {}).get("floor", 0))
+        if want_zone and cur_zone != want_zone:
+            continue
+        if want_floor is not None and cur_floor != int(want_floor):
+            continue
+        if cx is not None and cy is not None and rad is not None:
+            ax = float((pos or {}).get("x_pct") if (pos or {}).get("x_pct") is not None else 50.0)
+            ay = float((pos or {}).get("y_pct") if (pos or {}).get("y_pct") is not None else 50.0)
+            if math.hypot(ax - float(cx), ay - float(cy)) > float(rad):
+                continue
+        matched.append(aid)
+    return matched
+
+
+def dispatch_targeted_whisper(
+    workspace_root: Path,
+    *,
+    thought: str,
+    target_agent_ids: list[int] | None = None,
+    personas: dict[int, dict[str, Any]] | list[dict[str, Any]] | None = None,
+    positions: dict[str, dict[str, Any]] | None = None,
+    predicate: dict[str, Any] | None = None,
+    poignancy: float = 0.85,
+    sim_time: datetime | str | None = None,
+    tick: int = 0,
+    step_count: int = 0,
+    branch_label: str | None = None,
+) -> WhisperDispatchSummary:
+    """Dispatch a deterministic targeted Whisper to explicit agent_ids and/or predicate matches."""
+    selected: set[int] = {int(x) for x in (target_agent_ids or [])}
+    if predicate and personas:
+        selected.update(select_agents_by_predicate(personas, positions, predicate))
+    ordered_ids = sorted(selected)
+    records: list[WhisperRecord] = []
+    for aid in ordered_ids:
+        rec = apply_whisper_to_agent_workspace(
+            workspace_root,
+            aid,
+            thought,
+            poignancy=poignancy,
+            sim_time=sim_time,
+            tick=tick,
+            step_count=step_count,
+            branch_label=branch_label,
+        )
+        records.append(rec)
+    return WhisperDispatchSummary(
+        thought=thought,
+        poignancy=poignancy,
+        branch_label=branch_label,
+        target_agent_ids=ordered_ids,
+        records=records,
+    )

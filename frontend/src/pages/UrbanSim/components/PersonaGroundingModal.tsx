@@ -2,6 +2,8 @@ import {
     CheckCircleOutlined,
     CloseCircleOutlined,
     CloudUploadOutlined,
+    DatabaseOutlined,
+    DeleteOutlined,
     DesktopOutlined,
     FileTextOutlined,
     SafetyCertificateOutlined,
@@ -12,9 +14,11 @@ import {
     Button,
     Card,
     Col,
+    Empty,
     Input,
     InputNumber,
     Modal,
+    Popconfirm,
     Progress,
     Radio,
     Row,
@@ -27,11 +31,12 @@ import {
     Typography,
     message,
 } from "antd";
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import {
     BehaviorLogImportResponse,
     GroundingStudioTemplatesResponse,
     GuidedInterviewGroundingResponse,
+    LabMemoryRecord,
     RealHumanBatchImportItem,
     RealHumanBatchImportResponse,
     urbanSimApi,
@@ -62,9 +67,82 @@ export const PersonaGroundingModal: React.FC<PersonaGroundingModalProps> = ({
     onClose,
     onCompleted,
 }) => {
-    const [tabKey, setTabKey] = useState<"guided" | "batch_csv" | "behavior_log" | "seed_batch">("guided");
+    const [tabKey, setTabKey] = useState<"guided" | "batch_csv" | "behavior_log" | "seed_batch" | "lab_memory">("guided");
     const [running, setRunning] = useState(false);
     const [templates, setTemplates] = useState<GroundingStudioTemplatesResponse | null>(null);
+
+    // Tab 5: Progressive Lab Memory (Phase 2 WI-06, INV-H05, FND-08)
+    const [labRecords, setLabRecords] = useState<LabMemoryRecord[]>([]);
+    const [labTotal, setLabTotal] = useState<number>(0);
+    const [labMaxQuota, setLabMaxQuota] = useState<number>(500);
+    const [labNoteText, setLabNoteText] = useState<string>("");
+    const [labTopic, setLabTopic] = useState<string>("operations_note");
+    const [labBusy, setLabBusy] = useState<boolean>(false);
+    const [labError, setLabError] = useState<string | null>(null);
+
+    const refreshLabMemory = useCallback(async () => {
+        if (!projectId) return;
+        setLabBusy(true);
+        setLabError(null);
+        try {
+            const res = await urbanSimApi.listLabMemory(projectId, 100);
+            setLabRecords(res.items || []);
+            setLabTotal(res.total_count || 0);
+            setLabMaxQuota(res.max_quota || 500);
+        } catch (err) {
+            setLabError(err instanceof Error ? err.message : "Không tải được Bộ nhớ Phòng Lab.");
+        } finally {
+            setLabBusy(false);
+        }
+    }, [projectId]);
+
+    const handleGenerateLabMemory = async () => {
+        setLabBusy(true);
+        try {
+            const res = await urbanSimApi.generateLabMemory(projectId, { seed, count: 6 });
+            message.success(`AI đã sinh +${res.created_count} quan sát phòng lab (nhãn ${res.calibration_label}).`);
+            await refreshLabMemory();
+        } catch (err) {
+            message.error(err instanceof Error ? err.message : "Sinh dữ liệu phòng lab thất bại.");
+        } finally {
+            setLabBusy(false);
+        }
+    };
+
+    const handleIngestLabNote = async () => {
+        if (!labNoteText.trim()) {
+            message.warning("Nhập nội dung ghi chú vận hành trước khi lưu.");
+            return;
+        }
+        setLabBusy(true);
+        try {
+            const res = await urbanSimApi.ingestLabMemory(projectId, {
+                content: labNoteText.trim(),
+                source_type: "user_note",
+                topic: labTopic || "operations_note",
+            });
+            setLabNoteText("");
+            message.success(
+                `Đã lưu vào Bộ nhớ Phòng Lab (${res.record.calibration_label})` +
+                    (res.evicted_count > 0 ? ` · Đã xoay vòng LRU ${res.evicted_count} bản ghi cũ.` : ".")
+            );
+            await refreshLabMemory();
+        } catch (err) {
+            message.error(err instanceof Error ? err.message : "Lưu ghi chú phòng lab thất bại.");
+        } finally {
+            setLabBusy(false);
+        }
+    };
+
+    const handleDeleteLabRecord = async (recordId: string) => {
+        try {
+            await urbanSimApi.deleteLabMemory(projectId, recordId);
+            message.success("Đã xóa bản ghi khỏi Bộ nhớ Phòng Lab.");
+            await refreshLabMemory();
+        } catch (err) {
+            message.error(err instanceof Error ? err.message : "Xóa bản ghi thất bại.");
+        }
+    };
 
     // Tab 1: Guided 6-Module Deep Interview
     const [targetPersonaId, setTargetPersonaId] = useState<string | undefined>(undefined);
@@ -241,7 +319,13 @@ export const PersonaGroundingModal: React.FC<PersonaGroundingModalProps> = ({
         >
             <Tabs
                 activeKey={tabKey}
-                onChange={(k) => setTabKey(k as typeof tabKey)}
+                onChange={(k) => {
+                    const next = k as typeof tabKey;
+                    setTabKey(next);
+                    if (next === "lab_memory") {
+                        void refreshLabMemory();
+                    }
+                }}
                 items={[
                     {
                         key: "guided",
@@ -717,6 +801,89 @@ export const PersonaGroundingModal: React.FC<PersonaGroundingModalProps> = ({
                                         Thực hiện Làm giàu
                                     </Button>
                                 </div>
+                            </Space>
+                        ),
+                    },
+                    {
+                        key: "lab_memory",
+                        label: (
+                            <Space size={4}>
+                                <DatabaseOutlined />
+                                <span>5. Bộ nhớ Phòng Lab ({labTotal})</span>
+                            </Space>
+                        ),
+                        children: (
+                            <Space direction="vertical" size="middle" style={{ width: "100%" }}>
+                                <Alert
+                                    type="warning"
+                                    showIcon
+                                    message="Bộ nhớ Phòng Lab Tích lũy — Luôn gắn nhãn UNVERIFIED_EXPLORATORY (INV-H05)"
+                                    description="Dữ liệu do AI sinh và ghi chú vận hành tích lũy dần qua các phiên chạy được ẩn danh PII tự động (INV-H07) và giới hạn LRU tối đa 500 bản ghi/dự án (FND-08)."
+                                />
+                                {labError && <Alert type="error" showIcon message={labError} />}
+                                <Card size="small" title={`Hạn mức lưu trữ LRU: ${labTotal} / ${labMaxQuota} bản ghi`}>
+                                    <Progress
+                                        percent={Math.min(100, Math.round((labTotal / Math.max(1, labMaxQuota)) * 100))}
+                                        status={labTotal >= labMaxQuota ? "exception" : "active"}
+                                        size="small"
+                                    />
+                                    <Space wrap style={{ marginTop: 8 }}>
+                                        <Button type="primary" loading={labBusy} onClick={() => void handleGenerateLabMemory()}>
+                                            AI Sinh 6 mẫu Phòng Lab theo ngữ cảnh dự án
+                                        </Button>
+                                        <Button loading={labBusy} onClick={() => void refreshLabMemory()}>
+                                            Tải danh sách ({labRecords.length})
+                                        </Button>
+                                    </Space>
+                                </Card>
+                                <Card size="small" title="Bồi đắp thêm Ghi chú / Quan sát Vận hành mới">
+                                    <Space direction="vertical" size={8} style={{ width: "100%" }}>
+                                        <Input
+                                            value={labTopic}
+                                            onChange={(e) => setLabTopic(e.target.value)}
+                                            placeholder="Chủ đề (vd: peak_hour_queue, tool_readiness...)"
+                                        />
+                                        <TextArea
+                                            rows={3}
+                                            value={labNoteText}
+                                            onChange={(e) => setLabNoteText(e.target.value)}
+                                            placeholder="Nhập quan sát thực tế hoặc tình huống vận hành mới (SĐT/Email/CCCD sẽ tự động ẩn danh)..."
+                                        />
+                                        <Button type="default" loading={labBusy} onClick={() => void handleIngestLabNote()}>
+                                            Lưu tích lũy vào Bộ nhớ Phòng Lab
+                                        </Button>
+                                    </Space>
+                                </Card>
+                                {labRecords.length === 0 ? (
+                                    <Empty description="Chưa có bản ghi Bộ nhớ Phòng Lab nào. Bấm 'AI Sinh 6 mẫu' hoặc nhập ghi chú ở trên." />
+                                ) : (
+                                    <div style={{ maxHeight: 260, overflowY: "auto" }}>
+                                        <Space direction="vertical" size={6} style={{ width: "100%" }}>
+                                            {labRecords.map((rec) => (
+                                                <Card key={rec.id} size="small">
+                                                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8 }}>
+                                                        <div>
+                                                            <Space wrap size={4} style={{ marginBottom: 4 }}>
+                                                                <Tag color="orange" style={{ margin: 0 }}>{rec.calibration_label}</Tag>
+                                                                <Tag color="blue" style={{ margin: 0 }}>{rec.source_type}</Tag>
+                                                                <Tag style={{ margin: 0 }}>{rec.topic}</Tag>
+                                                            </Space>
+                                                            <div style={{ fontSize: 12, color: "#1e293b" }}>{rec.content}</div>
+                                                        </div>
+                                                        <Popconfirm
+                                                            title="Xóa bản ghi này?"
+                                                            okText="Xóa"
+                                                            cancelText="Hủy"
+                                                            onConfirm={() => void handleDeleteLabRecord(rec.id)}
+                                                        >
+                                                            <Button size="small" type="text" danger icon={<DeleteOutlined />} />
+                                                        </Popconfirm>
+                                                    </div>
+                                                </Card>
+                                            ))}
+                                        </Space>
+                                    </div>
+                                )}
                             </Space>
                         ),
                     },

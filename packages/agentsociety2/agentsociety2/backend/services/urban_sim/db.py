@@ -64,6 +64,9 @@ class UrbanSimProject(SQLModel, table=True):
     humanity_mechanics_json: str | None = None
     sim_days: int = 1
     enable_emergency_skills: bool = False
+    domain_pack_key: str | None = None
+    enable_physical_assets: bool = True
+    blueprint_version: int = 1
     created_at: str = Field(default_factory=_utcnow_iso)
     updated_at: str = Field(default_factory=_utcnow_iso)
 
@@ -375,6 +378,125 @@ class UrbanSimResearchDashboard(SQLModel, table=True):
     updated_at: str = Field(default_factory=_utcnow_iso)
 
 
+class UrbanSimDomainPack(SQLModel, table=True):
+    __tablename__ = "urban_sim_domain_packs"
+
+    id: str = Field(default_factory=lambda: _new_id("pack"), primary_key=True)
+    pack_key: str = Field(index=True, unique=True)
+    name: str
+    industry: str = "Quản lý Vận hành Đô thị"
+    version: str = "1.0.0"
+    description: str = ""
+    is_builtin: bool = False
+    manifest_json: str = "{}"
+    created_at: str = Field(default_factory=_utcnow_iso)
+    updated_at: str = Field(default_factory=_utcnow_iso)
+
+
+class UrbanSimAssetDefinition(SQLModel, table=True):
+    __tablename__ = "urban_sim_asset_definitions"
+    __table_args__ = (
+        UniqueConstraint("pack_key", "asset_key", name="uq_urban_sim_asset_defs_pack_key"),
+    )
+
+    id: str = Field(default_factory=lambda: _new_id("adef"), primary_key=True)
+    pack_key: str = Field(index=True)
+    asset_key: str = Field(index=True)
+    name: str
+    category: str = "portable_tool"  # "portable_tool" | "infrastructure" | "vehicle" | "cosmetic_prop"
+    icon_emoji: str = "📦"
+    description: str = ""
+    portable: bool = False
+    required_roles_json: str = "[]"
+    queue_capacity: int = 0
+    service_duration_s: int = 60
+    travel_mode: str | None = None
+    speed_mps: float | None = None
+    max_durability: float = 100.0
+    properties_json: str = "{}"
+    created_at: str = Field(default_factory=_utcnow_iso)
+
+
+class UrbanSimPlacedAsset(SQLModel, table=True):
+    __tablename__ = "urban_sim_placed_assets"
+    __table_args__ = (
+        UniqueConstraint("project_id", "asset_code", name="uq_urban_sim_placed_assets_project_code"),
+    )
+
+    id: str = Field(default_factory=lambda: _new_id("ast"), primary_key=True)
+    project_id: str = Field(foreign_key="urban_sim_projects.id", index=True)
+    asset_code: str = Field(index=True)
+    asset_key: str = Field(index=True)
+    name: str
+    category: str = "portable_tool"
+    icon_emoji: str = "📦"
+    zone_key: str = Field(index=True)
+    x_pct: float = 50.0
+    y_pct: float = 50.0
+    floor: int = 0
+    status: str = "AVAILABLE"  # "AVAILABLE" | "CHECKED_OUT" | "DEPLOYED" | "IN_USE" | "BROKEN" | "MAINTENANCE"
+    durability: float = 100.0
+    queue_capacity: int = 0
+    holder_agent_id: int | None = None
+    properties_json: str = "{}"
+    created_at: str = Field(default_factory=_utcnow_iso)
+    updated_at: str = Field(default_factory=_utcnow_iso)
+
+
+class UrbanSimVehicleFleet(SQLModel, table=True):
+    __tablename__ = "urban_sim_vehicle_fleet"
+    __table_args__ = (
+        UniqueConstraint("project_id", "vehicle_code", name="uq_urban_sim_vehicle_fleet_project_code"),
+    )
+
+    id: str = Field(default_factory=lambda: _new_id("veh"), primary_key=True)
+    project_id: str = Field(foreign_key="urban_sim_projects.id", index=True)
+    vehicle_code: str = Field(index=True)
+    asset_key: str = Field(index=True)
+    name: str
+    vehicle_type: str = "service_ev"  # "motorbike" | "car" | "service_ev" | "emergency" | "utility"
+    icon_emoji: str = "🚗"
+    zone_key: str = Field(index=True)
+    x_pct: float = 50.0
+    y_pct: float = 50.0
+    floor: int = 0
+    speed_mps: float = 6.0
+    capacity: int = 2
+    fuel_or_battery_pct: float = 100.0
+    status: str = "PARKED"  # "PARKED" | "IN_USE" | "BROKEN" | "MAINTENANCE"
+    driver_agent_id: int | None = None
+    properties_json: str = "{}"
+    created_at: str = Field(default_factory=_utcnow_iso)
+    updated_at: str = Field(default_factory=_utcnow_iso)
+
+
+class UrbanSimLabMemoryRecord(SQLModel, table=True):
+    __tablename__ = "urban_sim_lab_memory"
+
+    id: str = Field(default_factory=lambda: _new_id("lmem"), primary_key=True)
+    project_id: str = Field(foreign_key="urban_sim_projects.id", index=True)
+    source_type: str = "user_note"  # "ai_synthetic" | "run_extraction" | "user_note"
+    persona_agent_id: int | None = None
+    role_code: str | None = None
+    topic: str = "general"
+    content: str
+    calibration_label: str = "UNVERIFIED_EXPLORATORY"
+    pii_redactions_json: str = "{}"
+    metadata_json: str = "{}"
+    created_at: str = Field(default_factory=_utcnow_iso, index=True)
+
+
+class UrbanSimBlueprintSnapshot(SQLModel, table=True):
+    __tablename__ = "urban_sim_blueprint_snapshots"
+
+    id: str = Field(default_factory=lambda: _new_id("bpsnap"), primary_key=True)
+    project_id: str = Field(foreign_key="urban_sim_projects.id", index=True)
+    blueprint_version: int = 1
+    reason: str = "auto_snapshot"
+    snapshot_json: str = "{}"
+    created_at: str = Field(default_factory=_utcnow_iso, index=True)
+
+
 def resolve_db_path(workspace_root: Path | None = None) -> Path:
     if workspace_root is not None:
         base = Path(workspace_root).resolve()
@@ -472,6 +594,18 @@ def _ensure_urban_sim_migrations(engine) -> None:
                 (
                     "stamp_model_override",
                     "ALTER TABLE urban_sim_projects ADD COLUMN stamp_model_override TEXT",
+                ),
+                (
+                    "domain_pack_key",
+                    "ALTER TABLE urban_sim_projects ADD COLUMN domain_pack_key TEXT",
+                ),
+                (
+                    "enable_physical_assets",
+                    "ALTER TABLE urban_sim_projects ADD COLUMN enable_physical_assets INTEGER NOT NULL DEFAULT 1",
+                ),
+                (
+                    "blueprint_version",
+                    "ALTER TABLE urban_sim_projects ADD COLUMN blueprint_version INTEGER NOT NULL DEFAULT 1",
                 ),
             ]
             for col_name, ddl in project_migrations:
@@ -626,6 +760,82 @@ def _ensure_urban_sim_migrations(engine) -> None:
             )
             changed = True
 
+        # Idempotent unique indexes for Phase 1 Physical Assets & Domain Packs (FND-06)
+        adef_cols = {
+            row[1]
+            for row in session.exec(text("PRAGMA table_info(urban_sim_asset_definitions)")).all()
+        }
+        if adef_cols:
+            session.exec(
+                text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_urban_sim_asset_defs_pack_key "
+                    "ON urban_sim_asset_definitions(pack_key, asset_key)"
+                )
+            )
+            changed = True
+
+        past_cols = {
+            row[1]
+            for row in session.exec(text("PRAGMA table_info(urban_sim_placed_assets)")).all()
+        }
+        if past_cols:
+            session.exec(
+                text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_urban_sim_placed_assets_project_code "
+                    "ON urban_sim_placed_assets(project_id, asset_code)"
+                )
+            )
+            changed = True
+
+        veh_cols = {
+            row[1]
+            for row in session.exec(text("PRAGMA table_info(urban_sim_vehicle_fleet)")).all()
+        }
+        if veh_cols:
+            session.exec(
+                text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_urban_sim_vehicle_fleet_project_code "
+                    "ON urban_sim_vehicle_fleet(project_id, vehicle_code)"
+                )
+            )
+            changed = True
+
+        lmem_cols = {
+            row[1]
+            for row in session.exec(text("PRAGMA table_info(urban_sim_lab_memory)")).all()
+        }
+        if lmem_cols:
+            session.exec(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_urban_sim_lab_memory_project_created "
+                    "ON urban_sim_lab_memory(project_id, created_at)"
+                )
+            )
+            changed = True
+
+        bpsnap_cols = {
+            row[1]
+            for row in session.exec(text("PRAGMA table_info(urban_sim_blueprint_snapshots)")).all()
+        }
+        if bpsnap_cols:
+            session.exec(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_urban_sim_bp_snapshots_project_ver "
+                    "ON urban_sim_blueprint_snapshots(project_id, blueprint_version)"
+                )
+            )
+            changed = True
+
+        # Seed built-in Business Domain Packs idempotently
+        if adef_cols:
+            from agentsociety2.backend.services.urban_sim.domain_packs import (
+                apply_domain_pack_to_project,
+                ensure_builtin_domain_packs,
+            )
+
+            if ensure_builtin_domain_packs(session):
+                changed = True
+
         # Idempotently backfill MulberryLane default zone signals & digital map geometry when missing
         if zone_cols:
             ml_proj = session.exec(
@@ -688,6 +898,31 @@ def _ensure_urban_sim_migrations(engine) -> None:
                             )
                         )
                     changed = True
+
+                # Idempotently backfill urban_residential_ops_v1 physical assets onto MulberryLane
+                if past_cols and veh_cols:
+                    has_assets = session.exec(
+                        select(UrbanSimPlacedAsset.id).where(
+                            UrbanSimPlacedAsset.project_id == ml_proj.id
+                        )
+                    ).first()
+                    has_vehicles = session.exec(
+                        select(UrbanSimVehicleFleet.id).where(
+                            UrbanSimVehicleFleet.project_id == ml_proj.id
+                        )
+                    ).first()
+                    if has_assets is None and has_vehicles is None:
+                        from agentsociety2.backend.services.urban_sim.domain_packs import (
+                            apply_domain_pack_to_project,
+                        )
+
+                        apply_domain_pack_to_project(
+                            session,
+                            ml_proj,
+                            "urban_residential_ops_v1",
+                            replace_existing=False,
+                        )
+                        changed = True
 
         if changed:
             session.commit()
