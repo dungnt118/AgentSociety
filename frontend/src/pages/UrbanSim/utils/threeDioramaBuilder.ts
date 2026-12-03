@@ -1602,6 +1602,10 @@ interface RenderedVehicle3DItem {
     targetX: number;
     targetZ: number;
     headlightMat: THREE.MeshStandardMaterial;
+    beaconRedMat?: THREE.MeshStandardMaterial;
+    beaconBlueMat?: THREE.MeshStandardMaterial;
+    sirenPhase: number;
+    subtype: string;
 }
 
 const ASSET_STATUS_COLOR: Record<string, string> = {
@@ -1682,39 +1686,122 @@ function buildAssetMesh3D(assetKey: string, status: string): RenderedAsset3DItem
     return { group: g, status: st, armMesh, statusMat };
 }
 
-function buildVehicleMesh3D(vehicleType: string, isNightOrDusk: boolean): RenderedVehicle3DItem {
+function buildVehicleMesh3D(
+    vehicleType: string,
+    isNightOrDusk: boolean,
+    vehicleSubtype?: string
+): RenderedVehicle3DItem {
     const g = new THREE.Group();
     const vt = vehicleType.toLowerCase();
-    const bodyColor = vt.includes("patrol") || vt.includes("security")
-        ? "#1d4ed8"
-        : vt.includes("truck") || vt.includes("maint")
-        ? "#f59e0b"
-        : vt.includes("shuttle")
-        ? "#0f766e"
-        : "#0284c7";
+    const st = (vehicleSubtype || "").toLowerCase();
+    const isFire = st === "fire_truck" || vt.includes("fire");
+    const isAmbulance = st === "ambulance" || vt.includes("ambul") || vt.includes("ems");
+    const isRescue = st === "rescue_van" || vt.includes("rescue");
+    const isPolice = st === "police_car" || vt.includes("police");
+    const isEmergency = isFire || isAmbulance || isRescue || isPolice || vt === "emergency";
+
+    const bodyColor = isFire
+        ? "#dc2626"
+        : isAmbulance
+          ? "#f8fafc"
+          : isRescue
+            ? "#ea580c"
+            : isPolice
+              ? "#1e3a8a"
+              : vt.includes("patrol") || vt.includes("security")
+                ? "#1d4ed8"
+                : vt.includes("truck") || vt.includes("maint")
+                  ? "#f59e0b"
+                  : vt.includes("shuttle")
+                    ? "#0f766e"
+                    : "#0284c7";
+
+    const lenZ = isFire ? 3.45 : isAmbulance || isRescue ? 3.05 : 2.65;
+    const widX = isFire ? 1.68 : isAmbulance || isRescue ? 1.54 : 1.45;
+    const hY = isFire ? 0.92 : isAmbulance || isRescue ? 0.88 : 0.68;
 
     const chassis = new THREE.Mesh(
-        new THREE.BoxGeometry(1.45, 0.68, 2.65),
-        new THREE.MeshStandardMaterial({ color: bodyColor, roughness: 0.35, metalness: 0.4 })
+        new THREE.BoxGeometry(widX, hY, lenZ),
+        new THREE.MeshStandardMaterial({ color: bodyColor, roughness: 0.32, metalness: 0.35 })
     );
-    chassis.position.y = 0.52;
+    chassis.position.y = hY * 0.5 + 0.18;
     chassis.castShadow = true;
 
+    const cabinColor = isFire ? "#b91c1c" : isAmbulance ? "#ffffff" : isPolice ? "#f8fafc" : "#e2e8f0";
     const cabin = new THREE.Mesh(
-        new THREE.BoxGeometry(1.25, 0.56, 1.35),
-        new THREE.MeshStandardMaterial({ color: "#e2e8f0", roughness: 0.2, metalness: 0.3 })
+        new THREE.BoxGeometry(widX * 0.88, 0.58, isFire ? 1.15 : isAmbulance ? 2.1 : 1.35),
+        new THREE.MeshStandardMaterial({ color: cabinColor, roughness: 0.22, metalness: 0.28 })
     );
-    cabin.position.set(0, 1.08, -0.15);
+    cabin.position.set(0, hY + 0.44, isFire ? 0.88 : -0.1);
     cabin.castShadow = true;
+
+    if (isFire) {
+        // White reflective stripe + extendable silver roof ladder
+        const stripe = new THREE.Mesh(
+            new THREE.BoxGeometry(widX + 0.04, 0.16, lenZ * 0.92),
+            new THREE.MeshStandardMaterial({ color: "#f8fafc", roughness: 0.25 })
+        );
+        stripe.position.set(0, hY * 0.52 + 0.18, 0);
+        const ladder = new THREE.Mesh(
+            new THREE.BoxGeometry(0.42, 0.18, 2.25),
+            new THREE.MeshStandardMaterial({ color: "#cbd5e1", roughness: 0.3, metalness: 0.75 })
+        );
+        ladder.position.set(0, hY + 0.34, -0.45);
+        g.add(stripe, ladder);
+    } else if (isAmbulance) {
+        // Red medical stripe & roof cross
+        const stripe = new THREE.Mesh(
+            new THREE.BoxGeometry(widX + 0.04, 0.2, lenZ * 0.88),
+            new THREE.MeshStandardMaterial({ color: "#ef4444", roughness: 0.3 })
+        );
+        stripe.position.set(0, hY * 0.52 + 0.18, 0);
+        const crossA = new THREE.Mesh(
+            new THREE.BoxGeometry(0.75, 0.08, 0.22),
+            new THREE.MeshStandardMaterial({ color: "#ef4444", emissive: "#ef4444", emissiveIntensity: 0.25 })
+        );
+        crossA.position.set(0, hY + 0.76, -0.2);
+        const crossB = new THREE.Mesh(
+            new THREE.BoxGeometry(0.22, 0.08, 0.75),
+            new THREE.MeshStandardMaterial({ color: "#ef4444", emissive: "#ef4444", emissiveIntensity: 0.25 })
+        );
+        crossB.position.set(0, hY + 0.76, -0.2);
+        g.add(stripe, crossA, crossB);
+    }
+
+    let beaconRedMat: THREE.MeshStandardMaterial | undefined;
+    let beaconBlueMat: THREE.MeshStandardMaterial | undefined;
+    if (isEmergency) {
+        const roofY = hY + 0.8;
+        const barZ = isFire ? 0.92 : 0.45;
+        beaconRedMat = new THREE.MeshStandardMaterial({
+            color: "#ef4444",
+            emissive: "#ef4444",
+            emissiveIntensity: 2.2,
+            roughness: 0.15,
+        });
+        beaconBlueMat = new THREE.MeshStandardMaterial({
+            color: "#3b82f6",
+            emissive: "#3b82f6",
+            emissiveIntensity: 0.4,
+            roughness: 0.15,
+        });
+        const bRed = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.22, 0.28), beaconRedMat);
+        bRed.position.set(-0.28, roofY, barZ);
+        const bBlue = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.22, 0.28), beaconBlueMat);
+        bBlue.position.set(0.28, roofY, barZ);
+        g.add(bRed, bBlue);
+    }
 
     const wheelGeo = new THREE.CylinderGeometry(0.28, 0.28, 0.22, 10);
     wheelGeo.rotateZ(Math.PI / 2);
     const wheelMat = new THREE.MeshStandardMaterial({ color: "#0f172a", roughness: 0.85 });
+    const wxOff = widX * 0.5;
+    const wzOff = lenZ * 0.32;
     for (const [wx, wz] of [
-        [-0.72, 0.82],
-        [0.72, 0.82],
-        [-0.72, -0.82],
-        [0.72, -0.82],
+        [-wxOff, wzOff],
+        [wxOff, wzOff],
+        [-wxOff, -wzOff],
+        [wxOff, -wzOff],
     ]) {
         const wh = new THREE.Mesh(wheelGeo, wheelMat);
         wh.position.set(wx, 0.28, wz);
@@ -1727,12 +1814,23 @@ function buildVehicleMesh3D(vehicleType: string, isNightOrDusk: boolean): Render
         emissiveIntensity: isNightOrDusk ? 1.8 : 0.2,
     });
     const hlL = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.16, 0.08), headlightMat);
-    hlL.position.set(-0.45, 0.55, 1.34);
+    hlL.position.set(-widX * 0.32, 0.55, lenZ * 0.5 + 0.02);
     const hlR = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.16, 0.08), headlightMat);
-    hlR.position.set(0.45, 0.55, 1.34);
+    hlR.position.set(widX * 0.32, 0.55, lenZ * 0.5 + 0.02);
 
     g.add(chassis, cabin, hlL, hlR);
-    return { group: g, x: 0, z: 0, targetX: 0, targetZ: 0, headlightMat };
+    return {
+        group: g,
+        x: 0,
+        z: 0,
+        targetX: 0,
+        targetZ: 0,
+        headlightMat,
+        beaconRedMat,
+        beaconBlueMat,
+        sirenPhase: 0,
+        subtype: st || vt,
+    };
 }
 
 export class ThreePhysicalAssetsLayerController {
@@ -1799,21 +1897,47 @@ export class ThreePhysicalAssetsLayerController {
         }
 
         const vehRows = livePhysicalAssets?.vehicles
-            ? Object.values(livePhysicalAssets.vehicles)
+            ? Object.values(livePhysicalAssets.vehicles).map((v) => ({
+                  vehicle_code: v.vehicle_code,
+                  vehicle_type: v.vehicle_type,
+                  vehicle_subtype: v.vehicle_subtype,
+                  standby_only: Boolean(v.standby_only),
+                  lifecycle_status: v.lifecycle_status,
+                  status: v.status,
+                  siren_active: Boolean(v.siren_active),
+                  x_pct: v.x_pct,
+                  y_pct: v.y_pct,
+              }))
             : (staticVehicles || []).map((v) => ({
                   vehicle_code: v.vehicle_code,
                   vehicle_type: v.vehicle_type,
+                  vehicle_subtype: v.vehicle_subtype,
+                  standby_only: Boolean(v.standby_only),
+                  lifecycle_status: v.standby_only ? "STANDBY_OFFMAP" : undefined,
+                  status: v.status,
+                  siren_active: false,
                   x_pct: v.x_pct,
                   y_pct: v.y_pct,
               }));
 
         const seenVehs = new Set<string>();
         for (const v of vehRows) {
+            const lc = String(v.lifecycle_status || v.status || "").toUpperCase();
+            if (lc === "STANDBY_OFFMAP" || (v.standby_only && !v.lifecycle_status)) {
+                continue;
+            }
             seenVehs.add(v.vehicle_code);
             const wp = toWorldXZ(Number(v.x_pct || 50), Number(v.y_pct || 50), aspectRatio);
+            const desiredSub = (v.vehicle_subtype || v.vehicle_type || "service_ev").toLowerCase();
             let item = this.vehicleMap.get(v.vehicle_code);
+            if (item && item.subtype !== desiredSub) {
+                this.root.remove(item.group);
+                disposeThreeObject(item.group);
+                this.vehicleMap.delete(v.vehicle_code);
+                item = undefined;
+            }
             if (!item) {
-                item = buildVehicleMesh3D(v.vehicle_type || "service_ev", isNightOrDusk);
+                item = buildVehicleMesh3D(v.vehicle_type || "service_ev", isNightOrDusk, v.vehicle_subtype);
                 item.x = wp.x;
                 item.z = wp.z;
                 item.targetX = wp.x;
@@ -1834,6 +1958,22 @@ export class ThreePhysicalAssetsLayerController {
                 }
                 item.group.position.set(item.x, 0.22, item.z);
                 item.headlightMat.emissiveIntensity = isNightOrDusk ? 1.8 : 0.2;
+            }
+            if (item.beaconRedMat && item.beaconBlueMat) {
+                const sirenOn =
+                    v.siren_active ||
+                    lc === "EN_ROUTE" ||
+                    lc === "ON_SCENE" ||
+                    lc === "DISPATCHED";
+                if (sirenOn) {
+                    item.sirenPhase += dt * 10.0;
+                    const redHigh = Math.sin(item.sirenPhase) >= 0;
+                    item.beaconRedMat.emissiveIntensity = redHigh ? 3.6 : 0.25;
+                    item.beaconBlueMat.emissiveIntensity = redHigh ? 0.25 : 3.6;
+                } else {
+                    item.beaconRedMat.emissiveIntensity = 0.2;
+                    item.beaconBlueMat.emissiveIntensity = 0.2;
+                }
             }
         }
         for (const [code, item] of this.vehicleMap.entries()) {

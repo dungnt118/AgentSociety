@@ -188,6 +188,10 @@ async def preview_backup_restore(
     restore_secrets: bool = Form(True, description="Có giải mã và khôi phục bí mật từ gói hay không"),
     passphrase: str = Form("", description="Mật khẩu giải mã gói bí mật"),
     project_slugs_json: str = Form("", description="Danh sách slug dự án UrbanSim cần lọc (trống = tất cả)"),
+    preserve_project_ids: bool = Form(
+        False,
+        description="Giữ nguyên Project ID gốc từ gói sao lưu khi cài mới Docker (chỉ áp dụng cho dự án đích chưa có lịch sử Run/Batch)",
+    ),
 ) -> dict[str, Any]:
     zip_bytes = await _read_upload_zip(file)
     scopes = _parse_json_str_list(scopes_json, default=None)
@@ -200,6 +204,7 @@ async def preview_backup_restore(
         restore_secrets=restore_secrets,
         passphrase=passphrase,
         project_slugs=project_slugs,
+        preserve_project_ids=preserve_project_ids,
     )
     return {"data": result}
 
@@ -218,6 +223,10 @@ async def execute_backup_restore(
     passphrase: str = Form("", description="Mật khẩu giải mã gói bí mật"),
     project_slugs_json: str = Form("", description="Danh sách slug dự án UrbanSim cần lọc (trống = tất cả)"),
     create_snapshot: bool = Form(True, description="Tự động tạo bản chụp hoàn tác trước khi ghi dữ liệu"),
+    preserve_project_ids: bool = Form(
+        False,
+        description="Giữ nguyên Project ID gốc từ gói sao lưu khi cài mới Docker (chỉ áp dụng cho dự án đích chưa có lịch sử Run/Batch)",
+    ),
 ) -> dict[str, Any]:
     zip_bytes = await _read_upload_zip(file)
     scopes = _parse_json_str_list(scopes_json, default=None)
@@ -231,6 +240,7 @@ async def execute_backup_restore(
         passphrase=passphrase,
         project_slugs=project_slugs,
         create_pre_restore_snapshot=create_snapshot,
+        preserve_project_ids=preserve_project_ids,
     )
     return {"data": result}
 

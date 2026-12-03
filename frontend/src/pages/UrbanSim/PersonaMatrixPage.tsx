@@ -192,12 +192,18 @@ const PERSONALITY_TAG_SUGGESTIONS = [
 
 const PERSONA_ICON_PRESETS = [
     "👔", "📋", "🛎️", "🛡️", "👮", "👷", "🔧", "🧮",
-    "🧹", "🧑‍💼", "🧑", "👨", "👩", "🏃", "🚴", "🐕",
+    "🧹", "🧑‍💼", "🧑", "👨", "👩", "🏃", "🚴", "🐕", "🧑‍🚒", "👨‍⚕️", "🦺", "🚒", "🚑",
 ];
 
 function resolveDefaultPersonaIconFE(roleCode = "", groupType = "BQL", fullName = ""): string {
     const rc = roleCode.toUpperCase();
     const low = fullName.toLowerCase();
+    if (groupType === "EMERGENCY_STANDBY") {
+        if (rc.includes("DOCTOR") || rc.includes("PARAMEDIC") || rc.includes("MED")) return "👨‍⚕️";
+        if (rc.includes("FIRE")) return "🧑‍🚒";
+        if (rc.includes("POLICE")) return "👮";
+        return "🦺";
+    }
     if (groupType === "RESIDENT") {
         if (low.includes("bà ") || low.includes("chị ") || low.includes("cô ")) return "👩";
         if (low.includes("ông ") || low.includes("anh ") || low.includes("chú ")) return "👨";
@@ -226,7 +232,10 @@ interface PersonaFormValues {
     role_code: string;
     role_title: string;
     department: string;
-    group_type: "BQL" | "RESIDENT";
+    group_type: "BQL" | "RESIDENT" | "EMERGENCY_STANDBY";
+    activation_mode?: "always_active" | "standby_reserve" | string;
+    bound_event_templates_text?: string;
+    assigned_vehicle_key?: string | null;
     software_access_enabled: boolean;
     is_pilot_member: boolean;
     is_active: boolean;
@@ -260,7 +269,7 @@ export default function PersonaMatrixPage() {
     const [personas, setPersonas] = useState<UrbanSimPersona[]>([]);
     const [zones, setZones] = useState<UrbanSimZone[]>([]);
     const [availableSkills, setAvailableSkills] = useState<UrbanSimSkillOption[]>([]);
-    const [groupFilter, setGroupFilter] = useState<"ALL" | "BQL" | "RESIDENT">("ALL");
+    const [groupFilter, setGroupFilter] = useState<"ALL" | "BQL" | "RESIDENT" | "EMERGENCY_STANDBY">("ALL");
     const [searchText, setSearchText] = useState("");
     const [drawerOpen, setDrawerOpen] = useState(false);
     const [editing, setEditing] = useState<UrbanSimPersona | null>(null);
@@ -362,6 +371,9 @@ export default function PersonaMatrixPage() {
                 role_title: persona.role_title,
                 department: persona.department,
                 group_type: persona.group_type,
+                activation_mode: persona.activation_mode || (persona.group_type === "EMERGENCY_STANDBY" ? "standby_reserve" : "always_active"),
+                bound_event_templates_text: (persona.bound_event_templates || []).join(", "),
+                assigned_vehicle_key: persona.assigned_vehicle_key || "",
                 software_access_enabled: persona.software_access_enabled,
                 is_pilot_member: persona.is_pilot_member,
                 is_active: persona.is_active,
@@ -463,6 +475,14 @@ export default function PersonaMatrixPage() {
             role_title: values.role_title,
             department: values.department,
             group_type: values.group_type,
+            activation_mode:
+                values.activation_mode ||
+                (values.group_type === "EMERGENCY_STANDBY" ? "standby_reserve" : "always_active"),
+            bound_event_templates: (values.bound_event_templates_text || "")
+                .split(",")
+                .map((s) => s.trim())
+                .filter(Boolean),
+            assigned_vehicle_key: (values.assigned_vehicle_key || "").trim() || null,
             software_access_enabled: swEnabled,
             is_pilot_member: values.is_pilot_member,
             is_active: values.is_active,
@@ -646,8 +666,20 @@ export default function PersonaMatrixPage() {
                 return (
                     <Space direction="vertical" size={2}>
                         <Space wrap size={4}>
-                            <Tag color={p.group_type === "BQL" ? "blue" : "purple"}>
-                                {p.group_type === "BQL" ? "Ban Quản lý (BQL)" : "Cư dân Chủ hộ"}
+                            <Tag
+                                color={
+                                    p.group_type === "EMERGENCY_STANDBY"
+                                        ? "red"
+                                        : p.group_type === "BQL"
+                                          ? "blue"
+                                          : "purple"
+                                }
+                            >
+                                {p.group_type === "EMERGENCY_STANDBY"
+                                    ? "🚨 Lực lượng Dự phòng"
+                                    : p.group_type === "BQL"
+                                      ? "Ban Quản lý (BQL)"
+                                      : "Cư dân Chủ hộ"}
                             </Tag>
                             <Tag color={p.identity_spec ? "green" : "default"} style={{ fontSize: 11, marginInlineEnd: 0 }}>
                                 {p.identity_spec ? "3 Lớp L0–L2" : "Cơ bản"}
@@ -761,6 +793,7 @@ export default function PersonaMatrixPage() {
 
     const bqlCount = personas.filter((p) => p.group_type === "BQL").length;
     const resCount = personas.filter((p) => p.group_type === "RESIDENT").length;
+    const standbyCount = personas.filter((p) => p.group_type === "EMERGENCY_STANDBY").length;
     const hasAccountantPersona = personas.some((p) => p.role_code === "BQL_ACCOUNTANT");
 
     return (
@@ -833,14 +866,16 @@ export default function PersonaMatrixPage() {
 
                 <Card size="small">
                     <Row gutter={[12, 12]} align="middle" justify="space-between" style={{ marginBottom: 12 }}>
-                        <Col xs={24} md={12}>
+                        <Col xs={24} md={16}>
                             <Segmented
+                                data-testid="persona-group-filter"
                                 value={groupFilter}
-                                onChange={(val) => setGroupFilter(val as "ALL" | "BQL" | "RESIDENT")}
+                                onChange={(val) => setGroupFilter(val as "ALL" | "BQL" | "RESIDENT" | "EMERGENCY_STANDBY")}
                                 options={[
                                     { label: `Tất cả (${personas.length})`, value: "ALL" },
-                                    { label: `Ban Quản lý - BQL (${bqlCount})`, value: "BQL" },
-                                    { label: `Cư dân Chủ hộ (${resCount})`, value: "RESIDENT" },
+                                    { label: `BQL (${bqlCount})`, value: "BQL" },
+                                    { label: `Cư dân (${resCount})`, value: "RESIDENT" },
+                                    { label: `🚨 Dự phòng (${standbyCount})`, value: "EMERGENCY_STANDBY" },
                                 ]}
                             />
                         </Col>
@@ -911,8 +946,29 @@ export default function PersonaMatrixPage() {
                                     options={[
                                         { value: "BQL", label: "Ban Quản lý / Điều hành (Dùng Web App + Cổng hỗ trợ)" },
                                         { value: "RESIDENT", label: "Cư dân Chủ hộ (Chỉ giao tiếp Lễ tân)" },
+                                        { value: "EMERGENCY_STANDBY", label: "🚨 Lực lượng Ứng cứu Dự phòng (114 / 115 / Cứu hộ)" },
                                     ]}
                                 />
+                            </Form.Item>
+                        </Col>
+                        <Col xs={24} sm={12}>
+                            <Form.Item name="activation_mode" label="Chế độ kích hoạt">
+                                <Select
+                                    options={[
+                                        { value: "always_active", label: "Hoạt động thường xuyên (always_active)" },
+                                        { value: "standby_reserve", label: "⏳ Dự phòng ngủ đông ($0 token khi bình thường)" },
+                                    ]}
+                                />
+                            </Form.Item>
+                        </Col>
+                        <Col xs={24} sm={12}>
+                            <Form.Item name="bound_event_templates_text" label="Sự kiện kích hoạt (phân tách dấu phẩy)">
+                                <Input placeholder="vd: gas_explosion, medical_emergency" />
+                            </Form.Item>
+                        </Col>
+                        <Col xs={24} sm={12}>
+                            <Form.Item name="assigned_vehicle_key" label="Mã phương tiện đi kèm">
+                                <Input placeholder="vd: VEH-FIRE-114" />
                             </Form.Item>
                         </Col>
                         <Col xs={24} sm={12}>

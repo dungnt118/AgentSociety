@@ -598,3 +598,103 @@ class DualModelRouter:
 
         resp = await _invoke()
         return resp, target
+
+
+@dataclass(frozen=True)
+class FastReactionBudget:
+    """Ngân sách phản xạ nhanh tại Showroom (Phase 5, WI-11, AC-10): VFX <= 200ms, phản xạ đầu tiên <= 1.5s."""
+
+    max_latency_ms: int = 1200
+    max_tokens: int = 160
+    max_cost_usd_per_shock: float = 0.02
+    radius_pct: float = 28.0
+
+
+def build_fast_showroom_reaction(
+    *,
+    shock_kind: str,
+    shock_label: str,
+    target_zone: str,
+    epicenter_xy: tuple[float, float],
+    agents: list[dict[str, Any]],
+    budget: FastReactionBudget | None = None,
+) -> dict[str, Any]:
+    """Tổng hợp phản xạ hành vi tức thì trong bán kính cú sốc (0% thần giao cách cảm ngoài vùng, UNVERIFIED_EXPLORATORY)."""
+    cfg = budget or FastReactionBudget()
+    ex, ey = float(epicenter_xy[0]), float(epicenter_xy[1])
+    sk = str(shock_kind or "hazard_alert").lower()
+
+    reacted: list[dict[str, Any]] = []
+    unaffected_ids: list[int] = []
+
+    for ag in agents:
+        aid = int(ag.get("agent_id", 0))
+        ax = float(ag.get("x_pct", 50.0))
+        ay = float(ag.get("y_pct", 50.0))
+        zkey = str(ag.get("zone_key") or "")
+        dist = ((ax - ex) ** 2 + (ay - ey) ** 2) ** 0.5
+        in_radius = (zkey == target_zone) or (dist <= cfg.radius_pct)
+        if not in_radius:
+            unaffected_ids.append(aid)
+            continue
+
+        role_code = str(ag.get("role_code") or "").upper()
+        full_name = str(ag.get("full_name") or f"Nhân vật #{aid}")
+        is_ops = any(k in role_code for k in ("ENG", "SEC", "MGR", "TECH", "BQL", "OPS", "RECEP"))
+
+        if "flood" in sk:
+            impulse = "act_direct" if is_ops else "hesitate_and_verify"
+            speech = (
+                f"Phát hiện {shock_label} tại {target_zone}! Kích hoạt bơm thoát nước & phân luồng ngay."
+                if is_ops
+                else f"Nước đang dâng ở khu vực {target_zone}, cần rời khỏi hầm ngay!"
+            )
+        elif "fire" in sk:
+            impulse = "act_direct" if is_ops else "abandon_task"
+            speech = (
+                f"Báo động {shock_label}! Mang bình chữa cháy tới {target_zone} và hướng dẫn sơ tán."
+                if is_ops
+                else f"Có khói/lửa tại {target_zone}, di chuyển khẩn ra lối thoát hiểm!"
+            )
+        elif "broken" in sk or "barrier" in sk:
+            impulse = "act_direct" if is_ops else "ask_support"
+            speech = (
+                f"Barie/thiết bị gặp sự cố ({shock_label})! Ra kiểm tra hiện trường và mở luồng tay."
+                if is_ops
+                else f"Lối ra bị kẹt do {shock_label}, tôi cần liên hệ bảo vệ hỗ trợ."
+            )
+        else:
+            impulse = "act_direct" if is_ops else "ask_colleague"
+            speech = (
+                f"Ghi nhận {shock_label} tại {target_zone}, triển khai quy trình ứng phó tại chỗ."
+                if is_ops
+                else f"Khu vực {target_zone} vừa xảy ra {shock_label}, mọi người cẩn thận!"
+            )
+
+        reacted.append(
+            {
+                "agent_id": aid,
+                "full_name": full_name,
+                "role_code": role_code or "RESIDENT",
+                "zone_key": zkey,
+                "distance_pct": round(dist, 1),
+                "emotion_tag": "focused" if is_ops else "overwhelmed",
+                "chosen_impulse": impulse,
+                "speech": speech,
+                "lane": "fast_reaction_budget",
+            }
+        )
+
+    return {
+        "calibration_label": "UNVERIFIED_EXPLORATORY",
+        "budget": {
+            "max_latency_ms": cfg.max_latency_ms,
+            "max_tokens": cfg.max_tokens,
+            "max_cost_usd_per_shock": cfg.max_cost_usd_per_shock,
+            "radius_pct": cfg.radius_pct,
+        },
+        "reacted_agents": reacted[:12],
+        "unaffected_count": len(unaffected_ids),
+        "zero_telepathy_enforced": True,
+    }
+

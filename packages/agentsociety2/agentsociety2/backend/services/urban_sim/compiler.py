@@ -387,13 +387,24 @@ def compile_run_from_db(
     screenshots_dir = (run_dir / "artifacts" / "screenshots").resolve()
     screenshots_dir.mkdir(parents=True, exist_ok=True)
 
-    active = [p for p in personas if p.is_active]
+    all_enabled = [p for p in personas if p.is_active]
+    standby_reserve = [
+        p
+        for p in all_enabled
+        if str(getattr(p, "activation_mode", "always_active") or "").strip().lower() == "standby_reserve"
+        or str(p.group_type or "").strip().upper() == "EMERGENCY_STANDBY"
+    ]
+    standby_ids_set = {int(p.agent_id) for p in standby_reserve}
+    regular_active = [p for p in all_enabled if int(p.agent_id) not in standby_ids_set]
     if project.pilot_mode:
-        pilot_filtered = [p for p in active if p.is_pilot_member]
+        pilot_filtered = [p for p in regular_active if p.is_pilot_member]
         if pilot_filtered:
-            active = pilot_filtered
-    active.sort(key=lambda item: item.agent_id)
-    if not active:
+            regular_active = pilot_filtered
+    # Keep standby_reserve even when pilot_mode=True (DEC-R3-01=1A, FND-R3-01)
+    active = sorted(regular_active + standby_reserve, key=lambda item: item.agent_id)
+    regular_active.sort(key=lambda item: item.agent_id)
+    standby_reserve.sort(key=lambda item: item.agent_id)
+    if not regular_active:
         raise ValueError("Dự án chưa có Persona nào được bật (is_active=True) để chạy mô phỏng.")
 
     if checkpoints is None:
@@ -464,9 +475,9 @@ def compile_run_from_db(
                         f"Không được tạo custom skill '{child.name}': tiền tố 'channel-' dành riêng cho Connector hệ thống."
                     )
 
-    software_ids = sorted(p.agent_id for p in active if p.software_access_enabled)
-    resident_ids = sorted(p.agent_id for p in active if not p.software_access_enabled)
-    bql_ids = sorted(p.agent_id for p in active if p.group_type == "BQL")
+    software_ids = sorted(p.agent_id for p in regular_active if p.software_access_enabled)
+    resident_ids = sorted(p.agent_id for p in regular_active if not p.software_access_enabled)
+    bql_ids = sorted(p.agent_id for p in regular_active if p.group_type == "BQL")
 
     # Build directory of safe public persona descriptors (NO credentials)
     agent_directory = [
@@ -477,6 +488,9 @@ def compile_run_from_db(
             "role_title": p.role_title,
             "department": p.department,
             "group_type": p.group_type,
+            "activation_mode": getattr(p, "activation_mode", "always_active") or "always_active",
+            "bound_event_templates": parse_json_list(getattr(p, "bound_event_templates_json", "[]") or "[]"),
+            "assigned_vehicle_key": getattr(p, "assigned_vehicle_key", None),
             "home_zone": p.home_zone,
             "software_access_enabled": bool(p.software_access_enabled),
         }
@@ -677,6 +691,15 @@ def compile_run_from_db(
     except OSError:
         pass
 
+    seed_val = int(run_seed if run_seed is not None else 42)
+    # Group regular residents by home_zone for Zone-Stratified Deterministic Occupancy (FND-R3-07)
+    residents_by_zone: dict[str, list[int]] = {}
+    for p in regular_active:
+        if str(p.group_type or "").upper() == "RESIDENT":
+            residents_by_zone.setdefault(str(p.home_zone or ""), []).append(int(p.agent_id))
+    for z_aids in residents_by_zone.values():
+        z_aids.sort()
+
     scenario_brief = (getattr(project, "description", "") or "").strip()[:4000]
     skill_catalog = load_skill_applies_catalog()
     compiled_routines: dict[str, list[dict[str, Any]]] = {}
@@ -693,22 +716,28 @@ def compile_run_from_db(
         p_sh = _parse_profile_traits(getattr(p, "social_household_json", None))
         if p_sh:
             social_household_map[str(aid_i)] = p_sh
+        z_peers = residents_by_zone.get(str(p.home_zone or ""), [])
+        z_rank = z_peers.index(aid_i) if aid_i in z_peers else None
+        z_count = len(z_peers) if z_rank is not None else None
         compiled_routines[str(aid_i)] = compile_persona_daily_routine(
             {
                 **p_traits,
                 "agent_id": aid_i,
                 "group_type": p.group_type,
+                "activation_mode": getattr(p, "activation_mode", "always_active") or "always_active",
                 "role_code": p.role_code,
                 "home_zone": p.home_zone,
             },
             zone_directory,
             checkpoint_directory,
+            seed=seed_val,
+            zone_peer_rank=z_rank,
+            zone_peer_count=z_count,
         )
 
     map_width_m = float(getattr(project, "map_width_m", None) or 300.0)
     map_aspect_ratio = float(getattr(project, "map_aspect_ratio", None) or 1.6)
     day_tick_sec = int(max(60, project.tick_seconds or 300))
-    seed_val = int(run_seed if run_seed is not None else 42)
     eff_emergency_skills = bool(
         enable_emergency_skills
         if enable_emergency_skills is not None
@@ -739,9 +768,63 @@ def compile_run_from_db(
             "description": tpl.description,
             "severity_default": float(tpl.severity_default),
             "phases": parse_json_list(getattr(tpl, "phases_json", "[]")),
+            "standby_roster": parse_json_list(getattr(tpl, "standby_roster_json", "[]") or "[]"),
         }
         for tpl in (event_templates or [])
     ]
+
+    # Build standby_roster SSOT & initial state/standby_activations.json (all standby start DORMANT_STANDBY -> $0 token)
+    compiled_standby_roster: list[dict[str, Any]] = []
+    initial_standby_agents: dict[str, dict[str, Any]] = {}
+    for sp in standby_reserve:
+        aid_i = int(sp.agent_id)
+        tr = traits_by_aid.get(aid_i) or {}
+        unit_key = str(tr.get("standby_unit_key") or f"standby_agent_{aid_i}")
+        entry_zone = str(tr.get("entry_zone") or sp.home_zone or "SEC_CONTROL")
+        bound_tpls = [str(x) for x in parse_json_list(getattr(sp, "bound_event_templates_json", "[]") or "[]")]
+        rec = {
+            "agent_id": aid_i,
+            "full_name": sp.full_name,
+            "role_code": sp.role_code,
+            "role_title": sp.role_title,
+            "unit_key": unit_key,
+            "category": str(tr.get("standby_category") or "fire_rescue"),
+            "bound_event_templates": bound_tpls,
+            "entry_zone": entry_zone,
+            "vehicle_code": getattr(sp, "assigned_vehicle_key", None),
+            "dispatch_trigger": str(tr.get("dispatch_trigger") or "hybrid"),
+            "min_severity": float(tr.get("min_severity") if tr.get("min_severity") is not None else 0.70),
+            "dispatch_delay_ticks": int(tr.get("dispatch_delay_ticks") if tr.get("dispatch_delay_ticks") is not None else 1),
+            "hazard_mitigation_rate": float(tr.get("hazard_mitigation_rate") if tr.get("hazard_mitigation_rate") is not None else 0.25),
+            "cooldown_ticks": int(tr.get("cooldown_ticks") if tr.get("cooldown_ticks") is not None else 2),
+        }
+        compiled_standby_roster.append(rec)
+        initial_standby_agents[str(aid_i)] = {
+            "agent_id": aid_i,
+            "unit_key": unit_key,
+            "category": rec["category"],
+            "status": "DORMANT_STANDBY",
+            "entry_zone": entry_zone,
+            "target_zone": None,
+            "event_id": None,
+            "vehicle_code": rec["vehicle_code"],
+            "dispatched_tick": None,
+            "dispatch_brief": "",
+        }
+    atomic_write_text(
+        init_dir / "standby_roster.json",
+        json.dumps({"roster": compiled_standby_roster}, ensure_ascii=False, indent=2),
+    )
+    state_dir = run_dir / "state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(
+        state_dir / "standby_activations.json",
+        json.dumps(
+            {"step_idx": 0, "sim_time": project.start_time_iso, "agents": initial_standby_agents},
+            ensure_ascii=False,
+            indent=2,
+        ),
+    )
     compiled_schedules = [
         {
             "id": sch.id,
@@ -769,6 +852,7 @@ def compile_run_from_db(
                 "checkpoints": checkpoint_directory,
                 "personas": agent_directory,
                 "bql_agent_ids": bql_ids,
+                "standby_roster": compiled_standby_roster,
                 "run_seed": seed_val,
                 "events_log_path": str((run_dir / "urban_events.jsonl").resolve()),
                 "run_dir": str(run_dir),
@@ -1296,7 +1380,7 @@ def compile_run_from_db(
         intention_targets = (
             list(software_ids)
             if (web_app_active and software_ids)
-            else sorted(int(p.agent_id) for p in active)
+            else sorted(int(p.agent_id) for p in regular_active)
         )
         if intention_targets:
             compiled_steps.append(
@@ -1565,7 +1649,7 @@ def compile_run_from_db(
         steps_path=steps_path,
         vault_path=vault_path,
         prompt_overrides_path=prompt_overrides_path,
-        active_agent_count=len(active),
+        active_agent_count=len(regular_active),
         bql_software_count=len(software_ids),
         resident_count=len(resident_ids),
     )

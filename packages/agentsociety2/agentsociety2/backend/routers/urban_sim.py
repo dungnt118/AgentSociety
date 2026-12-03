@@ -16,7 +16,7 @@ from typing import Any, Literal
 
 import httpx
 import yaml
-from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, File, Form, Header, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, Response
 from pydantic import BaseModel, Field
 from sqlmodel import Session, col, select
@@ -287,6 +287,9 @@ def _serialize_persona(
         "role_title": p.role_title,
         "department": p.department,
         "group_type": p.group_type,
+        "activation_mode": getattr(p, "activation_mode", "always_active") or "always_active",
+        "bound_event_templates": [str(x) for x in _parse_json_list(getattr(p, "bound_event_templates_json", "[]") or "[]")],
+        "assigned_vehicle_key": getattr(p, "assigned_vehicle_key", None),
         "software_access_enabled": bool(p.software_access_enabled),
         "is_pilot_member": bool(p.is_pilot_member),
         "is_active": bool(p.is_active),
@@ -592,7 +595,10 @@ class PersonaCreateRequest(BaseModel):
     role_code: str = Field("BQL_STAFF", min_length=1, max_length=64)
     role_title: str = Field(..., min_length=1, max_length=160)
     department: str = Field("Ban Quản lý", max_length=160)
-    group_type: Literal["BQL", "RESIDENT"] = "BQL"
+    group_type: Literal["BQL", "RESIDENT", "EMERGENCY_STANDBY"] = "BQL"
+    activation_mode: Literal["always_active", "standby_reserve"] = "always_active"
+    bound_event_templates: list[str] = Field(default_factory=list)
+    assigned_vehicle_key: str | None = None
     software_access_enabled: bool = True
     is_pilot_member: bool = False
     is_active: bool = True
@@ -616,7 +622,10 @@ class PersonaUpdateRequest(BaseModel):
     role_code: str | None = None
     role_title: str | None = None
     department: str | None = None
-    group_type: Literal["BQL", "RESIDENT"] | None = None
+    group_type: Literal["BQL", "RESIDENT", "EMERGENCY_STANDBY"] | None = None
+    activation_mode: Literal["always_active", "standby_reserve"] | None = None
+    bound_event_templates: list[str] | None = None
+    assigned_vehicle_key: str | None = None
     software_access_enabled: bool | None = None
     is_pilot_member: bool | None = None
     is_active: bool | None = None
@@ -1444,7 +1453,12 @@ async def create_persona(project_id: str, payload: PersonaCreateRequest):
         if payload.login_password and not _is_mask_placeholder(payload.login_password):
             pw_enc = encrypt_secret(payload.login_password, ws)
 
-        sw_enabled = False if payload.group_type == "RESIDENT" else bool(payload.software_access_enabled)
+        sw_enabled = False if payload.group_type in {"RESIDENT", "EMERGENCY_STANDBY"} else bool(payload.software_access_enabled)
+        eff_activation = (
+            "standby_reserve"
+            if payload.group_type == "EMERGENCY_STANDBY"
+            else (payload.activation_mode or "always_active")
+        )
         act_skills = payload.default_activated_skill_ids
         if act_skills is not None and not sw_enabled:
             act_skills = [
@@ -1460,6 +1474,12 @@ async def create_persona(project_id: str, payload: PersonaCreateRequest):
             role_title=payload.role_title.strip(),
             department=payload.department.strip(),
             group_type=payload.group_type,
+            activation_mode=eff_activation,
+            bound_event_templates_json=json.dumps(
+                [str(x).strip() for x in (payload.bound_event_templates or []) if str(x).strip()],
+                ensure_ascii=False,
+            ),
+            assigned_vehicle_key=(payload.assigned_vehicle_key or "").strip() or None,
             software_access_enabled=sw_enabled,
             is_pilot_member=payload.is_pilot_member,
             is_active=payload.is_active,
@@ -1858,9 +1878,20 @@ async def update_persona(project_id: str, persona_id: str, payload: PersonaUpdat
             persona.department = payload.department.strip()
         if payload.group_type is not None:
             persona.group_type = payload.group_type
-            if payload.group_type == "RESIDENT":
+            if payload.group_type in {"RESIDENT", "EMERGENCY_STANDBY"}:
                 persona.software_access_enabled = False
-        if payload.software_access_enabled is not None and persona.group_type != "RESIDENT":
+            if payload.group_type == "EMERGENCY_STANDBY" and payload.activation_mode is None:
+                persona.activation_mode = "standby_reserve"
+        if payload.activation_mode is not None:
+            persona.activation_mode = payload.activation_mode
+        if payload.bound_event_templates is not None:
+            persona.bound_event_templates_json = json.dumps(
+                [str(x).strip() for x in payload.bound_event_templates if str(x).strip()],
+                ensure_ascii=False,
+            )
+        if "assigned_vehicle_key" in payload.model_fields_set:
+            persona.assigned_vehicle_key = (payload.assigned_vehicle_key or "").strip() or None
+        if payload.software_access_enabled is not None and persona.group_type not in {"RESIDENT", "EMERGENCY_STANDBY"}:
             persona.software_access_enabled = bool(payload.software_access_enabled)
         if payload.is_pilot_member is not None:
             persona.is_pilot_member = bool(payload.is_pilot_member)
@@ -4960,6 +4991,12 @@ async def get_run_state(
             personas_for_snapshot = []
     else:
         personas_for_snapshot = personas
+    standby_act_raw = _read_json_file(run_dir / "state" / "standby_activations.json")
+    standby_agents_state: dict[str, dict[str, Any]] = (
+        dict(standby_act_raw.get("agents") or {})
+        if isinstance(standby_act_raw, dict) and isinstance(standby_act_raw.get("agents"), dict)
+        else {}
+    )
     agent_statuses: list[dict[str, Any]] = []
     for p in personas_for_snapshot:
         aid_int = int(p.agent_id)
@@ -5143,10 +5180,28 @@ async def get_run_state(
                 "last_action_summary": last_ev.get("summary") or None,
                 "last_action_sim_time": last_ev.get("sim_time") or None,
                 "last_action_ok": last_ev.get("ok") if "ok" in last_ev else None,
+                "activation_mode": getattr(p, "activation_mode", "always_active") or "always_active",
+                "lifecycle_status": (
+                    str((standby_agents_state.get(aid_str) or {}).get("status") or "DORMANT_STANDBY")
+                    if (
+                        str(getattr(p, "activation_mode", "always_active") or "").lower() == "standby_reserve"
+                        or str(p.group_type or "").upper() == "EMERGENCY_STANDBY"
+                    )
+                    else "ACTIVE"
+                ),
             }
         )
 
-    active_total = int(run.active_agent_count or len(personas))
+    non_dormant_statuses = [
+        ag for ag in agent_statuses if str(ag.get("lifecycle_status") or "ACTIVE") != "DORMANT_STANDBY"
+    ]
+    standby_statuses = [
+        ag
+        for ag in agent_statuses
+        if str(ag.get("activation_mode") or "") == "standby_reserve"
+        or str(ag.get("group_type") or "").upper() == "EMERGENCY_STANDBY"
+    ]
+    active_total = int(run.active_agent_count or len(non_dormant_statuses) or len(personas))
     sim_clock["agents_completed_in_tick"] = (
         0
         if delta_incremental
@@ -5154,7 +5209,7 @@ async def get_run_state(
             active_total,
             sum(
                 1
-                for ag in agent_statuses
+                for ag in non_dormant_statuses
                 if int(ag.get("episodes_count") or 0) > int(run.step_count or 0)
             ),
         )
@@ -5173,7 +5228,7 @@ async def get_run_state(
                     "role_title": a["role_title"],
                     "group_type": a["group_type"],
                 }
-                for a in agent_statuses
+                for a in non_dormant_statuses
                 if a["current_zone"] == zkey
             ]
             open_inc_here = [
@@ -5222,7 +5277,7 @@ async def get_run_state(
                     "current_activity": a["current_activity"],
                     "movement_status": a["movement_status"],
                 }
-                for a in agent_statuses
+                for a in non_dormant_statuses
                 if a.get("current_checkpoint_key") == cpkey
             ]
             checkpoint_cards.append(
@@ -5255,11 +5310,23 @@ async def get_run_state(
 
     physical_assets_snap = _read_json_file(run_dir / "state" / "physical_assets_state.json") or None
 
+    standby_summary = {
+        "total_standby": len(standby_statuses),
+        "dormant_count": sum(1 for a in standby_statuses if a.get("lifecycle_status") == "DORMANT_STANDBY"),
+        "dispatched_count": sum(1 for a in standby_statuses if a.get("lifecycle_status") == "DISPATCHED"),
+        "on_scene_count": sum(1 for a in standby_statuses if a.get("lifecycle_status") == "ON_SCENE"),
+        "standing_down_count": sum(1 for a in standby_statuses if a.get("lifecycle_status") == "STANDING_DOWN"),
+    }
+
     if since_seq is not None:
+        # Always include standby agents whose lifecycle_status is non-dormant so delta mode never misses dispatch transitions
+        standby_active_aids = {
+            int(a["agent_id"]) for a in standby_statuses if a.get("lifecycle_status") != "DORMANT_STANDBY"
+        }
         delta_agents = (
             agent_statuses
             if delta_incremental
-            else [a for a in agent_statuses if int(a["agent_id"]) in changed_aids]
+            else [a for a in agent_statuses if int(a["agent_id"]) in (changed_aids | standby_active_aids)]
         )
         delta_moves = [m for m in recent_movements if int(m.get("seq") or 0) > since_seq]
         return {
@@ -5276,6 +5343,7 @@ async def get_run_state(
             "scientific_truth": scientific_truth,
             "world_events": world_events_payload,
             "physical_assets": physical_assets_snap,
+            "standby_summary": standby_summary,
             "zones": [] if delta_incremental else zone_cards,
             "checkpoints": [] if delta_incremental else checkpoint_cards,
             "agent_statuses": delta_agents,
@@ -5299,6 +5367,7 @@ async def get_run_state(
         "scientific_truth": scientific_truth,
         "world_events": world_events_payload,
         "physical_assets": physical_assets_snap,
+        "standby_summary": standby_summary,
         "zones": zone_cards,
         "checkpoints": checkpoint_cards,
         "agent_statuses": agent_statuses,
@@ -6678,6 +6747,7 @@ def _serialize_event_template(row: UrbanSimEventTemplate) -> dict[str, Any]:
         "description": row.description,
         "severity_default": float(row.severity_default),
         "phases": _parse_json_list(row.phases_json),
+        "standby_roster": _parse_json_list(getattr(row, "standby_roster_json", "[]") or "[]"),
         "is_builtin": bool(row.is_builtin),
         "created_at": row.created_at,
         "updated_at": row.updated_at,
@@ -6770,6 +6840,7 @@ async def create_event_template(project_id: str, payload: EventTemplatePayload):
             description=payload.description.strip(),
             severity_default=float(payload.severity_default),
             phases_json=json.dumps([p.model_dump() for p in payload.phases], ensure_ascii=False),
+            standby_roster_json=json.dumps([u.model_dump() for u in (payload.standby_roster or [])], ensure_ascii=False),
             is_builtin=False,
         )
         session.add(row)
@@ -6792,11 +6863,32 @@ async def update_event_template(project_id: str, template_id: str, payload: Even
         row.description = payload.description.strip()
         row.severity_default = float(payload.severity_default)
         row.phases_json = json.dumps([p.model_dump() for p in payload.phases], ensure_ascii=False)
+        row.standby_roster_json = json.dumps([u.model_dump() for u in (payload.standby_roster or [])], ensure_ascii=False)
         row.updated_at = _utcnow_iso()
         session.add(row)
         session.commit()
         session.refresh(row)
         return {"success": True, "template": _serialize_event_template(row)}
+
+
+@router.post("/projects/{project_id}/event-templates/{template_id}/sync-standby")
+async def sync_event_template_standby(project_id: str, template_id: str):
+    """Idempotently sync standby responders & emergency vehicles declared on an EventTemplate into the project."""
+    from agentsociety2.backend.services.urban_sim.world_events import (
+        sync_event_template_standby_to_project,
+    )
+
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        _require_project(session, project_id)
+        row = session.get(UrbanSimEventTemplate, template_id)
+        if row is None or row.project_id != project_id:
+            raise HTTPException(status_code=404, detail="Không tìm thấy mẫu sự kiện.")
+        result = sync_event_template_standby_to_project(session, project_id, row)
+        session.commit()
+        return {"success": True, **result}
 
 
 @router.delete("/projects/{project_id}/event-templates/{template_id}")
@@ -9787,10 +9879,12 @@ async def stream_urban_sim_run_state(
     """WebSocket State Stream (10-20Hz O(Delta)) + RBAC Remote Control (FND-04, WI-10)."""
     from agentsociety2.backend.services.urban_sim.state_stream_protocol import (
         GLOBAL_PAIRING_MANAGER,
+        GLOBAL_SHOWROOM_HUB,
         BoundedFrameQueue,
         build_state_stream_snapshot,
         compute_state_delta,
     )
+    from agentsociety2.backend.services.urban_sim.showroom_director import GLOBAL_SHOWROOM_DIRECTOR
 
     client_id = f"ws_{uuid.uuid4().hex[:10]}"
     pairing_rec = None
@@ -9822,12 +9916,31 @@ async def stream_urban_sim_run_state(
 
     await websocket.accept()
     initial_snap["client_role"] = effective_role
+    active_ov = GLOBAL_SHOWROOM_DIRECTOR.get_active_overlay(project_id, run_id)
+    if active_ov is not None:
+        initial_snap["showroom_overlay"] = active_ov
     await websocket.send_json(initial_snap)
 
     interval = 1.0 / max(1.0, min(20.0, float(hz)))
     prev_snap = initial_snap
     frame_queue = BoundedFrameQueue(maxlen=4)
     stop_event = asyncio.Event()
+    hub_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=32)
+    running_loop = asyncio.get_running_loop()
+    GLOBAL_SHOWROOM_HUB.subscribe(project_id, run_id, running_loop, hub_queue)
+
+    async def _hub_loop() -> None:
+        while not stop_event.is_set():
+            try:
+                bmsg = await asyncio.wait_for(hub_queue.get(), timeout=0.5)
+                await websocket.send_json(bmsg)
+            except asyncio.TimeoutError:
+                continue
+            except (WebSocketDisconnect, RuntimeError):
+                stop_event.set()
+                break
+            except Exception:
+                continue
 
     async def _push_loop() -> None:
         nonlocal prev_snap
@@ -9866,6 +9979,7 @@ async def stream_urban_sim_run_state(
                 continue
 
     push_task = asyncio.create_task(_push_loop())
+    hub_task = asyncio.create_task(_hub_loop())
     try:
         while not stop_event.is_set():
             msg = await websocket.receive_json()
@@ -9896,11 +10010,22 @@ async def stream_urban_sim_run_state(
                     )
                     continue
                 action = str(msg.get("action") or "camera_preset")
+                cmd_payload = msg.get("payload") or {}
+                GLOBAL_SHOWROOM_HUB.broadcast(
+                    project_id,
+                    run_id,
+                    {
+                        "type": "showroom_directive",
+                        "action": action,
+                        "payload": cmd_payload,
+                        "from_client": client_id,
+                    },
+                )
                 await websocket.send_json(
                     {
                         "type": "control_ack",
                         "action": action,
-                        "payload": msg.get("payload") or {},
+                        "payload": cmd_payload,
                         "client_role": effective_role,
                         "accepted": True,
                     }
@@ -9909,11 +10034,196 @@ async def stream_urban_sim_run_state(
         pass
     finally:
         stop_event.set()
+        GLOBAL_SHOWROOM_HUB.unsubscribe(project_id, run_id, hub_queue)
         push_task.cancel()
-        try:
-            await push_task
-        except asyncio.CancelledError:
-            pass
+        hub_task.cancel()
+        for t in (push_task, hub_task):
+            try:
+                await t
+            except asyncio.CancelledError:
+                pass
+
+
+# =============================================================================
+# Phase 5 (WI-11): Showroom Pre-Baked Branching, Hybrid Live-Shock (<1.5s) & Pairing Exchange
+# =============================================================================
+
+
+class PairingCodeExchangeRequest(BaseModel):
+    pairing_code: str = Field(..., min_length=4, max_length=12)
+
+
+class ShowroomLiveShockRequest(BaseModel):
+    shock_kind: Literal["flood", "fire", "power_water_outage", "broken_asset"] = "flood"
+    label: str = Field(default="Sự cố trực tiếp Showroom", max_length=140)
+    target_zone: str = Field(default="SEC_CONTROL", max_length=80)
+    severity: float = Field(default=0.85, ge=0.1, le=1.0)
+    asset_code: str | None = Field(default=None, max_length=80)
+    token: str | None = Field(default=None)
+
+
+class ShowroomBranchActivateRequest(BaseModel):
+    token: str | None = Field(default=None)
+
+
+def _require_presenter_remote_token(
+    *,
+    project_id: str,
+    run_id: str,
+    header_token: str | None,
+    body_token: str | None = None,
+) -> None:
+    """Enforce FND-04: Showroom write endpoints strictly require presenter_remote token + rate limit."""
+    from agentsociety2.backend.services.urban_sim.state_stream_protocol import GLOBAL_PAIRING_MANAGER
+
+    raw_token = (header_token or body_token or "").strip()
+    if not raw_token:
+        raise HTTPException(
+            status_code=403,
+            detail="FORBIDDEN_READONLY: Kiosk chỉ đọc không được gửi lệnh ghi Showroom (cần Presenter Remote token).",
+        )
+    ok, reason, rec = GLOBAL_PAIRING_MANAGER.verify_token(
+        raw_token,
+        project_id=project_id,
+        run_id=run_id,
+    )
+    if not ok or rec is None:
+        code = 401 if reason in {"TOKEN_EXPIRED", "INVALID_SIGNATURE", "INVALID_TOKEN_FORMAT"} else 403
+        raise HTTPException(status_code=code, detail=f"{reason}: Token ghép đôi không hợp lệ hoặc đã thu hồi.")
+    w_ok, w_err = GLOBAL_PAIRING_MANAGER.check_write_permission(rec)
+    if not w_ok:
+        if w_err == "RATE_LIMITED":
+            raise HTTPException(
+                status_code=429,
+                detail="RATE_LIMITED: Vượt giới hạn tốc độ tiêm sự cố Showroom (tối đa 6 lệnh / 10 giây).",
+            )
+        raise HTTPException(
+            status_code=403,
+            detail=f"{w_err}: Vai trò Kiosk chỉ đọc không có quyền kích hoạt sự cố (FND-04).",
+        )
+
+
+@router.post("/projects/{project_id}/runs/{run_id}/stream/pairing-tokens/exchange")
+async def exchange_stream_pairing_code(
+    project_id: str,
+    run_id: str,
+    payload: PairingCodeExchangeRequest,
+):
+    """Đổi mã ghép đôi 6 ký tự trên iPad/điện thoại lấy signed ephemeral token (FND-04)."""
+    from agentsociety2.backend.services.urban_sim.state_stream_protocol import GLOBAL_PAIRING_MANAGER
+
+    ok, reason, data = GLOBAL_PAIRING_MANAGER.exchange_pairing_code(
+        project_id=project_id,
+        run_id=run_id,
+        pairing_code=payload.pairing_code,
+    )
+    if not ok or data is None:
+        code = 401 if reason == "TOKEN_EXPIRED" else 403 if reason in {"TOKEN_REVOKED", "TOKEN_LOCKED"} else 404
+        raise HTTPException(status_code=code, detail=f"{reason}: Không thể ghép đôi bằng mã này.")
+    return {"success": True, "pairing": data}
+
+
+@router.get("/projects/{project_id}/runs/{run_id}/showroom/branches")
+async def list_showroom_branches(project_id: str, run_id: str):
+    """Liệt kê danh sách nhánh kịch bản Pre-Baked Cinema & trạng thái overlay hiện tại của Showroom."""
+    from agentsociety2.backend.services.urban_sim.showroom_director import GLOBAL_SHOWROOM_DIRECTOR
+
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    try:
+        with Session(engine) as session:
+            data = GLOBAL_SHOWROOM_DIRECTOR.list_or_build_prebaked_branches(session, ws, project_id, run_id)
+        return {"success": True, **data}
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.post("/projects/{project_id}/runs/{run_id}/showroom/branches/{branch_id}/activate")
+async def activate_showroom_branch(
+    project_id: str,
+    run_id: str,
+    branch_id: str,
+    payload: ShowroomBranchActivateRequest | None = None,
+    x_showroom_token: str | None = Header(default=None),
+):
+    """Chuyển tức thì sang một nhánh kịch bản Pre-Baked (yêu cầu Presenter Remote token FND-04)."""
+    from agentsociety2.backend.services.urban_sim.showroom_director import GLOBAL_SHOWROOM_DIRECTOR
+
+    _require_presenter_remote_token(
+        project_id=project_id,
+        run_id=run_id,
+        header_token=x_showroom_token,
+        body_token=payload.token if payload else None,
+    )
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    try:
+        with Session(engine) as session:
+            res = GLOBAL_SHOWROOM_DIRECTOR.activate_prebaked_branch(session, ws, project_id, run_id, branch_id)
+        return {"success": True, "overlay": res}
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.post("/projects/{project_id}/runs/{run_id}/showroom/live-shock")
+async def trigger_showroom_live_shock(
+    project_id: str,
+    run_id: str,
+    payload: ShowroomLiveShockRequest,
+    x_showroom_token: str | None = Header(default=None),
+):
+    """Tiêm Hybrid Live-Shock trực tiếp từ iPad Remote (VFX <= 200ms, phản xạ <= 1.5s, RBAC 403 & Rate-limit 429)."""
+    from agentsociety2.backend.services.urban_sim.showroom_director import GLOBAL_SHOWROOM_DIRECTOR
+
+    _require_presenter_remote_token(
+        project_id=project_id,
+        run_id=run_id,
+        header_token=x_showroom_token,
+        body_token=payload.token,
+    )
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    try:
+        with Session(engine) as session:
+            res = GLOBAL_SHOWROOM_DIRECTOR.trigger_hybrid_live_shock(
+                session,
+                ws,
+                project_id,
+                run_id,
+                shock_kind=payload.shock_kind,
+                label=payload.label,
+                target_zone=payload.target_zone,
+                severity=payload.severity,
+                asset_code=payload.asset_code,
+            )
+        return {"success": True, "overlay": res}
+    except PermissionError as exc:
+        raise HTTPException(status_code=429, detail=f"{exc!s}: Đã chạm trần ngân sách trình diễn Live-Shock.") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.post("/projects/{project_id}/runs/{run_id}/showroom/reset")
+async def reset_showroom_overlay(
+    project_id: str,
+    run_id: str,
+    payload: ShowroomBranchActivateRequest | None = None,
+    x_showroom_token: str | None = Header(default=None),
+):
+    """Xóa overlay sự cố trình diễn Showroom và đưa Kiosk về trạng thái gốc."""
+    from agentsociety2.backend.services.urban_sim.showroom_director import GLOBAL_SHOWROOM_DIRECTOR
+
+    _require_presenter_remote_token(
+        project_id=project_id,
+        run_id=run_id,
+        header_token=x_showroom_token,
+        body_token=payload.token if payload else None,
+    )
+    res = GLOBAL_SHOWROOM_DIRECTOR.reset_showroom_overlay(project_id, run_id)
+    return {"success": True, **res}
 
 
 

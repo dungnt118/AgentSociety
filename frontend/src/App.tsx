@@ -34,6 +34,7 @@ const UrbanSimEventStudioPage = lazy(() => import('./pages/UrbanSim/EventStudioP
 const UrbanSimExperimentLabPage = lazy(() => import('./pages/UrbanSim/ExperimentLabPage'))
 const UrbanSimRunMonitorPage = lazy(() => import('./pages/UrbanSim/RunMonitorPage'))
 const UrbanSimScenarioStudioPage = lazy(() => import('./pages/UrbanSim/ScenarioStudioPage'))
+const UrbanSimShowroomPage = lazy(() => import('./pages/UrbanSim/ShowroomPresentationPage'))
 const SystemBackupPage = lazy(() => import('./pages/SystemBackup'))
 
 const routeFallback = (
@@ -241,6 +242,14 @@ const router = createBrowserRouter([
                 <RootLayout selectedKey='/urban-sim'>{withSuspense(<UrbanSimRunMonitorPage />)}</RootLayout>
             )
         ),
+    },
+    {
+        path: "/urban-sim/:projectId/runs/:runId/showroom",
+        element: authProvider(withSuspense(<UrbanSimShowroomPage forceMode="kiosk" />)),
+    },
+    {
+        path: "/urban-sim/:projectId/runs/:runId/remote",
+        element: authProvider(withSuspense(<UrbanSimShowroomPage forceMode="remote" />)),
     },
     {
         path: "/system-backup",

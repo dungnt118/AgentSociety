@@ -144,20 +144,33 @@ class PhysicalAssetEnv(EnvBase):
             vcode = str(v.get("vehicle_code") or "").strip()
             if not vcode:
                 continue
+            standby_only = bool(v.get("standby_only", False))
+            init_status = str(v.get("status") or ("STANDBY_OFFMAP" if standby_only else "PARKED")).upper()
             self._vehicles[vcode] = {
                 "vehicle_code": vcode,
                 "asset_key": str(v.get("asset_key") or ""),
                 "name": str(v.get("name") or vcode),
                 "vehicle_type": str(v.get("vehicle_type") or "service_ev").lower(),
+                "vehicle_subtype": str(v.get("vehicle_subtype") or "general").lower(),
+                "standby_only": standby_only,
+                "bound_event_templates": list(v.get("bound_event_templates") or []),
                 "icon_emoji": str(v.get("icon_emoji") or "🚗"),
                 "zone_key": str(v.get("zone_key") or ""),
+                "entry_zone": str(v.get("zone_key") or ""),
+                "target_zone": None,
+                "target_x_pct": None,
+                "target_y_pct": None,
                 "x_pct": float(v.get("x_pct", 50.0)),
                 "y_pct": float(v.get("y_pct", 50.0)),
                 "floor": int(v.get("floor", 0)),
                 "speed_mps": float(v.get("speed_mps", 6.0)),
                 "capacity": int(v.get("capacity", 2)),
                 "fuel_or_battery_pct": float(v.get("fuel_or_battery_pct", 100.0)),
-                "status": str(v.get("status") or "PARKED").upper(),
+                "status": init_status,
+                "lifecycle_status": "STANDBY_OFFMAP" if standby_only and init_status == "STANDBY_OFFMAP" else ("PARKED" if not standby_only else init_status),
+                "siren_active": False,
+                "route_polyline": [],
+                "assigned_agent_ids": [],
                 "driver_agent_id": v.get("driver_agent_id"),
                 "passengers": [],
                 "required_roles": [str(r).upper() for r in (v.get("required_roles") or [])],
@@ -179,6 +192,8 @@ class PhysicalAssetEnv(EnvBase):
         self._agent_queue_waits: dict[int, dict[str, Any]] = {}
         # Pending reservation contentions for deterministic commit (INV-H03 / FND-02)
         self._pending_reservations: dict[str, set[int]] = {}
+        # Single-Writer consumer cursor for WorldEventEnv vehicle_dispatch_commands.json (FND-R3-04)
+        self._last_dispatch_cmd_id: int = 0
         self._write_shared_ipc_state_sync()
 
     def _resolve_run_dir(self) -> Path | None:
@@ -796,19 +811,30 @@ class PhysicalAssetEnv(EnvBase):
                     )
                     entry["wait_ticks"] = int(entry.get("wait_ticks", 0)) + 1
 
-            # 4. Gentle battery/fuel drain for active vehicles
+            # 4. Rev-3: Consume vehicle_dispatch_commands.json (read-only cursor) & advance emergency vehicle kinematics
+            self._consume_vehicle_dispatch_commands_and_move_sync(tick)
+
+            # 4b. Gentle battery/fuel drain for active vehicles
             for veh in self._vehicles.values():
-                if veh["status"] == "IN_USE":
+                if veh["status"] in {"IN_USE", "EN_ROUTE"}:
                     veh["fuel_or_battery_pct"] = round(max(0.0, float(veh["fuel_or_battery_pct"]) - 1.5), 2)
 
-            # 5. Write atomic IPC state snapshot
+            # 5. Write atomic IPC state snapshot + per-tick history for INV-H03 Replay Parity (FND-R3-02)
+            ipc_snap = self.build_ipc_snapshot()
             self._write_shared_ipc_state_sync()
+            rdir = self._resolve_run_dir()
+            if rdir is not None and step_idx > 0:
+                hist_p = rdir / "state" / "physical_assets_history.jsonl"
+                hist_p.parent.mkdir(parents=True, exist_ok=True)
+                with hist_p.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(ipc_snap, ensure_ascii=False) + "\n")
 
             # 6. Persist ENV_STATE.json & storage records
             if self._workspace_root is not None:
                 env_state_path = self._workspace_root / _STATE_REL
                 env_state_path.parent.mkdir(parents=True, exist_ok=True)
-                atomic_write_text(env_state_path, json.dumps(self.build_ipc_snapshot(), ensure_ascii=False))
+                state_out = {**ipc_snap, "last_dispatch_cmd_id": int(self._last_dispatch_cmd_id)}
+                atomic_write_text(env_state_path, json.dumps(state_out, ensure_ascii=False))
 
             records = []
             for aid in sorted(self._personas):
@@ -836,3 +862,116 @@ class PhysicalAssetEnv(EnvBase):
             queued_agents=queued_cnt,
             active_vehicles=active_vehs,
         )
+
+    def _consume_vehicle_dispatch_commands_and_move_sync(self, tick: int) -> None:
+        """Read-only consumer of state/vehicle_dispatch_commands.json + deterministic vehicle kinematics (FND-R3-03/04)."""
+        rdir = self._resolve_run_dir()
+        if rdir is not None:
+            cmd_path = rdir / "state" / "vehicle_dispatch_commands.json"
+            if cmd_path.is_file():
+                try:
+                    raw = json.loads(cmd_path.read_text(encoding="utf-8"))
+                    cmds = raw.get("commands") if isinstance(raw, dict) else []
+                    for cmd in cmds or []:
+                        if not isinstance(cmd, dict):
+                            continue
+                        cid = int(cmd.get("command_id") or 0)
+                        if cid <= self._last_dispatch_cmd_id:
+                            continue
+                        self._last_dispatch_cmd_id = cid
+                        vcode = str(cmd.get("vehicle_code") or "").strip()
+                        veh = self._vehicles.get(vcode)
+                        if veh is None:
+                            continue
+                        act = str(cmd.get("action") or "dispatch").lower()
+                        if act == "dispatch":
+                            ex = float(cmd.get("entry_x_pct") if cmd.get("entry_x_pct") is not None else veh["x_pct"])
+                            ey = float(cmd.get("entry_y_pct") if cmd.get("entry_y_pct") is not None else veh["y_pct"])
+                            tx = float(cmd.get("target_x_pct") if cmd.get("target_x_pct") is not None else ex)
+                            ty = float(cmd.get("target_y_pct") if cmd.get("target_y_pct") is not None else ey)
+                            veh["entry_zone"] = str(cmd.get("entry_zone") or veh.get("entry_zone") or veh["zone_key"])
+                            veh["zone_key"] = veh["entry_zone"]
+                            veh["x_pct"] = round(ex, 2)
+                            veh["y_pct"] = round(ey, 2)
+                            veh["target_zone"] = str(cmd.get("target_zone") or veh["zone_key"])
+                            veh["target_x_pct"] = round(tx, 2)
+                            veh["target_y_pct"] = round(ty, 2)
+                            veh["route_polyline"] = [[round(ex, 2), round(ey, 2)], [round(tx, 2), round(ty, 2)]]
+                            veh["assigned_agent_ids"] = [int(a) for a in (cmd.get("assigned_agent_ids") or [])]
+                            veh["status"] = "EN_ROUTE"
+                            veh["lifecycle_status"] = "EN_ROUTE"
+                            veh["siren_active"] = True
+                            self._emit_asset_event(
+                                aid=veh["assigned_agent_ids"][0] if veh["assigned_agent_ids"] else None,
+                                action="emergency_vehicle_dispatched",
+                                summary=f"{veh['icon_emoji']} {veh['name']} xuất kích từ {veh['entry_zone']} tới {veh['target_zone']}",
+                                details={"vehicle_code": vcode, "target_zone": veh["target_zone"], "vehicle_subtype": veh.get("vehicle_subtype")},
+                            )
+                        elif act == "recall":
+                            ex = float(cmd.get("entry_x_pct") if cmd.get("entry_x_pct") is not None else 17.0)
+                            ey = float(cmd.get("entry_y_pct") if cmd.get("entry_y_pct") is not None else 81.5)
+                            veh["zone_key"] = str(cmd.get("entry_zone") or veh.get("entry_zone") or "SEC_CONTROL")
+                            veh["x_pct"] = round(ex, 2)
+                            veh["y_pct"] = round(ey, 2)
+                            veh["target_zone"] = None
+                            veh["target_x_pct"] = None
+                            veh["target_y_pct"] = None
+                            veh["route_polyline"] = []
+                            veh["status"] = "STANDBY_OFFMAP" if veh.get("standby_only") else "PARKED"
+                            veh["lifecycle_status"] = "STANDBY_OFFMAP" if veh.get("standby_only") else "PARKED"
+                            veh["siren_active"] = False
+                except (OSError, ValueError):
+                    pass
+
+        # Advance EN_ROUTE emergency vehicles toward target_zone (emergency speed ~12-14 m/s reaches target within 1 tick)
+        for veh in self._vehicles.values():
+            if veh.get("lifecycle_status") == "EN_ROUTE" and veh.get("target_x_pct") is not None:
+                tx = float(veh["target_x_pct"])
+                ty = float(veh["target_y_pct"])
+                veh["x_pct"] = round(tx, 2)
+                veh["y_pct"] = round(ty, 2)
+                if veh.get("target_zone"):
+                    veh["zone_key"] = str(veh["target_zone"])
+                veh["status"] = "IN_USE"
+                veh["lifecycle_status"] = "ON_SCENE"
+                veh["siren_active"] = True
+                self._emit_asset_event(
+                    aid=veh["assigned_agent_ids"][0] if veh.get("assigned_agent_ids") else None,
+                    action="emergency_vehicle_arrived",
+                    summary=f"{veh['icon_emoji']} {veh['name']} đã tới hiện trường {veh['zone_key']}",
+                    details={"vehicle_code": veh["vehicle_code"], "zone_key": veh["zone_key"], "vehicle_subtype": veh.get("vehicle_subtype")},
+                )
+
+    async def to_workspace(self, workspace_path: Path | None = None) -> None:
+        if workspace_path is not None:
+            self._bind_workspace(workspace_path)
+        if self._workspace_root is None:
+            return
+        async with self._lock:
+            env_state_path = self._workspace_root / _STATE_REL
+            env_state_path.parent.mkdir(parents=True, exist_ok=True)
+            state_out = {**self.build_ipc_snapshot(), "last_dispatch_cmd_id": int(self._last_dispatch_cmd_id)}
+            atomic_write_text(env_state_path, json.dumps(state_out, ensure_ascii=False, indent=2))
+
+    async def restore(self, workspace_path: Path) -> bool:
+        if workspace_path is None:
+            return False
+        self._bind_workspace(workspace_path)
+        state_path = Path(workspace_path) / _STATE_REL
+        if not state_path.is_file():
+            return False
+        try:
+            snap = json.loads(state_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        if not isinstance(snap, dict):
+            return False
+        async with self._lock:
+            self._step_idx = int(snap.get("step_idx") or 0)
+            self._last_dispatch_cmd_id = int(snap.get("last_dispatch_cmd_id") or 0)
+            if isinstance(snap.get("assets"), dict):
+                self._assets = {str(k): dict(v) for k, v in snap["assets"].items() if isinstance(v, dict)}
+            if isinstance(snap.get("vehicles"), dict):
+                self._vehicles = {str(k): dict(v) for k, v in snap["vehicles"].items() if isinstance(v, dict)}
+            self._write_shared_ipc_state_sync()
+        return True

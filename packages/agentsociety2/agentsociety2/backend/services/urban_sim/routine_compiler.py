@@ -85,13 +85,20 @@ def compile_persona_daily_routine(
     checkpoints: list[dict[str, Any]],
     *,
     seed: int = 0,
+    zone_peer_rank: int | None = None,
+    zone_peer_count: int | None = None,
 ) -> list[dict[str, Any]]:
     """Compile a closed 24-hour routine (0..1440 min) grounded in actual project zones/checkpoints."""
     aid = int(persona.get("agent_id", persona.get("id", 1)) or 1)
     home_zone = str(persona.get("home_zone") or (zones[0]["zone_key"] if zones else "LOBBY_MAIN"))
     group_type = str(persona.get("group_type") or "RESIDENT").upper()
+    activation_mode = str(persona.get("activation_mode") or "always_active").strip().lower()
     role_code = str(persona.get("role_code") or "").upper()
     routine_text = str(persona.get("daily_routine") or persona.get("trait_daily_routine") or "")
+
+    # Standby emergency reserve units stay off-map until mobilized; never assign morning walk routines (FND-R3-01)
+    if group_type == "EMERGENCY_STANDBY" or activation_mode == "standby_reserve":
+        return []
 
     wake_m, sleep_m = _parse_wake_sleep_minutes(routine_text)
     is_security = ("SEC" in role_code or "AN_NINH" in role_code)
@@ -161,16 +168,83 @@ def compile_persona_daily_routine(
         parking_zone = _pick_zone(zones, ("PARKING", "LOBBY", "COMMERCIAL"), fallback=lobby_zone, agent_id=aid, salt="errand_z", seed=seed)
         errand_cp = _pick_checkpoint(checkpoints, categories=("service", "general"), agent_id=aid + 7, salt="errand_cp", seed=seed)
         errand_z = str((errand_cp or {}).get("zone_key") or parking_zone)
-        slots = [
-            {"start_min": 0, "end_min": wake_m, "activity": "sleep", "target_zone": home_zone, "target_checkpoint": None, "purpose": "routine", "idle_skip": True},
-            {"start_min": wake_m, "end_min": 510, "activity": "morning_exercise_walk", "target_zone": amenity_zone, "target_checkpoint": (amenity_cp or {}).get("checkpoint_key"), "purpose": "leisure", "idle_skip": False},
-            {"start_min": 510, "end_min": 720, "activity": "morning_errand", "target_zone": errand_z, "target_checkpoint": (errand_cp or {}).get("checkpoint_key"), "purpose": "errand", "idle_skip": False},
-            {"start_min": 720, "end_min": 840, "activity": "noon_home_rest", "target_zone": home_zone, "target_checkpoint": None, "purpose": "routine", "idle_skip": False},
-            {"start_min": 840, "end_min": 1050, "activity": "afternoon_visit_or_service", "target_zone": lobby_zone, "target_checkpoint": (service_cp or {}).get("checkpoint_key"), "purpose": "visit", "idle_skip": False},
-            {"start_min": 1050, "end_min": 1230, "activity": "evening_recreation", "target_zone": amenity_zone, "target_checkpoint": (amenity_cp or {}).get("checkpoint_key"), "purpose": "leisure", "idle_skip": False},
-            {"start_min": 1230, "end_min": sleep_m, "activity": "home_evening", "target_zone": home_zone, "target_checkpoint": None, "purpose": "routine", "idle_skip": False},
-            {"start_min": sleep_m, "end_min": 1440, "activity": "sleep", "target_zone": home_zone, "target_checkpoint": None, "purpose": "routine", "idle_skip": True},
-        ]
+
+        # Zone-Stratified Deterministic Archetype (FND-R3-07, INV-H03, Zero-Hardcode):
+        # Guarantees >= 50-70% of residents per residential zone stay inside home_zone during 07:45-09:15 on every seed.
+        if zone_peer_rank is not None and zone_peer_count is not None and int(zone_peer_count) > 0:
+            n_peers = int(zone_peer_count)
+            z_raw = f"{seed}:zone_archetype:{home_zone}".encode("utf-8")
+            rot = int.from_bytes(hashlib.blake2b(z_raw, digest_size=8).digest(), "big") % n_peers
+            pos = (int(zone_peer_rank) + rot) % n_peers
+            # Deterministic stratified order: in_home_morning, early_walk_return_home, late_commuter, morning_out_errand
+            # Ensures for N >= 2 at least ceil(0.6 * N) residents are present in home_zone during 08:00-09:00.
+            frac = pos / float(n_peers)
+            if pos == 0 or frac < 0.36:
+                archetype = "in_home_morning"
+            elif pos == 1 or frac < 0.62:
+                archetype = "early_walk_return_home"
+            elif frac < 0.82:
+                archetype = "late_commuter"
+            else:
+                archetype = "morning_out_errand"
+        else:
+            raw_arch = f"{seed}:{aid}:resident_archetype:{home_zone}".encode("utf-8")
+            bucket = int.from_bytes(hashlib.blake2b(raw_arch, digest_size=8).digest(), "big") % 100
+            if bucket < 35:
+                archetype = "in_home_morning"
+            elif bucket < 60:
+                archetype = "early_walk_return_home"
+            elif bucket < 80:
+                archetype = "late_commuter"
+            else:
+                archetype = "morning_out_errand"
+
+        if archetype == "in_home_morning":
+            slots = [
+                {"start_min": 0, "end_min": wake_m, "activity": "sleep", "target_zone": home_zone, "target_checkpoint": None, "purpose": "routine", "idle_skip": True},
+                {"start_min": wake_m, "end_min": 630, "activity": "home_morning_routine", "target_zone": home_zone, "target_checkpoint": None, "purpose": "routine", "idle_skip": False},
+                {"start_min": 630, "end_min": 720, "activity": "late_morning_errand", "target_zone": errand_z, "target_checkpoint": (errand_cp or {}).get("checkpoint_key"), "purpose": "errand", "idle_skip": False},
+                {"start_min": 720, "end_min": 870, "activity": "noon_home_rest", "target_zone": home_zone, "target_checkpoint": None, "purpose": "routine", "idle_skip": False},
+                {"start_min": 870, "end_min": 1050, "activity": "afternoon_visit_or_service", "target_zone": lobby_zone, "target_checkpoint": (service_cp or {}).get("checkpoint_key"), "purpose": "visit", "idle_skip": False},
+                {"start_min": 1050, "end_min": 1230, "activity": "evening_recreation", "target_zone": amenity_zone, "target_checkpoint": (amenity_cp or {}).get("checkpoint_key"), "purpose": "leisure", "idle_skip": False},
+                {"start_min": 1230, "end_min": sleep_m, "activity": "home_evening", "target_zone": home_zone, "target_checkpoint": None, "purpose": "routine", "idle_skip": False},
+                {"start_min": sleep_m, "end_min": 1440, "activity": "sleep", "target_zone": home_zone, "target_checkpoint": None, "purpose": "routine", "idle_skip": True},
+            ]
+        elif archetype == "early_walk_return_home":
+            walk_end = max(wake_m + 30, 450)
+            slots = [
+                {"start_min": 0, "end_min": wake_m, "activity": "sleep", "target_zone": home_zone, "target_checkpoint": None, "purpose": "routine", "idle_skip": True},
+                {"start_min": wake_m, "end_min": walk_end, "activity": "early_morning_exercise", "target_zone": amenity_zone, "target_checkpoint": (amenity_cp or {}).get("checkpoint_key"), "purpose": "leisure", "idle_skip": False},
+                {"start_min": walk_end, "end_min": 585, "activity": "home_breakfast_and_wfh", "target_zone": home_zone, "target_checkpoint": None, "purpose": "routine", "idle_skip": False},
+                {"start_min": 585, "end_min": 720, "activity": "morning_errand", "target_zone": errand_z, "target_checkpoint": (errand_cp or {}).get("checkpoint_key"), "purpose": "errand", "idle_skip": False},
+                {"start_min": 720, "end_min": 840, "activity": "noon_home_rest", "target_zone": home_zone, "target_checkpoint": None, "purpose": "routine", "idle_skip": False},
+                {"start_min": 840, "end_min": 1050, "activity": "afternoon_visit_or_service", "target_zone": lobby_zone, "target_checkpoint": (service_cp or {}).get("checkpoint_key"), "purpose": "visit", "idle_skip": False},
+                {"start_min": 1050, "end_min": 1230, "activity": "evening_recreation", "target_zone": amenity_zone, "target_checkpoint": (amenity_cp or {}).get("checkpoint_key"), "purpose": "leisure", "idle_skip": False},
+                {"start_min": 1230, "end_min": sleep_m, "activity": "home_evening", "target_zone": home_zone, "target_checkpoint": None, "purpose": "routine", "idle_skip": False},
+                {"start_min": sleep_m, "end_min": 1440, "activity": "sleep", "target_zone": home_zone, "target_checkpoint": None, "purpose": "routine", "idle_skip": True},
+            ]
+        elif archetype == "late_commuter":
+            slots = [
+                {"start_min": 0, "end_min": wake_m, "activity": "sleep", "target_zone": home_zone, "target_checkpoint": None, "purpose": "routine", "idle_skip": True},
+                {"start_min": wake_m, "end_min": 505, "activity": "morning_prep_at_home", "target_zone": home_zone, "target_checkpoint": None, "purpose": "routine", "idle_skip": False},
+                {"start_min": 505, "end_min": 720, "activity": "morning_commute_errand", "target_zone": errand_z, "target_checkpoint": (errand_cp or {}).get("checkpoint_key"), "purpose": "errand", "idle_skip": False},
+                {"start_min": 720, "end_min": 840, "activity": "noon_home_rest", "target_zone": home_zone, "target_checkpoint": None, "purpose": "routine", "idle_skip": False},
+                {"start_min": 840, "end_min": 1050, "activity": "afternoon_visit_or_service", "target_zone": lobby_zone, "target_checkpoint": (service_cp or {}).get("checkpoint_key"), "purpose": "visit", "idle_skip": False},
+                {"start_min": 1050, "end_min": 1230, "activity": "evening_recreation", "target_zone": amenity_zone, "target_checkpoint": (amenity_cp or {}).get("checkpoint_key"), "purpose": "leisure", "idle_skip": False},
+                {"start_min": 1230, "end_min": sleep_m, "activity": "home_evening", "target_zone": home_zone, "target_checkpoint": None, "purpose": "routine", "idle_skip": False},
+                {"start_min": sleep_m, "end_min": 1440, "activity": "sleep", "target_zone": home_zone, "target_checkpoint": None, "purpose": "routine", "idle_skip": True},
+            ]
+        else:
+            slots = [
+                {"start_min": 0, "end_min": wake_m, "activity": "sleep", "target_zone": home_zone, "target_checkpoint": None, "purpose": "routine", "idle_skip": True},
+                {"start_min": wake_m, "end_min": 510, "activity": "morning_exercise_walk", "target_zone": amenity_zone, "target_checkpoint": (amenity_cp or {}).get("checkpoint_key"), "purpose": "leisure", "idle_skip": False},
+                {"start_min": 510, "end_min": 720, "activity": "morning_errand", "target_zone": errand_z, "target_checkpoint": (errand_cp or {}).get("checkpoint_key"), "purpose": "errand", "idle_skip": False},
+                {"start_min": 720, "end_min": 840, "activity": "noon_home_rest", "target_zone": home_zone, "target_checkpoint": None, "purpose": "routine", "idle_skip": False},
+                {"start_min": 840, "end_min": 1050, "activity": "afternoon_visit_or_service", "target_zone": lobby_zone, "target_checkpoint": (service_cp or {}).get("checkpoint_key"), "purpose": "visit", "idle_skip": False},
+                {"start_min": 1050, "end_min": 1230, "activity": "evening_recreation", "target_zone": amenity_zone, "target_checkpoint": (amenity_cp or {}).get("checkpoint_key"), "purpose": "leisure", "idle_skip": False},
+                {"start_min": 1230, "end_min": sleep_m, "activity": "home_evening", "target_zone": home_zone, "target_checkpoint": None, "purpose": "routine", "idle_skip": False},
+                {"start_min": sleep_m, "end_min": 1440, "activity": "sleep", "target_zone": home_zone, "target_checkpoint": None, "purpose": "routine", "idle_skip": True},
+            ]
 
     # Ensure strictly monotonic contiguous [0..1440) slots
     normalized: list[dict[str, Any]] = []

@@ -62,6 +62,7 @@ export interface BackupInventoryResponse {
         llm_api_keys: number;
         persona_passwords: number;
         atlas_api_keys: number;
+        connector_secrets?: number;
         total: number;
     };
     active_urban_sim_runs: string[];
@@ -234,6 +235,7 @@ export const systemBackupApi = {
         restore_secrets: boolean;
         passphrase: string;
         project_slugs?: string[] | null;
+        preserve_project_ids?: boolean;
     }): Promise<RestorePreviewResponse> => {
         const form = new FormData();
         form.append("file", params.file);
@@ -245,6 +247,9 @@ export const systemBackupApi = {
         form.append("passphrase", params.passphrase || "");
         if (params.project_slugs && params.project_slugs.length > 0) {
             form.append("project_slugs_json", JSON.stringify(params.project_slugs));
+        }
+        if (params.preserve_project_ids !== undefined) {
+            form.append("preserve_project_ids", String(params.preserve_project_ids));
         }
         return requestJson<RestorePreviewResponse>(`${API_BASE}/preview`, {
             method: "POST",
@@ -260,6 +265,7 @@ export const systemBackupApi = {
         passphrase: string;
         project_slugs?: string[] | null;
         create_snapshot: boolean;
+        preserve_project_ids?: boolean;
     }): Promise<RestoreExecuteResponse> => {
         const form = new FormData();
         form.append("file", params.file);
@@ -273,6 +279,9 @@ export const systemBackupApi = {
             form.append("project_slugs_json", JSON.stringify(params.project_slugs));
         }
         form.append("create_snapshot", String(params.create_snapshot));
+        if (params.preserve_project_ids !== undefined) {
+            form.append("preserve_project_ids", String(params.preserve_project_ids));
+        }
         return requestJson<RestoreExecuteResponse>(`${API_BASE}/restore`, {
             method: "POST",
             body: form,

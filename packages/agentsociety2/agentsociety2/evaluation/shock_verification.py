@@ -454,6 +454,130 @@ def evaluate_gate5_multiseed_bootstrap(
     }
 
 
+def evaluate_gate_epicenter_occupancy(run_dir: Path) -> dict[str, Any]:
+    """Rev-3 Gate: Verify residential epicenter had >= 1 active resident present at exact inject_step (0-byte read-only, FND-R3-09, INV-H06)."""
+    rdir = Path(run_dir)
+    events = _read_jsonl(rdir / "urban_events.jsonl")
+    init_cfg = _read_json(rdir / "init" / "init_config.json") or {}
+    snap_map = _read_json(rdir / "init" / "digital_map_snapshot.json") or {}
+
+    zones_by_key = {
+        str(z.get("zone_key") or ""): z
+        for z in (snap_map.get("zones") or [])
+        if isinstance(z, dict) and z.get("zone_key")
+    }
+    # Extract personas from WorldEventEnv or UrbanCommAndIncidentEnv init kwargs
+    personas_meta: dict[int, dict[str, Any]] = {}
+    for mod in (init_cfg.get("env_modules") or []):
+        if not isinstance(mod, dict):
+            continue
+        kw = mod.get("kwargs") if isinstance(mod.get("kwargs"), dict) else {}
+        for p in (kw.get("personas") or []):
+            if isinstance(p, dict) and p.get("agent_id") is not None:
+                personas_meta[int(p["agent_id"])] = p
+        if personas_meta:
+            break
+
+    shocks = [
+        ev
+        for ev in events
+        if str(ev.get("stream") or "").upper() == "WORLD"
+        and str(ev.get("action") or "") in {"world_event_injected", "world_event_started"}
+    ]
+    if not shocks:
+        return {
+            "gate": "G6_EPICENTER_OCCUPANCY",
+            "title_vi": "Cổng 6: Hiện diện Cư dân Tâm chấn tại Mốc Tiêm Sự kiện",
+            "status": "NOT_RUN",
+            "passed": True,
+            "in_zone_residents": 0,
+            "summary_vi": "Không có sự kiện thế giới nào được kích hoạt trong phiên chạy.",
+        }
+
+    # Reconstruct agent zones strictly at the sequence number of the first shock (0-byte read-only)
+    first_shock = shocks[0]
+    shock_seq = int(first_shock.get("seq") or 0)
+    det = first_shock.get("details") if isinstance(first_shock.get("details"), dict) else {}
+    target_zones = [str(z) for z in (det.get("target_zones") or []) if str(z)]
+    if not target_zones:
+        return {
+            "gate": "G6_EPICENTER_OCCUPANCY",
+            "title_vi": "Cổng 6: Hiện diện Cư dân Tâm chấn tại Mốc Tiêm Sự kiện",
+            "status": "N/A_NON_RESIDENTIAL",
+            "passed": True,
+            "in_zone_residents": 0,
+            "summary_vi": "Sự kiện không gắn vùng mục tiêu cụ thể.",
+        }
+
+    # Determine whether any target zone is residential (zone_type == TOWER or has registered residents)
+    registered_residents_in_target = [
+        aid
+        for aid, meta in personas_meta.items()
+        if str(meta.get("group_type") or "").upper() == "RESIDENT"
+        and str(meta.get("home_zone") or "") in target_zones
+    ]
+    is_residential = bool(registered_residents_in_target) or any(
+        str((zones_by_key.get(z) or {}).get("zone_type") or "").upper() == "TOWER" for z in target_zones
+    )
+    if not is_residential:
+        return {
+            "gate": "G6_EPICENTER_OCCUPANCY",
+            "title_vi": "Cổng 6: Hiện diện Cư dân Tâm chấn tại Mốc Tiêm Sự kiện",
+            "status": "N/A_NON_RESIDENTIAL",
+            "passed": True,
+            "target_zones": target_zones,
+            "in_zone_residents": 0,
+            "summary_vi": f"Vùng tâm chấn {target_zones} là khu vực hạ tầng/công cộng, không áp yêu cầu cư dân nội trú.",
+        }
+
+    # Replay zone positions from initial home_zone up to shock_seq
+    zone_at_shock: dict[int, str] = {
+        aid: str(meta.get("home_zone") or "")
+        for aid, meta in personas_meta.items()
+        if str(meta.get("activation_mode") or "always_active").lower() != "standby_reserve"
+        and str(meta.get("group_type") or "").upper() != "EMERGENCY_STANDBY"
+    }
+    for ev in events:
+        if int(ev.get("seq") or 0) > shock_seq:
+            break
+        aid_raw = ev.get("agent_id")
+        if aid_raw is None:
+            continue
+        try:
+            aid_i = int(aid_raw)
+        except (TypeError, ValueError):
+            continue
+        if aid_i not in zone_at_shock:
+            continue
+        act = str(ev.get("action") or "")
+        edet = ev.get("details") if isinstance(ev.get("details"), dict) else {}
+        if act in {"move_to_zone", "move_to_checkpoint", "moved_zone"}:
+            nz = str(edet.get("zone_key") or edet.get("to_zone") or "").strip()
+            if nz:
+                zone_at_shock[aid_i] = nz
+
+    present_residents = [
+        aid
+        for aid, z in zone_at_shock.items()
+        if z in target_zones and str((personas_meta.get(aid) or {}).get("group_type") or "").upper() == "RESIDENT"
+    ]
+    passed = len(present_residents) >= 1
+    return {
+        "gate": "G6_EPICENTER_OCCUPANCY",
+        "title_vi": "Cổng 6: Hiện diện Cư dân Tâm chấn tại Mốc Tiêm Sự kiện",
+        "status": "PASS" if passed else "FAIL",
+        "passed": passed,
+        "target_zones": target_zones,
+        "in_zone_residents": len(present_residents),
+        "resident_agent_ids": sorted(present_residents),
+        "summary_vi": (
+            f"Tại thời điểm tiêm sự kiện vào {target_zones}, có {len(present_residents)} cư dân đang ở ngay trong tòa nhà."
+            if passed
+            else f"Tòa nhà dân cư {target_zones} trống 0 cư dân tại thời điểm tiêm sự kiện (chưa đạt tiêu chí mô phỏng)."
+        ),
+    }
+
+
 def verify_shock_run(
     run_dir: Path,
     *,
@@ -464,16 +588,17 @@ def verify_shock_run(
     k_bootstrap: int = 10,
     seed: int = 42,
 ) -> dict[str, Any]:
-    """Run all 5 Shock Verification Gates read-only (0-byte mutation, INV-H07) with UNVERIFIED_EXPLORATORY label."""
+    """Run all 5 Shock Verification Gates + Epicenter Occupancy Gate read-only (0-byte mutation, INV-H07) with UNVERIFIED_EXPLORATORY label."""
     rdir = Path(run_dir).resolve()
     g1 = evaluate_gate1_zero_telepathy(rdir)
     g2 = evaluate_gate2_heterogeneity(rdir, seed=seed)
     g3 = evaluate_gate3_physical_grounding_and_cascade(rdir, ablation_baseline_dir=ablation_baseline_dir)
     g4 = evaluate_gate4_matched_seed_ab(rdir, baseline_run_dir=baseline_run_dir, inject_step=inject_step)
     g5 = evaluate_gate5_multiseed_bootstrap(rdir, multi_seed_metrics=multi_seed_metrics, k_bootstrap=k_bootstrap, seed=seed)
+    g6 = evaluate_gate_epicenter_occupancy(rdir)
 
-    gates = [g1, g2, g3, g4, g5]
-    evaluated = [g for g in gates if g["status"] != "NOT_RUN"]
+    gates = [g1, g2, g3, g4, g5, g6]
+    evaluated = [g for g in gates if g["status"] not in {"NOT_RUN", "N/A_NON_RESIDENTIAL"}]
     all_passed = all(g["passed"] for g in evaluated) and len(evaluated) >= 4
     return {
         "schema_version": 1,

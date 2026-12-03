@@ -735,6 +735,167 @@ MULBERRYLANE_PERSONAS = [
 ]
 
 
+MULBERRYLANE_EXPANDED_RESIDENTS: list[dict[str, object]] = [
+    {
+        "agent_id": 23,
+        "full_name": "Ông Vũ Đình Khang (Chủ hộ ZA0802)",
+        "role_code": "RESIDENT",
+        "role_title": "Cư dân Chủ hộ ZA0802 — Zen Tower",
+        "department": "Cư dân Zen Tower",
+        "group_type": "RESIDENT",
+        "software_access_enabled": False,
+        "is_pilot_member": True,
+        "home_zone": "TOWER_A",
+        "domain_knowledge_prompt": (
+            "[UNVERIFIED_EXPLORATORY] Cư dân hưu trí (64 tuổi) sinh sống thường xuyên tại căn hộ ZA0802, Zen Tower (Tháp ZA). "
+            "Buổi sáng thường ở nhà pha trà, đọc báo và theo dõi sinh hoạt tầng 8. Phản ứng thực tế, cẩn trọng bằng Tiếng Việt; "
+            "khi phát hiện mùi khét, khói hoặc tiếng nổ sẽ cảnh báo hàng xóm và liên hệ Lễ tân/BQL (agent_id=3) hoặc gọi cứu hỏa."
+        ),
+        "initial_tasks": [],
+    },
+    {
+        "agent_id": 24,
+        "full_name": "Chị Đặng Minh Châu (Chủ hộ ZA1608)",
+        "role_code": "RESIDENT",
+        "role_title": "Cư dân Chủ hộ ZA1608 — Zen Tower",
+        "department": "Cư dân Zen Tower",
+        "group_type": "RESIDENT",
+        "software_access_enabled": False,
+        "is_pilot_member": True,
+        "home_zone": "TOWER_A",
+        "domain_knowledge_prompt": (
+            "[UNVERIFIED_EXPLORATORY] Chuyên viên thiết kế làm việc từ xa (WFH, 32 tuổi) tại căn hộ ZA1608, Zen Tower (Tháp ZA). "
+            "Buổi sáng làm việc tại căn hộ, chú ý sự yên tĩnh và an toàn tòa nhà. Giao tiếp rõ ràng bằng Tiếng Việt với hàng xóm và Lễ tân (agent_id=3)."
+        ),
+        "initial_tasks": [],
+    },
+    {
+        "agent_id": 25,
+        "full_name": "Anh Bùi Quang Huy (Chủ hộ ZB0905)",
+        "role_code": "RESIDENT",
+        "role_title": "Cư dân Chủ hộ ZB0905 — Zen Tower",
+        "department": "Cư dân Zen Tower",
+        "group_type": "RESIDENT",
+        "software_access_enabled": False,
+        "is_pilot_member": False,
+        "home_zone": "TOWER_B",
+        "domain_knowledge_prompt": (
+            "[UNVERIFIED_EXPLORATORY] Kỹ sư phần mềm (35 tuổi) sống cùng gia đình tại căn hộ ZB0905, Zen Tower (Tháp ZB). "
+            "Thường làm việc linh hoạt buổi sáng tại nhà; giao tiếp mạch lạc bằng Tiếng Việt."
+        ),
+        "initial_tasks": [],
+    },
+    {
+        "agent_id": 26,
+        "full_name": "Chị Hoàng Thu Trang (Chủ hộ T1002)",
+        "role_code": "RESIDENT",
+        "role_title": "Cư dân Chủ hộ T1002 — Tropical Tower",
+        "department": "Cư dân Tropical Tower",
+        "group_type": "RESIDENT",
+        "software_access_enabled": False,
+        "is_pilot_member": False,
+        "home_zone": "TOWER_D",
+        "domain_knowledge_prompt": (
+            "[UNVERIFIED_EXPLORATORY] Cư dân trẻ (31 tuổi) sinh sống tại căn hộ T1002, Tropical Tower (CT2C). "
+            "Quan tâm vệ sinh sảnh, an ninh khu vui chơi và thông báo BQL. Giao tiếp bằng Tiếng Việt."
+        ),
+        "initial_tasks": [],
+    },
+    {
+        "agent_id": 27,
+        "full_name": "Ông Nguyễn Văn Dũng (Chủ hộ T1806)",
+        "role_code": "RESIDENT",
+        "role_title": "Cư dân Chủ hộ T1806 — Tropical Tower",
+        "department": "Cư dân Tropical Tower",
+        "group_type": "RESIDENT",
+        "software_access_enabled": False,
+        "is_pilot_member": False,
+        "home_zone": "TOWER_D",
+        "domain_knowledge_prompt": (
+            "[UNVERIFIED_EXPLORATORY] Cư dân trung niên (56 tuổi) sống tại căn hộ T1806, Tropical Tower (CT2C). "
+            "Điềm đạm, hay đi dạo sân chơi buổi sáng rồi về nhà; liên hệ Lễ tân (agent_id=3) khi có sự vụ."
+        ),
+        "initial_tasks": [],
+    },
+    {
+        "agent_id": 28,
+        "full_name": "Bà Lê Thị Mai (Chủ hộ HZ1-0703)",
+        "role_code": "RESIDENT",
+        "role_title": "Cư dân Chủ hộ HZ1-0703 — Horizon 1",
+        "department": "Cư dân Horizon 1",
+        "group_type": "RESIDENT",
+        "software_access_enabled": False,
+        "is_pilot_member": False,
+        "home_zone": "TOWER_E",
+        "domain_knowledge_prompt": (
+            "[UNVERIFIED_EXPLORATORY] Cư dân cao tuổi (61 tuổi) sống tại căn hộ HZ1-0703, Tòa Horizon 1. "
+            "Buổi sáng thường ở căn hộ chăm cây và sinh hoạt gia đình; giao tiếp lịch sự bằng Tiếng Việt."
+        ),
+        "initial_tasks": [],
+    },
+    {
+        "agent_id": 29,
+        "full_name": "Anh Đỗ Thành Long (Chủ hộ HZ1-1204)",
+        "role_code": "RESIDENT",
+        "role_title": "Cư dân Chủ hộ HZ1-1204 — Horizon 1",
+        "department": "Cư dân Horizon 1",
+        "group_type": "RESIDENT",
+        "software_access_enabled": False,
+        "is_pilot_member": False,
+        "home_zone": "TOWER_E",
+        "domain_knowledge_prompt": (
+            "[UNVERIFIED_EXPLORATORY] Quản lý kinh doanh (38 tuổi) sống tại căn hộ HZ1-1204, Tòa Horizon 1. "
+            "Chú trọng bãi đỗ xe, an toàn PCCC và chất lượng dịch vụ tòa nhà."
+        ),
+        "initial_tasks": [],
+    },
+]
+
+
+def backfill_mulberrylane_expanded_residents(session: Session, project: UrbanSimProject) -> int:
+    """Idempotently backfill expanded residents (agent_id 23..29, UNVERIFIED_EXPLORATORY) without touching IDs 1..22 (FND-R3-07)."""
+    existing_ids = {
+        int(aid)
+        for aid in session.exec(
+            select(UrbanSimPersona.agent_id).where(UrbanSimPersona.project_id == project.id)
+        ).all()
+    }
+    added = 0
+    for item in MULBERRYLANE_EXPANDED_RESIDENTS:
+        aid = int(item["agent_id"])  # type: ignore[arg-type]
+        if aid in existing_ids:
+            continue
+        session.add(
+            UrbanSimPersona(
+                project_id=project.id,
+                agent_id=aid,
+                full_name=str(item["full_name"]),
+                role_code=str(item["role_code"]),
+                role_title=str(item["role_title"]),
+                department=str(item["department"]),
+                group_type=str(item["group_type"]),
+                activation_mode="always_active",
+                software_access_enabled=bool(item["software_access_enabled"]),
+                is_pilot_member=bool(item["is_pilot_member"]),
+                is_active=True,
+                home_zone=str(item["home_zone"]),
+                avatar_icon=resolve_default_persona_icon(
+                    str(item["role_code"]),
+                    str(item["group_type"]),
+                    str(item["full_name"]),
+                ),
+                domain_knowledge_prompt=str(item["domain_knowledge_prompt"]),
+                initial_tasks_json=json.dumps(item["initial_tasks"], ensure_ascii=False),
+                profile_traits_json=json.dumps({"calibration_label": "UNVERIFIED_EXPLORATORY"}, ensure_ascii=False),
+                portal_url=None,
+                login_username=None,
+                login_password_enc=None,
+            )
+        )
+        added += 1
+    return added
+
+
 ACCOUNTING_PERSONA_TEMPLATE = next(
     item for item in MULBERRYLANE_PERSONAS if item["role_code"] == "BQL_ACCOUNTANT"
 )
@@ -813,6 +974,8 @@ def ensure_mulberrylane_seed(workspace_root: Path | None = None) -> UrbanSimProj
             )
 
             changed = backfill_mulberrylane_digital_map(session, existing)
+            if backfill_mulberrylane_expanded_residents(session, existing) > 0:
+                changed = True
             if backfill_mulberrylane_identity_specs(session, existing.id) > 0:
                 changed = True
             if changed:
@@ -924,6 +1087,7 @@ def ensure_mulberrylane_seed(workspace_root: Path | None = None) -> UrbanSimProj
             backfill_mulberrylane_identity_specs,
         )
 
+        backfill_mulberrylane_expanded_residents(session, project)
         backfill_mulberrylane_identity_specs(session, project.id)
         from agentsociety2.backend.services.urban_sim.domain_packs import (
             apply_domain_pack_to_project,
@@ -934,6 +1098,13 @@ def ensure_mulberrylane_seed(workspace_root: Path | None = None) -> UrbanSimProj
         apply_domain_pack_to_project(
             session, project, "urban_residential_ops_v1", replace_existing=False
         )
+        from agentsociety2.backend.services.urban_sim.world_events import (
+            backfill_default_event_standby_rosters,
+            ensure_default_event_templates,
+        )
+
+        ensure_default_event_templates(session, project.id)
+        backfill_default_event_standby_rosters(session, project.id, sync_initial_standby=True)
         session.commit()
         session.refresh(project)
         return project

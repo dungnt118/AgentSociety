@@ -1602,6 +1602,73 @@ Minimal config example:
             return txt or None
         return None
 
+    def _read_sensory_hazard_observation(self) -> str | None:
+        """Read per-agent multi-modal sensory hazard cues from ``state/world_hazards.json`` (user-side only, preserves INV-H02 & INV-P02)."""
+        if self._workspace_root is None:
+            return None
+        try:
+            run_dir = self._workspace_root.parent.parent
+            # Rev-3: Dynamic user-turn dispatch brief for mobilized standby responders (preserves INV-H02 & INV-P02)
+            standby_block = ""
+            sb_path = run_dir / "state" / "standby_activations.json"
+            if sb_path.is_file():
+                try:
+                    sb_data = json.loads(sb_path.read_text(encoding="utf-8"))
+                    my_sb = (sb_data.get("agents") or {}).get(str(self.id)) if isinstance(sb_data, dict) else None
+                    if isinstance(my_sb, dict) and str(my_sb.get("status") or "").upper() in {"DISPATCHED", "ON_SCENE"}:
+                        brief = str(my_sb.get("dispatch_brief") or "").strip()
+                        tz = str(my_sb.get("target_zone") or "")
+                        cat = str(my_sb.get("category") or "fire_rescue")
+                        act_hint = "medical_triage" if cat == "medical" else ("rescue_assist" if cat == "structural_rescue" else ("perimeter_control" if cat == "security_response" else "suppress_fire"))
+                        standby_block = (
+                            f"<emergency_dispatch>\n"
+                            f"{brief or f'Lệnh xuất kích tới {tz}'}\n"
+                            f"Trạng thái đơn vị: {my_sb.get('status')} | Vùng mục tiêu: {tz} | Phương tiện: {my_sb.get('vehicle_code') or 'Chuyên dụng'}.\n"
+                            f"Hãy tiếp cận {tz} và gọi ngay công cụ deploy_emergency_response(action_type='{act_hint}', target_zone='{tz}') để tác nghiệp cứu hộ thực tế.\n"
+                            f"</emergency_dispatch>"
+                        )
+                except (OSError, ValueError):
+                    pass
+
+            haz_path = run_dir / "state" / "world_hazards.json"
+            if not haz_path.is_file():
+                return standby_block or None
+            hdata = json.loads(haz_path.read_text(encoding="utf-8"))
+            if not isinstance(hdata, dict):
+                return standby_block or None
+            exposures = hdata.get("agent_sensory_exposures")
+            if not isinstance(exposures, dict):
+                return standby_block or None
+            my_exps = exposures.get(str(self.id))
+            if not isinstance(my_exps, list) or not my_exps:
+                return standby_block or None
+            ch_vi = {
+                "sight": "nhìn thấy trực tiếp",
+                "hearing": "nghe thấy tiếng động/nổ/còi báo",
+                "smell": "ngửi thấy mùi khói/khét",
+                "digital": "nhận thông báo loa/app khẩn cấp",
+                "official_warning": "nhận cảnh báo chính thức từ BQL",
+                "direct": "chịu tác động trực tiếp",
+            }
+            lines: list[str] = ["[CẢM NHẬN SỰ CỐ KHẨN CẤP HIỆN TRƯỜNG]:"]
+            for exp in my_exps[:3]:
+                if not isinstance(exp, dict):
+                    continue
+                ch = ch_vi.get(str(exp.get("channel") or "sight"), str(exp.get("channel") or "cảm nhận"))
+                zones_s = ", ".join(exp.get("target_zones") or []) or "khu vực lân cận"
+                dist_s = exp.get("distance_pct", 0)
+                cue_s = str(exp.get("sensory_cue") or "").strip()
+                t_s = str(exp.get("applied_sim_time") or "")
+                lines.append(
+                    f"- Bạn vừa {ch} sự cố '{exp.get('event_name')}' tại {zones_s} (cách ~{dist_s}%, mốc {t_s[:16]}): {cue_s}"
+                )
+            sens_text = "\n".join(lines) if len(lines) > 1 else ""
+            if standby_block and sens_text:
+                return f"{standby_block}\n{sens_text}"
+            return standby_block or sens_text or None
+        except Exception:
+            return None
+
     def _evaluate_and_record_soft_disruption(self, t: datetime) -> str | None:
         ws_root = getattr(self, "_workspace_root", None)
         if ws_root is None:
@@ -1912,6 +1979,17 @@ Minimal config example:
                         "action": "human_state_snapshot",
                         "ok": True,
                         "observation": hs_obs_text,
+                    }
+                )
+
+            sensory_obs_text = self._read_sensory_hazard_observation()
+            if sensory_obs_text:
+                initial_obs.append(
+                    {
+                        "turn": 0,
+                        "action": "sensory_event_alert",
+                        "ok": True,
+                        "observation": sensory_obs_text,
                     }
                 )
 

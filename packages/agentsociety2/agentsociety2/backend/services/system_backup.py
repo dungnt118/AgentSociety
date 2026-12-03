@@ -35,7 +35,9 @@ from agentsociety2.backend.path_security import (
     require_safe_segment,
     require_safe_skill_name,
     resolve_under_root,
+    resolve_urban_sim_3d_model,
     resolve_urban_sim_map_image,
+    resolve_urban_sim_stamp_image,
 )
 from agentsociety2.backend.services.platform_resources import (
     PlatformAgentConfig,
@@ -56,17 +58,28 @@ from agentsociety2.backend.services.urban_sim.connectors import (
     build_atlas_connector_dict_from_legacy,
 )
 from agentsociety2.backend.services.urban_sim.db import (
+    UrbanSimAssetDefinition,
     UrbanSimAtlasConfig,
+    UrbanSimBlueprintSnapshot,
     UrbanSimCheckpoint,
     UrbanSimConnector,
+    UrbanSimDomainPack,
     UrbanSimEventSchedule,
     UrbanSimEventTemplate,
+    UrbanSimExperimentBatch,
+    UrbanSimLabMemoryRecord,
     UrbanSimPersona,
+    UrbanSimPlacedAsset,
     UrbanSimProject,
+    UrbanSimResearchDashboard,
     UrbanSimRun,
+    UrbanSimVehicleFleet,
     UrbanSimZone,
     get_engine,
     init_urban_sim_db,
+)
+from agentsociety2.backend.services.urban_sim.landmark_stamps import (
+    parse_stamp_angle_map,
 )
 from agentsociety2.backend.services.urban_sim.map_generator import parse_image_dimensions
 from agentsociety2.backend.services.urban_sim.seed_mulberrylane import (
@@ -81,8 +94,8 @@ BACKUP_SCHEMA_VERSION = "1.0"
 PBKDF2_ITERATIONS = 390_000
 MIN_PASSPHRASE_LENGTH = 8
 
-MAX_BACKUP_ZIP_BYTES = 100 * 1024 * 1024  # 100 MB
-MAX_BACKUP_UNCOMPRESSED_BYTES = 256 * 1024 * 1024  # 256 MB
+MAX_BACKUP_ZIP_BYTES = 200 * 1024 * 1024  # 200 MB (accommodates 3D .glb zone models)
+MAX_BACKUP_UNCOMPRESSED_BYTES = 512 * 1024 * 1024  # 512 MB
 MAX_BACKUP_ENTRIES = 4000
 MAX_PLATFORM_MAP_FILE_BYTES = 5 * 1024 * 1024  # Skip >5MB .pb files by default
 
@@ -96,6 +109,8 @@ _URBAN_SIM_SCOPES = {
     "urban_sim_atlas_configs",
     "urban_sim_connectors",
     "urban_sim_world_events",
+    "urban_sim_physical_assets",
+    "urban_sim_research_and_blueprints",
 }
 
 BACKUP_SCOPE_CATALOG: list[dict[str, Any]] = [
@@ -173,6 +188,28 @@ BACKUP_SCOPE_CATALOG: list[dict[str, Any]] = [
         "label_en": "World Event Templates & Schedules",
         "label_zh": "世界事件模板与调度",
         "description_vi": "Danh mục mẫu sự kiện đa pha (thiên tai/sự cố) và lịch kích hoạt theo thời gian/Poisson.",
+        "includes_secrets_possible": False,
+        "depends_on": ["urban_sim_projects"],
+    },
+    {
+        "key": "urban_sim_physical_assets",
+        "group": "urban_sim",
+        "group_label_vi": "Mô phỏng Khu đô thị (UrbanSim)",
+        "label_vi": "Gói Miền, Tài sản Vật lý & Đội xe (Physical Assets)",
+        "label_en": "Domain Packs, Physical Assets & Vehicle Fleet",
+        "label_zh": "领域包、物理资产与车队",
+        "description_vi": "Gói miền ngành (Domain Packs), định nghĩa tài sản, tài sản bố trí trên bản đồ và đội xe vận hành.",
+        "includes_secrets_possible": False,
+        "depends_on": ["urban_sim_projects"],
+    },
+    {
+        "key": "urban_sim_research_and_blueprints",
+        "group": "urban_sim",
+        "group_label_vi": "Mô phỏng Khu đô thị (UrbanSim)",
+        "label_vi": "Dashboard Nghiên cứu, Bộ nhớ Lab & Blueprint Snapshots",
+        "label_en": "Research Dashboards, Lab Memory & Blueprint Snapshots",
+        "label_zh": "研究看板、实验室记忆与蓝图快照",
+        "description_vi": "Cấu hình bộ câu hỏi/Dashboard nghiên cứu hậu mô phỏng, bộ nhớ phòng Lab và lịch sử bản chụp Blueprint.",
         "includes_secrets_possible": False,
         "depends_on": ["urban_sim_projects"],
     },
@@ -428,6 +465,13 @@ def get_backup_inventory(workspace_root: Path) -> dict[str, Any]:
         conn_rows = session.exec(select(UrbanSimConnector)).all()
         evt_tpl_rows = session.exec(select(UrbanSimEventTemplate)).all()
         evt_sch_rows = session.exec(select(UrbanSimEventSchedule)).all()
+        domain_pack_rows = session.exec(select(UrbanSimDomainPack)).all()
+        asset_def_rows = session.exec(select(UrbanSimAssetDefinition)).all()
+        placed_asset_rows = session.exec(select(UrbanSimPlacedAsset)).all()
+        vehicle_fleet_rows = session.exec(select(UrbanSimVehicleFleet)).all()
+        research_dash_rows = session.exec(select(UrbanSimResearchDashboard)).all()
+        lab_mem_rows = session.exec(select(UrbanSimLabMemoryRecord)).all()
+        bp_snap_rows = session.exec(select(UrbanSimBlueprintSnapshot)).all()
         map_rows = session.exec(select(PlatformMapConfig)).all()
         tpl_rows = session.exec(select(PlatformAgentTemplate)).all()
         profile_rows = session.exec(select(PlatformAgentProfile)).all()
@@ -480,6 +524,8 @@ def get_backup_inventory(workspace_root: Path) -> dict[str, Any]:
     custom_skills = _list_custom_skill_dirs(workspace_root)
     prefill_file = resolve_under_root(workspace_root, ".agentsociety", "prefill_params.json")
     zone_map_files = sum(1 for p in projects_summary if p["has_zone_map_image"])
+    zone_stamp_files = sum(1 for z in zone_rows if (getattr(z, "stamp_image_rel", None) or "").strip())
+    zone_3d_files = sum(1 for z in zone_rows if (getattr(z, "model_3d_glb_rel", None) or "").strip())
 
     counts: dict[str, int] = {
         "llm_configs": len(llm_rows),
@@ -489,6 +535,15 @@ def get_backup_inventory(workspace_root: Path) -> dict[str, Any]:
         "urban_sim_atlas_configs": len(atlas_rows),
         "urban_sim_connectors": len(conn_rows),
         "urban_sim_world_events": len(evt_tpl_rows) + len(evt_sch_rows),
+        "urban_sim_physical_assets": (
+            len(domain_pack_rows)
+            + len(asset_def_rows)
+            + len(placed_asset_rows)
+            + len(vehicle_fleet_rows)
+        ),
+        "urban_sim_research_and_blueprints": (
+            len(research_dash_rows) + len(lab_mem_rows) + len(bp_snap_rows)
+        ),
         "platform_maps": len(map_rows),
         "platform_agent_templates": len(tpl_rows),
         "platform_agent_profiles": len(profile_rows),
@@ -511,6 +566,8 @@ def get_backup_inventory(workspace_root: Path) -> dict[str, Any]:
             item["extra"] = {
                 "map_images_count": zone_map_files,
                 "checkpoints_count": len(checkpoint_rows),
+                "stamp_images_count": zone_stamp_files,
+                "models_3d_count": zone_3d_files,
             }
         elif key == "urban_sim_personas":
             item["extra"] = {"secrets_count": persona_secrets}
@@ -520,6 +577,19 @@ def get_backup_inventory(workspace_root: Path) -> dict[str, Any]:
             item["extra"] = {"secrets_count": conn_secrets}
         elif key == "urban_sim_world_events":
             item["extra"] = {"templates": len(evt_tpl_rows), "schedules": len(evt_sch_rows)}
+        elif key == "urban_sim_physical_assets":
+            item["extra"] = {
+                "domain_packs": len(domain_pack_rows),
+                "asset_definitions": len(asset_def_rows),
+                "placed_assets": len(placed_asset_rows),
+                "vehicle_fleet": len(vehicle_fleet_rows),
+            }
+        elif key == "urban_sim_research_and_blueprints":
+            item["extra"] = {
+                "research_dashboards": len(research_dash_rows),
+                "lab_memory": len(lab_mem_rows),
+                "blueprint_snapshots": len(bp_snap_rows),
+            }
         elif key == "platform_workflows_surveys":
             item["extra"] = {"workflows": len(wf_rows), "surveys": len(survey_rows)}
         elif key == "workspace_skills_and_params":
@@ -679,13 +749,36 @@ def export_backup_zip(
                     "map_image_version": int(getattr(p, "map_image_version", 0) or 0),
                     "map_image_updated_at": getattr(p, "map_image_updated_at", None),
                     "llm_config_id": p.llm_config_id,
+                    "behavior_llm_config_id": getattr(p, "behavior_llm_config_id", None),
+                    "stamp_llm_config_id": getattr(p, "stamp_llm_config_id", None),
+                    "stamp_model_override": getattr(p, "stamp_model_override", None),
+                    "enable_dual_model_behavior": bool(
+                        getattr(p, "enable_dual_model_behavior", True)
+                    ),
+                    "behavioral_realism_mode": str(
+                        getattr(p, "behavioral_realism_mode", "authentic") or "authentic"
+                    ),
                     "enable_sociological_debrief": bool(
                         getattr(p, "enable_sociological_debrief", True)
+                    ),
+                    "enable_pre_shift_intention_survey": bool(
+                        getattr(p, "enable_pre_shift_intention_survey", True)
                     ),
                     "enable_competency_prepost_quiz": bool(
                         getattr(p, "enable_competency_prepost_quiz", False)
                     ),
                     "competency_rubric_json": getattr(p, "competency_rubric_json", None),
+                    "fractal_drainage_steps": int(
+                        getattr(p, "fractal_drainage_steps", 2)
+                        if getattr(p, "fractal_drainage_steps", None) is not None
+                        else 2
+                    ),
+                    "humanity_mechanics_json": getattr(p, "humanity_mechanics_json", None),
+                    "domain_pack_key": getattr(p, "domain_pack_key", None),
+                    "enable_physical_assets": bool(
+                        getattr(p, "enable_physical_assets", True)
+                    ),
+                    "blueprint_version": int(getattr(p, "blueprint_version", 1) or 1),
                     "created_at": p.created_at,
                     "updated_at": p.updated_at,
                 }
@@ -713,6 +806,32 @@ def export_backup_zip(
                     "center_y_pct": getattr(z, "center_y_pct", None),
                     "polygon_points_json": getattr(z, "polygon_points_json", None),
                     "fill_color": getattr(z, "fill_color", None),
+                    "stamp_image_rel": getattr(z, "stamp_image_rel", None),
+                    "stamp_scale": float(
+                        getattr(z, "stamp_scale", 1.0)
+                        if getattr(z, "stamp_scale", None) is not None
+                        else 1.0
+                    ),
+                    "stamp_anchor_x": float(
+                        getattr(z, "stamp_anchor_x", 0.5)
+                        if getattr(z, "stamp_anchor_x", None) is not None
+                        else 0.5
+                    ),
+                    "stamp_anchor_y": float(
+                        getattr(z, "stamp_anchor_y", 0.85)
+                        if getattr(z, "stamp_anchor_y", None) is not None
+                        else 0.85
+                    ),
+                    "stamp_source": getattr(z, "stamp_source", None),
+                    "stamp_prompt": getattr(z, "stamp_prompt", None),
+                    "stamp_model": getattr(z, "stamp_model", None),
+                    "stamp_version": int(getattr(z, "stamp_version", 0) or 0),
+                    "stamp_angle_images_json": getattr(z, "stamp_angle_images_json", None),
+                    "model_3d_spec_json": getattr(z, "model_3d_spec_json", None),
+                    "model_3d_glb_rel": getattr(z, "model_3d_glb_rel", None),
+                    "model_3d_source": getattr(z, "model_3d_source", None),
+                    "model_3d_model": getattr(z, "model_3d_model", None),
+                    "model_3d_version": int(getattr(z, "model_3d_version", 0) or 0),
                 }
                 for z in filtered_zones
             ]
@@ -749,6 +868,40 @@ def export_backup_zip(
                         map_image_refs[p.slug] = p.zone_map_image_rel
                 except HTTPException:
                     warnings.append(f"Bỏ qua ảnh bản đồ 2D không hợp lệ của dự án '{p.slug}': {fname}")
+            # Export associated Zone 2D Stamp images (primary + 90/180/270 angles) & 3D .glb models
+            for z in filtered_zones:
+                stamp_candidates: list[str] = []
+                primary_stamp = (getattr(z, "stamp_image_rel", None) or "").strip()
+                if primary_stamp:
+                    stamp_candidates.append(primary_stamp)
+                for ang_fname in parse_stamp_angle_map(
+                    getattr(z, "stamp_angle_images_json", None)
+                ).values():
+                    if ang_fname:
+                        stamp_candidates.append(ang_fname)
+                for raw_sf in stamp_candidates:
+                    sf_name = Path(raw_sf).name
+                    arc = f"files/urban_sim_stamps/{sf_name}"
+                    if arc in files_map:
+                        continue
+                    try:
+                        spath = resolve_urban_sim_stamp_image(workspace_root, sf_name)
+                        if spath.is_file():
+                            files_map[arc] = spath.read_bytes()
+                    except HTTPException:
+                        warnings.append(f"Bỏ qua tệp Stamp 2D không hợp lệ của Zone '{z.zone_key}': {sf_name}")
+
+                glb_rel = (getattr(z, "model_3d_glb_rel", None) or "").strip()
+                if glb_rel:
+                    gname = Path(glb_rel).name
+                    garc = f"files/urban_sim_3d_models/{gname}"
+                    if garc not in files_map:
+                        try:
+                            gpath = resolve_urban_sim_3d_model(workspace_root, gname)
+                            if gpath.is_file():
+                                files_map[garc] = gpath.read_bytes()
+                        except HTTPException:
+                            warnings.append(f"Bỏ qua tệp mô hình 3D .glb không hợp lệ của Zone '{z.zone_key}': {gname}")
             _put_json(
                 "data/urban_sim_zones.json",
                 {
@@ -807,6 +960,7 @@ def export_backup_zip(
                         "profile_traits_json": getattr(per, "profile_traits_json", None),
                         "persona_psych_json": getattr(per, "persona_psych_json", None),
                         "social_household_json": getattr(per, "social_household_json", None),
+                        "identity_spec_json": getattr(per, "identity_spec_json", None),
                         "has_secret": bool(enc),
                         "secret_ref_key": skey if enc else "",
                         "created_at": per.created_at,
@@ -962,6 +1116,191 @@ def export_backup_zip(
             ]
             _put_json("data/urban_sim_world_events.json", {"templates": tpl_recs, "schedules": sch_recs})
             counts["urban_sim_world_events"] = len(tpl_recs) + len(sch_recs)
+
+        # 5d. urban_sim_physical_assets
+        if "urban_sim_physical_assets" in selected_scopes:
+            dp_rows = session.exec(select(UrbanSimDomainPack)).all()
+            ad_rows = session.exec(select(UrbanSimAssetDefinition)).all()
+            pa_rows = [
+                r for r in session.exec(select(UrbanSimPlacedAsset)).all()
+                if r.project_id in target_proj_ids
+            ]
+            vf_rows = [
+                r for r in session.exec(select(UrbanSimVehicleFleet)).all()
+                if r.project_id in target_proj_ids
+            ]
+            dp_recs = [
+                {
+                    "id": r.id,
+                    "pack_key": r.pack_key,
+                    "name": r.name,
+                    "industry": r.industry,
+                    "version": r.version,
+                    "description": r.description,
+                    "is_builtin": bool(r.is_builtin),
+                    "manifest_json": r.manifest_json,
+                    "created_at": r.created_at,
+                    "updated_at": r.updated_at,
+                }
+                for r in dp_rows
+            ]
+            ad_recs = [
+                {
+                    "id": r.id,
+                    "pack_key": r.pack_key,
+                    "asset_key": r.asset_key,
+                    "name": r.name,
+                    "category": r.category,
+                    "icon_emoji": r.icon_emoji,
+                    "description": r.description,
+                    "portable": bool(r.portable),
+                    "required_roles_json": r.required_roles_json,
+                    "queue_capacity": int(r.queue_capacity),
+                    "service_duration_s": int(r.service_duration_s),
+                    "travel_mode": r.travel_mode,
+                    "speed_mps": r.speed_mps,
+                    "max_durability": float(r.max_durability),
+                    "properties_json": r.properties_json,
+                    "created_at": r.created_at,
+                }
+                for r in ad_rows
+            ]
+            pa_recs = [
+                {
+                    "id": r.id,
+                    "project_id": r.project_id,
+                    "project_slug": proj_slug_by_id.get(r.project_id, ""),
+                    "asset_code": r.asset_code,
+                    "asset_key": r.asset_key,
+                    "name": r.name,
+                    "category": r.category,
+                    "icon_emoji": r.icon_emoji,
+                    "zone_key": r.zone_key,
+                    "x_pct": float(r.x_pct),
+                    "y_pct": float(r.y_pct),
+                    "floor": int(r.floor),
+                    "status": r.status,
+                    "durability": float(r.durability),
+                    "queue_capacity": int(r.queue_capacity),
+                    "holder_agent_id": r.holder_agent_id,
+                    "properties_json": r.properties_json,
+                    "created_at": r.created_at,
+                    "updated_at": r.updated_at,
+                }
+                for r in pa_rows
+            ]
+            vf_recs = [
+                {
+                    "id": r.id,
+                    "project_id": r.project_id,
+                    "project_slug": proj_slug_by_id.get(r.project_id, ""),
+                    "vehicle_code": r.vehicle_code,
+                    "asset_key": r.asset_key,
+                    "name": r.name,
+                    "vehicle_type": r.vehicle_type,
+                    "icon_emoji": r.icon_emoji,
+                    "zone_key": r.zone_key,
+                    "x_pct": float(r.x_pct),
+                    "y_pct": float(r.y_pct),
+                    "floor": int(r.floor),
+                    "speed_mps": float(r.speed_mps),
+                    "capacity": int(r.capacity),
+                    "fuel_or_battery_pct": float(r.fuel_or_battery_pct),
+                    "status": r.status,
+                    "driver_agent_id": r.driver_agent_id,
+                    "properties_json": r.properties_json,
+                    "created_at": r.created_at,
+                    "updated_at": r.updated_at,
+                }
+                for r in vf_rows
+            ]
+            _put_json(
+                "data/urban_sim_physical_assets.json",
+                {
+                    "domain_packs": dp_recs,
+                    "asset_definitions": ad_recs,
+                    "placed_assets": pa_recs,
+                    "vehicle_fleet": vf_recs,
+                },
+            )
+            counts["urban_sim_physical_assets"] = (
+                len(dp_recs) + len(ad_recs) + len(pa_recs) + len(vf_recs)
+            )
+
+        # 5e. urban_sim_research_and_blueprints
+        if "urban_sim_research_and_blueprints" in selected_scopes:
+            rd_rows = [
+                r for r in session.exec(select(UrbanSimResearchDashboard)).all()
+                if r.project_id in target_proj_ids
+            ]
+            lm_rows = [
+                r for r in session.exec(select(UrbanSimLabMemoryRecord)).all()
+                if r.project_id in target_proj_ids
+            ]
+            bp_rows = [
+                r for r in session.exec(select(UrbanSimBlueprintSnapshot)).all()
+                if r.project_id in target_proj_ids
+            ]
+            rd_recs = [
+                {
+                    "id": r.id,
+                    "project_id": r.project_id,
+                    "project_slug": proj_slug_by_id.get(r.project_id, ""),
+                    "name": r.name,
+                    "description": r.description,
+                    "research_topic": r.research_topic,
+                    "enabled": bool(r.enabled),
+                    "auto_run_post_simulation": bool(r.auto_run_post_simulation),
+                    "tone_mode": r.tone_mode,
+                    "target_selector_json": r.target_selector_json,
+                    "activity_categories_json": r.activity_categories_json,
+                    "questions_json": r.questions_json,
+                    "sort_order": int(r.sort_order),
+                    "created_at": r.created_at,
+                    "updated_at": r.updated_at,
+                }
+                for r in rd_rows
+            ]
+            lm_recs = [
+                {
+                    "id": r.id,
+                    "project_id": r.project_id,
+                    "project_slug": proj_slug_by_id.get(r.project_id, ""),
+                    "source_type": r.source_type,
+                    "persona_agent_id": r.persona_agent_id,
+                    "role_code": r.role_code,
+                    "topic": r.topic,
+                    "content": r.content,
+                    "calibration_label": r.calibration_label,
+                    "pii_redactions_json": r.pii_redactions_json,
+                    "metadata_json": r.metadata_json,
+                    "created_at": r.created_at,
+                }
+                for r in lm_rows
+            ]
+            bp_recs = [
+                {
+                    "id": r.id,
+                    "project_id": r.project_id,
+                    "project_slug": proj_slug_by_id.get(r.project_id, ""),
+                    "blueprint_version": int(r.blueprint_version),
+                    "reason": r.reason,
+                    "snapshot_json": r.snapshot_json,
+                    "created_at": r.created_at,
+                }
+                for r in bp_rows
+            ]
+            _put_json(
+                "data/urban_sim_research_and_blueprints.json",
+                {
+                    "research_dashboards": rd_recs,
+                    "lab_memory": lm_recs,
+                    "blueprint_snapshots": bp_recs,
+                },
+            )
+            counts["urban_sim_research_and_blueprints"] = (
+                len(rd_recs) + len(lm_recs) + len(bp_recs)
+            )
 
         # 6. platform_maps
         if "platform_maps" in selected_scopes:
@@ -1341,6 +1680,7 @@ def preview_restore(
     restore_secrets: bool = True,
     passphrase: str = "",
     project_slugs: list[str] | None = None,
+    preserve_project_ids: bool = False,
 ) -> dict[str, Any]:
     """Compute a non-mutating Dry-Run diff preview before executing Restore."""
     pkg = parse_and_validate_backup_zip(zip_bytes)
@@ -1375,6 +1715,13 @@ def preview_restore(
         existing_conns = session.exec(select(UrbanSimConnector)).all()
         existing_ev_tpls = session.exec(select(UrbanSimEventTemplate)).all()
         existing_ev_schs = session.exec(select(UrbanSimEventSchedule)).all()
+        existing_domain_packs = session.exec(select(UrbanSimDomainPack)).all()
+        existing_asset_defs = session.exec(select(UrbanSimAssetDefinition)).all()
+        existing_placed_assets = session.exec(select(UrbanSimPlacedAsset)).all()
+        existing_vehicle_fleet = session.exec(select(UrbanSimVehicleFleet)).all()
+        existing_research_dashs = session.exec(select(UrbanSimResearchDashboard)).all()
+        existing_lab_memories = session.exec(select(UrbanSimLabMemoryRecord)).all()
+        existing_bp_snaps = session.exec(select(UrbanSimBlueprintSnapshot)).all()
         existing_maps = session.exec(select(PlatformMapConfig)).all()
         existing_tpls = session.exec(select(PlatformAgentTemplate)).all()
         existing_profiles = session.exec(select(PlatformAgentProfile)).all()
@@ -1394,11 +1741,32 @@ def preview_restore(
         if slug_filter is not None:
             incoming_projects = [p for p in incoming_projects if p.get("slug") in slug_filter]
 
+        runs_or_batch_proj_ids = {
+            r.project_id for r in session.exec(select(UrbanSimRun)).all()
+        } | {
+            b.project_id for b in session.exec(select(UrbanSimExperimentBatch)).all()
+        }
+
         target_proj_id_by_slug: dict[str, str] = {p.slug: p.id for p in existing_projs}
         for ip in incoming_projects:
             slug = str(ip.get("slug") or "")
-            if slug and slug not in target_proj_id_by_slug:
-                target_proj_id_by_slug[slug] = str(ip.get("id") or "")
+            src_id = str(ip.get("id") or "").strip()
+            if not slug:
+                continue
+            if slug not in target_proj_id_by_slug:
+                target_proj_id_by_slug[slug] = src_id
+            elif preserve_project_ids and src_id and target_proj_id_by_slug[slug] != src_id:
+                existing_p = proj_by_slug[slug]
+                if existing_p.id in runs_or_batch_proj_ids:
+                    warnings.append(
+                        f"Không thể giữ nguyên Project ID gốc '{src_id}' cho dự án '{slug}' vì dự án đích '{existing_p.id}' đã có lịch sử Run/Batch."
+                    )
+                elif src_id in proj_by_id:
+                    warnings.append(
+                        f"Không thể giữ nguyên Project ID gốc '{src_id}' cho dự án '{slug}' vì mã ID này đã thuộc về một dự án khác trên đích."
+                    )
+                else:
+                    target_proj_id_by_slug[slug] = src_id
 
         def _make_diff(scope_key: str, create_items: list[str], update_items: list[str], delete_items: list[str], unchanged_count: int = 0) -> dict[str, Any]:
             meta = next(m for m in BACKUP_SCOPE_CATALOG if m["key"] == scope_key)
@@ -1585,6 +1953,104 @@ def preview_restore(
                     f"[Lịch] {s.project_id}:{s.name}" for s in existing_ev_schs
                 ]
             scope_diffs.append(_make_diff("urban_sim_world_events", creates, updates, deletes))
+
+        if "urban_sim_physical_assets" in effective_scopes:
+            inc_pa_pkg = _read_pkg_json(pkg, "data/urban_sim_physical_assets.json", {})
+            inc_dps = inc_pa_pkg.get("domain_packs", []) if isinstance(inc_pa_pkg, dict) else []
+            inc_ads = inc_pa_pkg.get("asset_definitions", []) if isinstance(inc_pa_pkg, dict) else []
+            inc_pas = inc_pa_pkg.get("placed_assets", []) if isinstance(inc_pa_pkg, dict) else []
+            inc_vfs = inc_pa_pkg.get("vehicle_fleet", []) if isinstance(inc_pa_pkg, dict) else []
+            if slug_filter is not None:
+                inc_pas = [x for x in inc_pas if x.get("project_slug") in slug_filter]
+                inc_vfs = [x for x in inc_vfs if x.get("project_slug") in slug_filter]
+            ex_dp_keys = {d.pack_key for d in existing_domain_packs}
+            ex_ad_keys = {(a.pack_key, a.asset_key) for a in existing_asset_defs}
+            ex_pa_keys = {(p.project_id, p.asset_code) for p in existing_placed_assets}
+            ex_vf_keys = {(v.project_id, v.vehicle_code) for v in existing_vehicle_fleet}
+            creates, updates, deletes = [], [], []
+            for d in inc_dps:
+                pk = str(d.get("pack_key") or "")
+                if mode == "MERGE_UPSERT" and pk in ex_dp_keys:
+                    updates.append(f"[Pack] {pk}")
+                else:
+                    creates.append(f"[Pack] {pk}")
+            for a in inc_ads:
+                ak = (str(a.get("pack_key") or ""), str(a.get("asset_key") or ""))
+                if mode == "MERGE_UPSERT" and ak in ex_ad_keys:
+                    updates.append(f"[Def] {ak[0]}:{ak[1]}")
+                else:
+                    creates.append(f"[Def] {ak[0]}:{ak[1]}")
+            for pa in inc_pas:
+                pslug = str(pa.get("project_slug") or "")
+                tpid = target_proj_id_by_slug.get(pslug) or str(pa.get("project_id") or "")
+                ac = str(pa.get("asset_code") or "")
+                if mode == "MERGE_UPSERT" and (tpid, ac) in ex_pa_keys:
+                    updates.append(f"[Asset] {pslug}:{ac}")
+                else:
+                    creates.append(f"[Asset] {pslug}:{ac}")
+            for vf in inc_vfs:
+                pslug = str(vf.get("project_slug") or "")
+                tpid = target_proj_id_by_slug.get(pslug) or str(vf.get("project_id") or "")
+                vc = str(vf.get("vehicle_code") or "")
+                if mode == "MERGE_UPSERT" and (tpid, vc) in ex_vf_keys:
+                    updates.append(f"[Vehicle] {pslug}:{vc}")
+                else:
+                    creates.append(f"[Vehicle] {pslug}:{vc}")
+            if mode == "REPLACE_SCOPE":
+                deletes = (
+                    [f"[Pack] {d.pack_key}" for d in existing_domain_packs]
+                    + [f"[Def] {a.pack_key}:{a.asset_key}" for a in existing_asset_defs]
+                    + [f"[Asset] {p.project_id}:{p.asset_code}" for p in existing_placed_assets]
+                    + [f"[Vehicle] {v.project_id}:{v.vehicle_code}" for v in existing_vehicle_fleet]
+                )
+            scope_diffs.append(_make_diff("urban_sim_physical_assets", creates, updates, deletes))
+
+        if "urban_sim_research_and_blueprints" in effective_scopes:
+            inc_rb_pkg = _read_pkg_json(pkg, "data/urban_sim_research_and_blueprints.json", {})
+            inc_rds = inc_rb_pkg.get("research_dashboards", []) if isinstance(inc_rb_pkg, dict) else []
+            inc_lms = inc_rb_pkg.get("lab_memory", []) if isinstance(inc_rb_pkg, dict) else []
+            inc_bps = inc_rb_pkg.get("blueprint_snapshots", []) if isinstance(inc_rb_pkg, dict) else []
+            if slug_filter is not None:
+                inc_rds = [x for x in inc_rds if x.get("project_slug") in slug_filter]
+                inc_lms = [x for x in inc_lms if x.get("project_slug") in slug_filter]
+                inc_bps = [x for x in inc_bps if x.get("project_slug") in slug_filter]
+            ex_rd_ids = {(r.project_id, r.id) for r in existing_research_dashs}
+            ex_rd_names = {(r.project_id, r.name) for r in existing_research_dashs}
+            ex_lm_ids = {(m.project_id, m.id) for m in existing_lab_memories}
+            ex_bp_ids = {(b.project_id, b.id) for b in existing_bp_snaps}
+            creates, updates, deletes = [], [], []
+            for rd in inc_rds:
+                pslug = str(rd.get("project_slug") or "")
+                tpid = target_proj_id_by_slug.get(pslug) or str(rd.get("project_id") or "")
+                rid = str(rd.get("id") or "")
+                rname = str(rd.get("name") or "")
+                if mode == "MERGE_UPSERT" and ((tpid, rid) in ex_rd_ids or (tpid, rname) in ex_rd_names):
+                    updates.append(f"[Dashboard] {pslug}:{rname}")
+                else:
+                    creates.append(f"[Dashboard] {pslug}:{rname}")
+            for lm in inc_lms:
+                pslug = str(lm.get("project_slug") or "")
+                tpid = target_proj_id_by_slug.get(pslug) or str(lm.get("project_id") or "")
+                lid = str(lm.get("id") or "")
+                if mode == "MERGE_UPSERT" and (tpid, lid) in ex_lm_ids:
+                    updates.append(f"[LabMem] {pslug}:{lm.get('topic')}")
+                else:
+                    creates.append(f"[LabMem] {pslug}:{lm.get('topic')}")
+            for bp in inc_bps:
+                pslug = str(bp.get("project_slug") or "")
+                tpid = target_proj_id_by_slug.get(pslug) or str(bp.get("project_id") or "")
+                bid = str(bp.get("id") or "")
+                if mode == "MERGE_UPSERT" and (tpid, bid) in ex_bp_ids:
+                    updates.append(f"[Blueprint v{bp.get('blueprint_version')}] {pslug}")
+                else:
+                    creates.append(f"[Blueprint v{bp.get('blueprint_version')}] {pslug}")
+            if mode == "REPLACE_SCOPE":
+                deletes = (
+                    [f"[Dashboard] {r.project_id}:{r.name}" for r in existing_research_dashs]
+                    + [f"[LabMem] {m.project_id}:{m.topic}" for m in existing_lab_memories]
+                    + [f"[Blueprint v{b.blueprint_version}] {b.project_id}" for b in existing_bp_snaps]
+                )
+            scope_diffs.append(_make_diff("urban_sim_research_and_blueprints", creates, updates, deletes))
 
         if "platform_maps" in effective_scopes:
             inc_maps = _read_pkg_json(pkg, "data/platform_maps.json", [])
@@ -1827,6 +2293,27 @@ def delete_backup_snapshot(workspace_root: Path, snapshot_id: str) -> dict[str, 
     return {"deleted": snapshot_id}
 
 
+def _delete_project_children(session: Session, project_id: str) -> None:
+    """Remove all project-scoped configuration child rows in reverse FK order before deleting UrbanSimProject."""
+    for model_cls in (
+        UrbanSimBlueprintSnapshot,
+        UrbanSimLabMemoryRecord,
+        UrbanSimResearchDashboard,
+        UrbanSimVehicleFleet,
+        UrbanSimPlacedAsset,
+        UrbanSimEventSchedule,
+        UrbanSimEventTemplate,
+        UrbanSimCheckpoint,
+        UrbanSimAtlasConfig,
+        UrbanSimConnector,
+        UrbanSimPersona,
+        UrbanSimZone,
+    ):
+        for child in session.exec(select(model_cls).where(model_cls.project_id == project_id)).all():
+            session.delete(child)
+    session.flush()
+
+
 def execute_restore(
     workspace_root: Path,
     *,
@@ -1839,6 +2326,7 @@ def execute_restore(
     create_pre_restore_snapshot: bool = True,
     use_raw_local_secrets: bool = False,
     trigger_label: str = "RESTORE",
+    preserve_project_ids: bool = False,
 ) -> dict[str, Any]:
     """Atomically apply selected scopes from a backup package onto the target environment."""
     pkg = parse_and_validate_backup_zip(zip_bytes)
@@ -1887,6 +2375,29 @@ def execute_restore(
         try:
             # --- REPLACE_SCOPE deletions in reverse FK order ---
             if mode == "REPLACE_SCOPE":
+                if "urban_sim_research_and_blueprints" in effective_scopes:
+                    for row in session.exec(select(UrbanSimBlueprintSnapshot)).all():
+                        session.delete(row)
+                        applied_counts["urban_sim_research_and_blueprints"]["deleted"] += 1
+                    for row in session.exec(select(UrbanSimLabMemoryRecord)).all():
+                        session.delete(row)
+                        applied_counts["urban_sim_research_and_blueprints"]["deleted"] += 1
+                    for row in session.exec(select(UrbanSimResearchDashboard)).all():
+                        session.delete(row)
+                        applied_counts["urban_sim_research_and_blueprints"]["deleted"] += 1
+                if "urban_sim_physical_assets" in effective_scopes:
+                    for row in session.exec(select(UrbanSimVehicleFleet)).all():
+                        session.delete(row)
+                        applied_counts["urban_sim_physical_assets"]["deleted"] += 1
+                    for row in session.exec(select(UrbanSimPlacedAsset)).all():
+                        session.delete(row)
+                        applied_counts["urban_sim_physical_assets"]["deleted"] += 1
+                    for row in session.exec(select(UrbanSimAssetDefinition)).all():
+                        session.delete(row)
+                        applied_counts["urban_sim_physical_assets"]["deleted"] += 1
+                    for row in session.exec(select(UrbanSimDomainPack)).all():
+                        session.delete(row)
+                        applied_counts["urban_sim_physical_assets"]["deleted"] += 1
                 if "urban_sim_world_events" in effective_scopes:
                     for row in session.exec(select(UrbanSimEventSchedule)).all():
                         session.delete(row)
@@ -1914,41 +2425,31 @@ def execute_restore(
                         session.delete(row)
                         applied_counts["urban_sim_zones"]["deleted"] += 1
                 if "urban_sim_projects" in effective_scopes:
-                    runs_proj_ids = {r.project_id for r in session.exec(select(UrbanSimRun)).all()}
+                    runs_proj_ids = {r.project_id for r in session.exec(select(UrbanSimRun)).all()} | {
+                        b.project_id for b in session.exec(select(UrbanSimExperimentBatch)).all()
+                    }
                     for row in session.exec(select(UrbanSimProject)).all():
                         if row.id in runs_proj_ids:
                             warnings.append(
                                 f"Giữ lại bản ghi dự án '{row.name}' ({row.slug}) do đang có lịch sử Run; sẽ cập nhật cấu hình tại chỗ."
                             )
                         else:
-                            # Remove child rows in reverse FK order BEFORE deleting UrbanSimProject
-                            for c_cp in session.exec(
-                                select(UrbanSimCheckpoint).where(UrbanSimCheckpoint.project_id == row.id)
-                            ).all():
-                                session.delete(c_cp)
-                            for c_atlas in session.exec(
-                                select(UrbanSimAtlasConfig).where(UrbanSimAtlasConfig.project_id == row.id)
-                            ).all():
-                                session.delete(c_atlas)
-                            for c_conn in session.exec(
-                                select(UrbanSimConnector).where(UrbanSimConnector.project_id == row.id)
-                            ).all():
-                                session.delete(c_conn)
-                            for c_per in session.exec(
-                                select(UrbanSimPersona).where(UrbanSimPersona.project_id == row.id)
-                            ).all():
-                                session.delete(c_per)
-                            for c_zone in session.exec(
-                                select(UrbanSimZone).where(UrbanSimZone.project_id == row.id)
-                            ).all():
-                                session.delete(c_zone)
-                            session.flush()
+                            _delete_project_children(session, row.id)
                             session.delete(row)
                             applied_counts["urban_sim_projects"]["deleted"] += 1
                 if "llm_configs" in effective_scopes:
                     for proj in session.exec(select(UrbanSimProject)).all():
+                        changed_proj = False
                         if proj.llm_config_id is not None:
                             proj.llm_config_id = None
+                            changed_proj = True
+                        if getattr(proj, "behavior_llm_config_id", None) is not None:
+                            proj.behavior_llm_config_id = None
+                            changed_proj = True
+                        if getattr(proj, "stamp_llm_config_id", None) is not None:
+                            proj.stamp_llm_config_id = None
+                            changed_proj = True
+                        if changed_proj:
                             session.add(proj)
                     for row in session.exec(select(PlatformLLMConfig)).all():
                         session.delete(row)
@@ -2073,10 +2574,70 @@ def execute_restore(
                     if existing is None and src_id:
                         existing = session.get(UrbanSimProject, src_id)
 
-                    src_llm_id = ip.get("llm_config_id")
-                    mapped_llm_id = llm_id_map.get(str(src_llm_id)) if src_llm_id else None
-                    if mapped_llm_id is None and existing is not None:
-                        mapped_llm_id = existing.llm_config_id
+                    if (
+                        preserve_project_ids
+                        and existing is not None
+                        and src_id
+                        and existing.id != src_id
+                        and session.get(UrbanSimProject, src_id) is None
+                    ):
+                        has_runs = (
+                            session.exec(
+                                select(UrbanSimRun).where(UrbanSimRun.project_id == existing.id)
+                            ).first()
+                            is not None
+                        )
+                        has_batches = (
+                            session.exec(
+                                select(UrbanSimExperimentBatch).where(
+                                    UrbanSimExperimentBatch.project_id == existing.id
+                                )
+                            ).first()
+                            is not None
+                        )
+                        if not has_runs and not has_batches:
+                            old_id = existing.id
+                            _delete_project_children(session, old_id)
+                            session.delete(existing)
+                            session.flush()
+                            proj_slug_to_id.pop(slug, None)
+                            proj_id_map.pop(old_id, None)
+                            existing = None
+                        else:
+                            warnings.append(
+                                f"Không thể giữ nguyên Project ID gốc '{src_id}' cho dự án '{slug}' vì dự án đích ('{existing.id}') đã có lịch sử Run/Batch."
+                            )
+
+                    def _remap_llm_ref(raw_val: Any, fallback_val: str | None) -> str | None:
+                        if not raw_val:
+                            return None
+                        mapped = llm_id_map.get(str(raw_val))
+                        if mapped is not None:
+                            return mapped
+                        if session.get(PlatformLLMConfig, str(raw_val)) is not None:
+                            return str(raw_val)
+                        return fallback_val
+
+                    mapped_llm_id = _remap_llm_ref(
+                        ip.get("llm_config_id"),
+                        existing.llm_config_id if existing is not None else None,
+                    )
+                    mapped_behavior_llm_id = (
+                        _remap_llm_ref(
+                            ip.get("behavior_llm_config_id"),
+                            getattr(existing, "behavior_llm_config_id", None) if existing is not None else None,
+                        )
+                        if "behavior_llm_config_id" in ip
+                        else (getattr(existing, "behavior_llm_config_id", None) if existing is not None else None)
+                    )
+                    mapped_stamp_llm_id = (
+                        _remap_llm_ref(
+                            ip.get("stamp_llm_config_id"),
+                            getattr(existing, "stamp_llm_config_id", None) if existing is not None else None,
+                        )
+                        if "stamp_llm_config_id" in ip
+                        else (getattr(existing, "stamp_llm_config_id", None) if existing is not None else None)
+                    )
 
                     if existing is not None:
                         existing.name = str(ip.get("name") or existing.name)
@@ -2112,9 +2673,23 @@ def execute_restore(
                         if "map_image_updated_at" in ip:
                             existing.map_image_updated_at = ip.get("map_image_updated_at")
                         existing.llm_config_id = mapped_llm_id
+                        if "behavior_llm_config_id" in ip:
+                            existing.behavior_llm_config_id = mapped_behavior_llm_id
+                        if "stamp_llm_config_id" in ip:
+                            existing.stamp_llm_config_id = mapped_stamp_llm_id
+                        if "stamp_model_override" in ip:
+                            existing.stamp_model_override = ip.get("stamp_model_override")
+                        if "enable_dual_model_behavior" in ip:
+                            existing.enable_dual_model_behavior = bool(ip["enable_dual_model_behavior"])
+                        if "behavioral_realism_mode" in ip and ip.get("behavioral_realism_mode"):
+                            existing.behavioral_realism_mode = str(ip["behavioral_realism_mode"])
                         existing.enable_sociological_debrief = bool(
                             ip.get("enable_sociological_debrief", True)
                         )
+                        if "enable_pre_shift_intention_survey" in ip:
+                            existing.enable_pre_shift_intention_survey = bool(
+                                ip["enable_pre_shift_intention_survey"]
+                            )
                         existing.enable_competency_prepost_quiz = bool(
                             ip.get("enable_competency_prepost_quiz", False)
                         )
@@ -2125,10 +2700,20 @@ def execute_restore(
                             existing.map_width_m = float(ip["map_width_m"])
                         if "adaptive_tick_enabled" in ip:
                             existing.adaptive_tick_enabled = bool(ip["adaptive_tick_enabled"])
+                        if "fractal_drainage_steps" in ip and ip["fractal_drainage_steps"] is not None:
+                            existing.fractal_drainage_steps = int(ip["fractal_drainage_steps"])
+                        if "humanity_mechanics_json" in ip:
+                            existing.humanity_mechanics_json = ip.get("humanity_mechanics_json")
                         if "sim_days" in ip and ip["sim_days"] is not None:
                             existing.sim_days = int(ip["sim_days"])
                         if "enable_emergency_skills" in ip:
                             existing.enable_emergency_skills = bool(ip["enable_emergency_skills"])
+                        if "domain_pack_key" in ip:
+                            existing.domain_pack_key = ip.get("domain_pack_key")
+                        if "enable_physical_assets" in ip:
+                            existing.enable_physical_assets = bool(ip["enable_physical_assets"])
+                        if "blueprint_version" in ip and ip["blueprint_version"] is not None:
+                            existing.blueprint_version = int(ip["blueprint_version"])
                         existing.updated_at = _utcnow_iso()
                         session.add(existing)
                         proj_slug_to_id[slug] = existing.id
@@ -2163,8 +2748,17 @@ def execute_restore(
                             pilot_mode=bool(ip.get("pilot_mode", True)),
                             map_width_m=float(ip.get("map_width_m") or 300.0),
                             adaptive_tick_enabled=bool(ip.get("adaptive_tick_enabled", False)),
+                            fractal_drainage_steps=int(
+                                ip["fractal_drainage_steps"]
+                                if ip.get("fractal_drainage_steps") is not None
+                                else 2
+                            ),
+                            humanity_mechanics_json=ip.get("humanity_mechanics_json"),
                             sim_days=int(ip.get("sim_days") or 1),
                             enable_emergency_skills=bool(ip.get("enable_emergency_skills", False)),
+                            domain_pack_key=ip.get("domain_pack_key"),
+                            enable_physical_assets=bool(ip.get("enable_physical_assets", True)),
+                            blueprint_version=int(ip.get("blueprint_version") or 1),
                             zone_map_image_rel=(
                                 Path(str(ip["zone_map_image_rel"])).name
                                 if ip.get("zone_map_image_rel")
@@ -2181,8 +2775,20 @@ def execute_restore(
                             map_image_version=int(ip.get("map_image_version") or 0),
                             map_image_updated_at=ip.get("map_image_updated_at"),
                             llm_config_id=mapped_llm_id,
+                            behavior_llm_config_id=mapped_behavior_llm_id,
+                            stamp_llm_config_id=mapped_stamp_llm_id,
+                            stamp_model_override=ip.get("stamp_model_override"),
+                            enable_dual_model_behavior=bool(
+                                ip.get("enable_dual_model_behavior", True)
+                            ),
+                            behavioral_realism_mode=str(
+                                ip.get("behavioral_realism_mode") or "authentic"
+                            ),
                             enable_sociological_debrief=bool(
                                 ip.get("enable_sociological_debrief", True)
+                            ),
+                            enable_pre_shift_intention_survey=bool(
+                                ip.get("enable_pre_shift_intention_survey", True)
                             ),
                             enable_competency_prepost_quiz=bool(
                                 ip.get("enable_competency_prepost_quiz", False)
@@ -2240,6 +2846,65 @@ def execute_restore(
                     cy = float(iz["center_y_pct"]) if iz.get("center_y_pct") is not None else None
                     poly_json = iz.get("polygon_points_json")
                     fcolor = iz.get("fill_color")
+
+                    def _restore_stamp_file(raw_name: str | None) -> str | None:
+                        cleaned = Path(str(raw_name or "")).name.strip()
+                        if not cleaned:
+                            return None
+                        arc = f"files/urban_sim_stamps/{cleaned}"
+                        if arc in pkg.files:
+                            try:
+                                dest = resolve_urban_sim_stamp_image(workspace_root, cleaned)
+                                dest.parent.mkdir(parents=True, exist_ok=True)
+                                tmp_d = dest.with_name(f".tmp_{uuid.uuid4().hex[:8]}_{cleaned}")
+                                tmp_d.write_bytes(pkg.files[arc])
+                                os.replace(tmp_d, dest)
+                                return cleaned
+                            except HTTPException:
+                                warnings.append(f"Bỏ qua tệp Stamp không hợp lệ '{cleaned}' của Zone '{zkey}'.")
+                                return None
+                        return cleaned
+
+                    def _restore_glb_file(raw_name: str | None) -> str | None:
+                        cleaned = Path(str(raw_name or "")).name.strip()
+                        if not cleaned:
+                            return None
+                        arc = f"files/urban_sim_3d_models/{cleaned}"
+                        if arc in pkg.files:
+                            try:
+                                dest = resolve_urban_sim_3d_model(workspace_root, cleaned)
+                                dest.parent.mkdir(parents=True, exist_ok=True)
+                                tmp_d = dest.with_name(f".tmp_{uuid.uuid4().hex[:8]}_{cleaned}")
+                                tmp_d.write_bytes(pkg.files[arc])
+                                os.replace(tmp_d, dest)
+                                return cleaned
+                            except HTTPException:
+                                warnings.append(f"Bỏ qua tệp 3D .glb không hợp lệ '{cleaned}' của Zone '{zkey}'.")
+                                return None
+                        return cleaned
+
+                    restored_stamp_rel = (
+                        _restore_stamp_file(iz.get("stamp_image_rel"))
+                        if "stamp_image_rel" in iz
+                        else None
+                    )
+                    restored_angle_json = iz.get("stamp_angle_images_json")
+                    if "stamp_angle_images_json" in iz and restored_angle_json:
+                        ang_map = parse_stamp_angle_map(str(restored_angle_json))
+                        cleaned_ang: dict[str, str] = {}
+                        for ak, af in ang_map.items():
+                            r_af = _restore_stamp_file(af)
+                            if r_af:
+                                cleaned_ang[ak] = r_af
+                        restored_angle_json = (
+                            json.dumps(cleaned_ang, ensure_ascii=False) if cleaned_ang else None
+                        )
+                    restored_glb_rel = (
+                        _restore_glb_file(iz.get("model_3d_glb_rel"))
+                        if "model_3d_glb_rel" in iz
+                        else None
+                    )
+
                     if existing_z is not None:
                         existing_z.name = str(iz.get("name") or existing_z.name)
                         existing_z.zone_type = str(iz.get("zone_type") or existing_z.zone_type)
@@ -2254,6 +2919,34 @@ def execute_restore(
                             existing_z.polygon_points_json = poly_json
                         if "fill_color" in iz:
                             existing_z.fill_color = fcolor
+                        if "stamp_image_rel" in iz:
+                            existing_z.stamp_image_rel = restored_stamp_rel
+                        if "stamp_scale" in iz and iz.get("stamp_scale") is not None:
+                            existing_z.stamp_scale = float(iz["stamp_scale"])
+                        if "stamp_anchor_x" in iz and iz.get("stamp_anchor_x") is not None:
+                            existing_z.stamp_anchor_x = float(iz["stamp_anchor_x"])
+                        if "stamp_anchor_y" in iz and iz.get("stamp_anchor_y") is not None:
+                            existing_z.stamp_anchor_y = float(iz["stamp_anchor_y"])
+                        if "stamp_source" in iz:
+                            existing_z.stamp_source = iz.get("stamp_source")
+                        if "stamp_prompt" in iz:
+                            existing_z.stamp_prompt = iz.get("stamp_prompt")
+                        if "stamp_model" in iz:
+                            existing_z.stamp_model = iz.get("stamp_model")
+                        if "stamp_version" in iz and iz.get("stamp_version") is not None:
+                            existing_z.stamp_version = int(iz["stamp_version"])
+                        if "stamp_angle_images_json" in iz:
+                            existing_z.stamp_angle_images_json = restored_angle_json
+                        if "model_3d_spec_json" in iz:
+                            existing_z.model_3d_spec_json = iz.get("model_3d_spec_json")
+                        if "model_3d_glb_rel" in iz:
+                            existing_z.model_3d_glb_rel = restored_glb_rel
+                        if "model_3d_source" in iz:
+                            existing_z.model_3d_source = iz.get("model_3d_source")
+                        if "model_3d_model" in iz:
+                            existing_z.model_3d_model = iz.get("model_3d_model")
+                        if "model_3d_version" in iz and iz.get("model_3d_version") is not None:
+                            existing_z.model_3d_version = int(iz["model_3d_version"])
                         session.add(existing_z)
                         applied_counts["urban_sim_zones"]["updated"] += 1
                     else:
@@ -2271,6 +2964,20 @@ def execute_restore(
                                 center_y_pct=cy,
                                 polygon_points_json=poly_json,
                                 fill_color=fcolor,
+                                stamp_image_rel=restored_stamp_rel,
+                                stamp_scale=float(iz["stamp_scale"]) if iz.get("stamp_scale") is not None else 1.0,
+                                stamp_anchor_x=float(iz["stamp_anchor_x"]) if iz.get("stamp_anchor_x") is not None else 0.5,
+                                stamp_anchor_y=float(iz["stamp_anchor_y"]) if iz.get("stamp_anchor_y") is not None else 0.85,
+                                stamp_source=iz.get("stamp_source"),
+                                stamp_prompt=iz.get("stamp_prompt"),
+                                stamp_model=iz.get("stamp_model"),
+                                stamp_version=int(iz["stamp_version"]) if iz.get("stamp_version") is not None else 0,
+                                stamp_angle_images_json=restored_angle_json,
+                                model_3d_spec_json=iz.get("model_3d_spec_json"),
+                                model_3d_glb_rel=restored_glb_rel,
+                                model_3d_source=iz.get("model_3d_source"),
+                                model_3d_model=iz.get("model_3d_model"),
+                                model_3d_version=int(iz["model_3d_version"]) if iz.get("model_3d_version") is not None else 0,
                             )
                         )
                         applied_counts["urban_sim_zones"]["created"] += 1
@@ -2414,6 +3121,8 @@ def execute_restore(
                         existing_per.profile_traits_json = ip.get("profile_traits_json")
                         existing_per.persona_psych_json = ip.get("persona_psych_json")
                         existing_per.social_household_json = ip.get("social_household_json")
+                        if "identity_spec_json" in ip:
+                            existing_per.identity_spec_json = ip.get("identity_spec_json")
                         existing_per.login_password_enc = resolved_pw_enc
                         existing_per.updated_at = _utcnow_iso()
                         session.add(existing_per)
@@ -2451,6 +3160,7 @@ def execute_restore(
                                 profile_traits_json=ip.get("profile_traits_json"),
                                 persona_psych_json=ip.get("persona_psych_json"),
                                 social_household_json=ip.get("social_household_json"),
+                                identity_spec_json=ip.get("identity_spec_json"),
                                 login_password_enc=resolved_pw_enc,
                                 created_at=str(ip.get("created_at") or _utcnow_iso()),
                                 updated_at=_utcnow_iso(),
@@ -2765,6 +3475,426 @@ def execute_restore(
                                 )
                             )
                             applied_counts["urban_sim_world_events"]["created"] += 1
+
+            # 5d. urban_sim_physical_assets
+            if "urban_sim_physical_assets" in effective_scopes:
+                inc_pa = _read_pkg_json(pkg, "data/urban_sim_physical_assets.json", {})
+                if isinstance(inc_pa, dict):
+                    for dp in (inc_pa.get("domain_packs") or []):
+                        if not isinstance(dp, dict):
+                            continue
+                        pk = str(dp.get("pack_key") or "").strip()
+                        if not pk:
+                            continue
+                        ex_dp = session.exec(
+                            select(UrbanSimDomainPack).where(UrbanSimDomainPack.pack_key == pk)
+                        ).first()
+                        if ex_dp is not None:
+                            ex_dp.name = str(dp.get("name") or pk)
+                            ex_dp.industry = str(dp.get("industry") or ex_dp.industry)
+                            ex_dp.version = str(dp.get("version") or ex_dp.version)
+                            ex_dp.description = str(dp.get("description") or "")
+                            ex_dp.is_builtin = bool(dp.get("is_builtin", ex_dp.is_builtin))
+                            ex_dp.manifest_json = str(dp.get("manifest_json") or "{}")
+                            ex_dp.updated_at = _utcnow_iso()
+                            session.add(ex_dp)
+                            applied_counts["urban_sim_physical_assets"]["updated"] += 1
+                        else:
+                            session.add(
+                                UrbanSimDomainPack(
+                                    id=str(dp.get("id") or f"pack_{uuid.uuid4().hex[:12]}"),
+                                    pack_key=pk,
+                                    name=str(dp.get("name") or pk),
+                                    industry=str(dp.get("industry") or "Quản lý Vận hành Đô thị"),
+                                    version=str(dp.get("version") or "1.0.0"),
+                                    description=str(dp.get("description") or ""),
+                                    is_builtin=bool(dp.get("is_builtin", False)),
+                                    manifest_json=str(dp.get("manifest_json") or "{}"),
+                                    created_at=str(dp.get("created_at") or _utcnow_iso()),
+                                    updated_at=_utcnow_iso(),
+                                )
+                            )
+                            applied_counts["urban_sim_physical_assets"]["created"] += 1
+
+                    for ad in (inc_pa.get("asset_definitions") or []):
+                        if not isinstance(ad, dict):
+                            continue
+                        pk = str(ad.get("pack_key") or "").strip()
+                        ak = str(ad.get("asset_key") or "").strip()
+                        if not pk or not ak:
+                            continue
+                        ex_ad = session.exec(
+                            select(UrbanSimAssetDefinition).where(
+                                UrbanSimAssetDefinition.pack_key == pk,
+                                UrbanSimAssetDefinition.asset_key == ak,
+                            )
+                        ).first()
+                        if ex_ad is not None:
+                            ex_ad.name = str(ad.get("name") or ak)
+                            ex_ad.category = str(ad.get("category") or ex_ad.category)
+                            ex_ad.icon_emoji = str(ad.get("icon_emoji") or "📦")
+                            ex_ad.description = str(ad.get("description") or "")
+                            ex_ad.portable = bool(ad.get("portable", False))
+                            ex_ad.required_roles_json = str(ad.get("required_roles_json") or "[]")
+                            ex_ad.queue_capacity = int(ad.get("queue_capacity") or 0)
+                            ex_ad.service_duration_s = int(ad.get("service_duration_s") or 60)
+                            ex_ad.travel_mode = ad.get("travel_mode")
+                            ex_ad.speed_mps = (
+                                float(ad["speed_mps"]) if ad.get("speed_mps") is not None else None
+                            )
+                            ex_ad.max_durability = float(
+                                ad["max_durability"] if ad.get("max_durability") is not None else 100.0
+                            )
+                            ex_ad.properties_json = str(ad.get("properties_json") or "{}")
+                            session.add(ex_ad)
+                            applied_counts["urban_sim_physical_assets"]["updated"] += 1
+                        else:
+                            session.add(
+                                UrbanSimAssetDefinition(
+                                    id=f"adef_{uuid.uuid4().hex[:12]}",
+                                    pack_key=pk,
+                                    asset_key=ak,
+                                    name=str(ad.get("name") or ak),
+                                    category=str(ad.get("category") or "portable_tool"),
+                                    icon_emoji=str(ad.get("icon_emoji") or "📦"),
+                                    description=str(ad.get("description") or ""),
+                                    portable=bool(ad.get("portable", False)),
+                                    required_roles_json=str(ad.get("required_roles_json") or "[]"),
+                                    queue_capacity=int(ad.get("queue_capacity") or 0),
+                                    service_duration_s=int(ad.get("service_duration_s") or 60),
+                                    travel_mode=ad.get("travel_mode"),
+                                    speed_mps=(
+                                        float(ad["speed_mps"]) if ad.get("speed_mps") is not None else None
+                                    ),
+                                    max_durability=float(
+                                        ad["max_durability"]
+                                        if ad.get("max_durability") is not None
+                                        else 100.0
+                                    ),
+                                    properties_json=str(ad.get("properties_json") or "{}"),
+                                    created_at=str(ad.get("created_at") or _utcnow_iso()),
+                                )
+                            )
+                            applied_counts["urban_sim_physical_assets"]["created"] += 1
+
+                    for pa in (inc_pa.get("placed_assets") or []):
+                        if not isinstance(pa, dict):
+                            continue
+                        pslug = str(pa.get("project_slug") or "")
+                        if slug_filter is not None and pslug not in slug_filter:
+                            continue
+                        tpid = _resolve_target_project_id(pslug, str(pa.get("project_id") or ""))
+                        acode = str(pa.get("asset_code") or "").strip()
+                        if not tpid or not acode:
+                            continue
+                        ex_pa = session.exec(
+                            select(UrbanSimPlacedAsset).where(
+                                UrbanSimPlacedAsset.project_id == tpid,
+                                UrbanSimPlacedAsset.asset_code == acode,
+                            )
+                        ).first()
+                        if ex_pa is not None:
+                            ex_pa.asset_key = str(pa.get("asset_key") or ex_pa.asset_key)
+                            ex_pa.name = str(pa.get("name") or acode)
+                            ex_pa.category = str(pa.get("category") or ex_pa.category)
+                            ex_pa.icon_emoji = str(pa.get("icon_emoji") or "📦")
+                            ex_pa.zone_key = str(pa.get("zone_key") or ex_pa.zone_key)
+                            ex_pa.x_pct = float(pa.get("x_pct") if pa.get("x_pct") is not None else 50.0)
+                            ex_pa.y_pct = float(pa.get("y_pct") if pa.get("y_pct") is not None else 50.0)
+                            ex_pa.floor = int(pa.get("floor") or 0)
+                            ex_pa.status = str(pa.get("status") or "AVAILABLE")
+                            ex_pa.durability = float(
+                                pa["durability"] if pa.get("durability") is not None else 100.0
+                            )
+                            ex_pa.queue_capacity = int(pa.get("queue_capacity") or 0)
+                            ex_pa.holder_agent_id = pa.get("holder_agent_id")
+                            ex_pa.properties_json = str(pa.get("properties_json") or "{}")
+                            ex_pa.updated_at = _utcnow_iso()
+                            session.add(ex_pa)
+                            applied_counts["urban_sim_physical_assets"]["updated"] += 1
+                        else:
+                            session.add(
+                                UrbanSimPlacedAsset(
+                                    id=f"ast_{uuid.uuid4().hex[:12]}",
+                                    project_id=tpid,
+                                    asset_code=acode,
+                                    asset_key=str(pa.get("asset_key") or acode),
+                                    name=str(pa.get("name") or acode),
+                                    category=str(pa.get("category") or "portable_tool"),
+                                    icon_emoji=str(pa.get("icon_emoji") or "📦"),
+                                    zone_key=str(pa.get("zone_key") or ""),
+                                    x_pct=float(pa.get("x_pct") if pa.get("x_pct") is not None else 50.0),
+                                    y_pct=float(pa.get("y_pct") if pa.get("y_pct") is not None else 50.0),
+                                    floor=int(pa.get("floor") or 0),
+                                    status=str(pa.get("status") or "AVAILABLE"),
+                                    durability=float(
+                                        pa["durability"] if pa.get("durability") is not None else 100.0
+                                    ),
+                                    queue_capacity=int(pa.get("queue_capacity") or 0),
+                                    holder_agent_id=pa.get("holder_agent_id"),
+                                    properties_json=str(pa.get("properties_json") or "{}"),
+                                    created_at=str(pa.get("created_at") or _utcnow_iso()),
+                                    updated_at=_utcnow_iso(),
+                                )
+                            )
+                            applied_counts["urban_sim_physical_assets"]["created"] += 1
+
+                    for vf in (inc_pa.get("vehicle_fleet") or []):
+                        if not isinstance(vf, dict):
+                            continue
+                        pslug = str(vf.get("project_slug") or "")
+                        if slug_filter is not None and pslug not in slug_filter:
+                            continue
+                        tpid = _resolve_target_project_id(pslug, str(vf.get("project_id") or ""))
+                        vcode = str(vf.get("vehicle_code") or "").strip()
+                        if not tpid or not vcode:
+                            continue
+                        ex_vf = session.exec(
+                            select(UrbanSimVehicleFleet).where(
+                                UrbanSimVehicleFleet.project_id == tpid,
+                                UrbanSimVehicleFleet.vehicle_code == vcode,
+                            )
+                        ).first()
+                        if ex_vf is not None:
+                            ex_vf.asset_key = str(vf.get("asset_key") or ex_vf.asset_key)
+                            ex_vf.name = str(vf.get("name") or vcode)
+                            ex_vf.vehicle_type = str(vf.get("vehicle_type") or ex_vf.vehicle_type)
+                            ex_vf.icon_emoji = str(vf.get("icon_emoji") or "🚗")
+                            ex_vf.zone_key = str(vf.get("zone_key") or ex_vf.zone_key)
+                            ex_vf.x_pct = float(vf.get("x_pct") if vf.get("x_pct") is not None else 50.0)
+                            ex_vf.y_pct = float(vf.get("y_pct") if vf.get("y_pct") is not None else 50.0)
+                            ex_vf.floor = int(vf.get("floor") or 0)
+                            ex_vf.speed_mps = float(
+                                vf["speed_mps"] if vf.get("speed_mps") is not None else 6.0
+                            )
+                            ex_vf.capacity = int(vf.get("capacity") or 2)
+                            ex_vf.fuel_or_battery_pct = float(
+                                vf["fuel_or_battery_pct"]
+                                if vf.get("fuel_or_battery_pct") is not None
+                                else 100.0
+                            )
+                            ex_vf.status = str(vf.get("status") or "PARKED")
+                            ex_vf.driver_agent_id = vf.get("driver_agent_id")
+                            ex_vf.properties_json = str(vf.get("properties_json") or "{}")
+                            ex_vf.updated_at = _utcnow_iso()
+                            session.add(ex_vf)
+                            applied_counts["urban_sim_physical_assets"]["updated"] += 1
+                        else:
+                            session.add(
+                                UrbanSimVehicleFleet(
+                                    id=f"veh_{uuid.uuid4().hex[:12]}",
+                                    project_id=tpid,
+                                    vehicle_code=vcode,
+                                    asset_key=str(vf.get("asset_key") or vcode),
+                                    name=str(vf.get("name") or vcode),
+                                    vehicle_type=str(vf.get("vehicle_type") or "service_ev"),
+                                    icon_emoji=str(vf.get("icon_emoji") or "🚗"),
+                                    zone_key=str(vf.get("zone_key") or ""),
+                                    x_pct=float(vf.get("x_pct") if vf.get("x_pct") is not None else 50.0),
+                                    y_pct=float(vf.get("y_pct") if vf.get("y_pct") is not None else 50.0),
+                                    floor=int(vf.get("floor") or 0),
+                                    speed_mps=float(
+                                        vf["speed_mps"] if vf.get("speed_mps") is not None else 6.0
+                                    ),
+                                    capacity=int(vf.get("capacity") or 2),
+                                    fuel_or_battery_pct=float(
+                                        vf["fuel_or_battery_pct"]
+                                        if vf.get("fuel_or_battery_pct") is not None
+                                        else 100.0
+                                    ),
+                                    status=str(vf.get("status") or "PARKED"),
+                                    driver_agent_id=vf.get("driver_agent_id"),
+                                    properties_json=str(vf.get("properties_json") or "{}"),
+                                    created_at=str(vf.get("created_at") or _utcnow_iso()),
+                                    updated_at=_utcnow_iso(),
+                                )
+                            )
+                            applied_counts["urban_sim_physical_assets"]["created"] += 1
+
+            # 5e. urban_sim_research_and_blueprints
+            if "urban_sim_research_and_blueprints" in effective_scopes:
+                inc_rb = _read_pkg_json(pkg, "data/urban_sim_research_and_blueprints.json", {})
+                if isinstance(inc_rb, dict):
+                    for rd in (inc_rb.get("research_dashboards") or []):
+                        if not isinstance(rd, dict):
+                            continue
+                        pslug = str(rd.get("project_slug") or "")
+                        if slug_filter is not None and pslug not in slug_filter:
+                            continue
+                        tpid = _resolve_target_project_id(pslug, str(rd.get("project_id") or ""))
+                        rname = str(rd.get("name") or "").strip()
+                        if not tpid or not rname:
+                            continue
+                        rid = str(rd.get("id") or "").strip()
+                        ex_rd = session.get(UrbanSimResearchDashboard, rid) if rid else None
+                        if ex_rd is not None and ex_rd.project_id != tpid:
+                            ex_rd = None
+                        if ex_rd is None:
+                            ex_rd = session.exec(
+                                select(UrbanSimResearchDashboard).where(
+                                    UrbanSimResearchDashboard.project_id == tpid,
+                                    UrbanSimResearchDashboard.name == rname,
+                                )
+                            ).first()
+                        if ex_rd is not None:
+                            ex_rd.name = rname
+                            ex_rd.description = str(rd.get("description") or "")
+                            ex_rd.research_topic = str(rd.get("research_topic") or "")
+                            ex_rd.enabled = bool(rd.get("enabled", True))
+                            ex_rd.auto_run_post_simulation = bool(
+                                rd.get("auto_run_post_simulation", True)
+                            )
+                            ex_rd.tone_mode = str(rd.get("tone_mode") or "candid_unfiltered")
+                            ex_rd.target_selector_json = str(
+                                rd.get("target_selector_json")
+                                or '{"mode": "custom_agents", "agent_ids": []}'
+                            )
+                            ex_rd.activity_categories_json = str(
+                                rd.get("activity_categories_json") or "[]"
+                            )
+                            ex_rd.questions_json = str(rd.get("questions_json") or "[]")
+                            ex_rd.sort_order = int(rd.get("sort_order") or 0)
+                            ex_rd.updated_at = _utcnow_iso()
+                            session.add(ex_rd)
+                            applied_counts["urban_sim_research_and_blueprints"]["updated"] += 1
+                        else:
+                            new_rid = (
+                                rid
+                                if (rid and session.get(UrbanSimResearchDashboard, rid) is None)
+                                else f"rdash_{uuid.uuid4().hex[:12]}"
+                            )
+                            session.add(
+                                UrbanSimResearchDashboard(
+                                    id=new_rid,
+                                    project_id=tpid,
+                                    name=rname,
+                                    description=str(rd.get("description") or ""),
+                                    research_topic=str(rd.get("research_topic") or ""),
+                                    enabled=bool(rd.get("enabled", True)),
+                                    auto_run_post_simulation=bool(
+                                        rd.get("auto_run_post_simulation", True)
+                                    ),
+                                    tone_mode=str(rd.get("tone_mode") or "candid_unfiltered"),
+                                    target_selector_json=str(
+                                        rd.get("target_selector_json")
+                                        or '{"mode": "custom_agents", "agent_ids": []}'
+                                    ),
+                                    activity_categories_json=str(
+                                        rd.get("activity_categories_json") or "[]"
+                                    ),
+                                    questions_json=str(rd.get("questions_json") or "[]"),
+                                    sort_order=int(rd.get("sort_order") or 0),
+                                    created_at=str(rd.get("created_at") or _utcnow_iso()),
+                                    updated_at=_utcnow_iso(),
+                                )
+                            )
+                            applied_counts["urban_sim_research_and_blueprints"]["created"] += 1
+
+                    for lm in (inc_rb.get("lab_memory") or []):
+                        if not isinstance(lm, dict):
+                            continue
+                        pslug = str(lm.get("project_slug") or "")
+                        if slug_filter is not None and pslug not in slug_filter:
+                            continue
+                        tpid = _resolve_target_project_id(pslug, str(lm.get("project_id") or ""))
+                        if not tpid:
+                            continue
+                        mid = str(lm.get("id") or "").strip()
+                        ex_lm = session.get(UrbanSimLabMemoryRecord, mid) if mid else None
+                        if ex_lm is not None and ex_lm.project_id != tpid:
+                            ex_lm = None
+                        if ex_lm is None:
+                            ex_lm = session.exec(
+                                select(UrbanSimLabMemoryRecord).where(
+                                    UrbanSimLabMemoryRecord.project_id == tpid,
+                                    UrbanSimLabMemoryRecord.source_type == str(lm.get("source_type") or "user_note"),
+                                    UrbanSimLabMemoryRecord.topic == str(lm.get("topic") or "general"),
+                                    UrbanSimLabMemoryRecord.content == str(lm.get("content") or ""),
+                                    UrbanSimLabMemoryRecord.created_at == str(lm.get("created_at") or ""),
+                                )
+                            ).first()
+                        if ex_lm is not None:
+                            ex_lm.source_type = str(lm.get("source_type") or "user_note")
+                            ex_lm.persona_agent_id = lm.get("persona_agent_id")
+                            ex_lm.role_code = lm.get("role_code")
+                            ex_lm.topic = str(lm.get("topic") or "general")
+                            ex_lm.content = str(lm.get("content") or "")
+                            ex_lm.calibration_label = str(
+                                lm.get("calibration_label") or "UNVERIFIED_EXPLORATORY"
+                            )
+                            ex_lm.pii_redactions_json = str(lm.get("pii_redactions_json") or "{}")
+                            ex_lm.metadata_json = str(lm.get("metadata_json") or "{}")
+                            session.add(ex_lm)
+                            applied_counts["urban_sim_research_and_blueprints"]["updated"] += 1
+                        else:
+                            new_mid = (
+                                mid
+                                if (mid and session.get(UrbanSimLabMemoryRecord, mid) is None)
+                                else f"lmem_{uuid.uuid4().hex[:12]}"
+                            )
+                            session.add(
+                                UrbanSimLabMemoryRecord(
+                                    id=new_mid,
+                                    project_id=tpid,
+                                    source_type=str(lm.get("source_type") or "user_note"),
+                                    persona_agent_id=lm.get("persona_agent_id"),
+                                    role_code=lm.get("role_code"),
+                                    topic=str(lm.get("topic") or "general"),
+                                    content=str(lm.get("content") or ""),
+                                    calibration_label=str(
+                                        lm.get("calibration_label") or "UNVERIFIED_EXPLORATORY"
+                                    ),
+                                    pii_redactions_json=str(lm.get("pii_redactions_json") or "{}"),
+                                    metadata_json=str(lm.get("metadata_json") or "{}"),
+                                    created_at=str(lm.get("created_at") or _utcnow_iso()),
+                                )
+                            )
+                            applied_counts["urban_sim_research_and_blueprints"]["created"] += 1
+
+                    for bp in (inc_rb.get("blueprint_snapshots") or []):
+                        if not isinstance(bp, dict):
+                            continue
+                        pslug = str(bp.get("project_slug") or "")
+                        if slug_filter is not None and pslug not in slug_filter:
+                            continue
+                        tpid = _resolve_target_project_id(pslug, str(bp.get("project_id") or ""))
+                        if not tpid:
+                            continue
+                        bid = str(bp.get("id") or "").strip()
+                        ex_bp = session.get(UrbanSimBlueprintSnapshot, bid) if bid else None
+                        if ex_bp is not None and ex_bp.project_id != tpid:
+                            ex_bp = None
+                        if ex_bp is None:
+                            ex_bp = session.exec(
+                                select(UrbanSimBlueprintSnapshot).where(
+                                    UrbanSimBlueprintSnapshot.project_id == tpid,
+                                    UrbanSimBlueprintSnapshot.blueprint_version == int(bp.get("blueprint_version") or 1),
+                                    UrbanSimBlueprintSnapshot.created_at == str(bp.get("created_at") or ""),
+                                )
+                            ).first()
+                        if ex_bp is not None:
+                            ex_bp.blueprint_version = int(bp.get("blueprint_version") or 1)
+                            ex_bp.reason = str(bp.get("reason") or "auto_snapshot")
+                            ex_bp.snapshot_json = str(bp.get("snapshot_json") or "{}")
+                            session.add(ex_bp)
+                            applied_counts["urban_sim_research_and_blueprints"]["updated"] += 1
+                        else:
+                            new_bid = (
+                                bid
+                                if (bid and session.get(UrbanSimBlueprintSnapshot, bid) is None)
+                                else f"bpsnap_{uuid.uuid4().hex[:12]}"
+                            )
+                            session.add(
+                                UrbanSimBlueprintSnapshot(
+                                    id=new_bid,
+                                    project_id=tpid,
+                                    blueprint_version=int(bp.get("blueprint_version") or 1),
+                                    reason=str(bp.get("reason") or "auto_snapshot"),
+                                    snapshot_json=str(bp.get("snapshot_json") or "{}"),
+                                    created_at=str(bp.get("created_at") or _utcnow_iso()),
+                                )
+                            )
+                            applied_counts["urban_sim_research_and_blueprints"]["created"] += 1
 
             # 6. platform_maps
             if "platform_maps" in effective_scopes:

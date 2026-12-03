@@ -95,6 +95,7 @@ export default function SystemBackupPage() {
     const [restorePassphrase, setRestorePassphrase] = useState<string>("");
     const [restoreScopes, setRestoreScopes] = useState<string[]>([]);
     const [createPreRestoreSnapshot, setCreatePreRestoreSnapshot] = useState<boolean>(true);
+    const [preserveProjectIds, setPreserveProjectIds] = useState<boolean>(false);
     const [previewing, setPreviewing] = useState<boolean>(false);
     const [previewData, setPreviewData] = useState<RestorePreviewResponse | null>(null);
     const [confirmApplyChecked, setConfirmApplyChecked] = useState<boolean>(false);
@@ -240,6 +241,7 @@ export default function SystemBackupPage() {
                 mode: restoreMode,
                 restore_secrets: restoreSecrets,
                 passphrase: restorePassphrase,
+                preserve_project_ids: preserveProjectIds,
             });
             setPreviewData(res);
             if (restoreScopes.length === 0 && res.manifest?.scopes) {
@@ -273,6 +275,7 @@ export default function SystemBackupPage() {
                 restore_secrets: restoreSecrets,
                 passphrase: restorePassphrase,
                 create_snapshot: createPreRestoreSnapshot,
+                preserve_project_ids: preserveProjectIds,
             });
             setRestoreResult(res);
             message.success("Khôi phục cấu hình thành công!");
@@ -477,10 +480,12 @@ export default function SystemBackupPage() {
                                                     type="primary"
                                                     onClick={() => {
                                                         setSelectedScopes((inventory?.scopes || []).map((s) => s.key));
+                                                        setSelectedProjectIds([]);
                                                         setIncludeSecrets(true);
+                                                        message.info("Đã chọn đủ 100% phạm vi cấu hình + Bật sao lưu bí mật cho cài mới Docker.");
                                                     }}
                                                 >
-                                                    Gói đầy đủ Migrate Production (Kèm bí mật mã hóa)
+                                                    Full Backup chuyển Server Docker mới (Tất cả + Bật Bí mật)
                                                 </Button>
                                             </Space>
 
@@ -609,6 +614,16 @@ export default function SystemBackupPage() {
                                                     </Radio>
                                                 </Space>
                                             </Radio.Group>
+
+                                            {!includeSecrets && (
+                                                <Alert
+                                                    type="warning"
+                                                    showIcon
+                                                    style={{ marginTop: 12 }}
+                                                    message="Đang TẮT sao lưu bí mật — gói backup sẽ KHÔNG chứa API Key & Mật khẩu"
+                                                    description="Nếu bạn dùng gói này để cài mới hoàn toàn trên một máy chủ Docker khác, hãy chọn tùy chọn 'Mang theo bí mật được mã hóa bằng Passphrase' ở trên (hoặc nhấn nút 'Full Backup chuyển Server Docker mới') để không mất API Key LLM, Mật khẩu Persona, Atlas Key và Connector Secrets."
+                                                />
+                                            )}
 
                                             {includeSecrets && (
                                                 <Row gutter={12} style={{ marginTop: 12, maxWidth: 680 }}>
@@ -752,6 +767,22 @@ export default function SystemBackupPage() {
                                                             <Switch
                                                                 checked={createPreRestoreSnapshot}
                                                                 onChange={setCreatePreRestoreSnapshot}
+                                                            />
+                                                        </div>
+
+                                                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+                                                            <div>
+                                                                <Text strong>Giữ nguyên Project ID gốc khi cài mới Docker</Text>
+                                                                <div style={{ fontSize: 12, color: "#666" }}>
+                                                                    Chỉ áp dụng khi dự án mặc định trên máy mới chưa có lịch sử Run/Batch; giúp giữ nguyên mã dự án (vd: proj_...) cho API &amp; tích hợp ngoài.
+                                                                </div>
+                                                            </div>
+                                                            <Switch
+                                                                checked={preserveProjectIds}
+                                                                onChange={(v) => {
+                                                                    setPreserveProjectIds(v);
+                                                                    setPreviewData(null);
+                                                                }}
                                                             />
                                                         </div>
 

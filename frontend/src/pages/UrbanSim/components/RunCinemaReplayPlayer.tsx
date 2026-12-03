@@ -8,6 +8,8 @@ import {
     FastBackwardOutlined,
     FastForwardOutlined,
     FireOutlined,
+    FullscreenExitOutlined,
+    FullscreenOutlined,
     HistoryOutlined,
     MoonOutlined,
     PauseOutlined,
@@ -40,6 +42,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { fetchCustom, WITH_AUTH } from "../../../components/fetch";
 import {
     AgentStatusRow,
+    PhysicalAssetsLiveSnapshot,
     RunPlaybackPayload,
     urbanSimApi,
     UrbanSimZone,
@@ -71,7 +74,7 @@ import type {
     ThreeVideoCameraMode,
 } from "../utils/playbackCanvasRenderer";
 import { DigitalUrbanMapCanvas } from "./DigitalUrbanMapCanvas";
-import { DockedMindXRayPanel } from "./DockedMindXRayPanel";
+import { DockedMindXRayPanel, SocietyXRayItem } from "./DockedMindXRayPanel";
 import { IsometricUrbanMapCanvas } from "./IsometricUrbanMapCanvas";
 import { LandmarkStampStudioModal } from "./LandmarkStampStudioModal";
 
@@ -85,6 +88,7 @@ interface RunCinemaReplayPlayerProps {
     runId: string;
     runStatus: string;
     runStepCount: number;
+    livePhysicalAssets?: PhysicalAssetsLiveSnapshot | null;
     externalRefreshNonce?: number;
     onOpenAgentTimeline: (agentId: number) => void;
     onOpenLightbox: (filename: string, caption: string) => void;
@@ -363,6 +367,7 @@ export const RunCinemaReplayPlayer: React.FC<RunCinemaReplayPlayerProps> = ({
     runId,
     runStatus,
     runStepCount,
+    livePhysicalAssets = null,
     externalRefreshNonce = 0,
     onOpenAgentTimeline,
     onOpenLightbox,
@@ -388,8 +393,18 @@ export const RunCinemaReplayPlayer: React.FC<RunCinemaReplayPlayerProps> = ({
     const [pacingMode, setPacingMode] = useState<ReplayPacingMode>("paced");
     const [skipIdle, setSkipIdle] = useState<boolean>(true);
     const [followAgentId, setFollowAgentId] = useState<number | null>(null);
-    const [inspectedAgentId, setInspectedAgentId] = useState<number | null>(null);
+    const [inspectedAgentId, setInspectedAgentId] = useState<number | "ALL">("ALL");
     const [hotspotFilter, setHotspotFilter] = useState<"ALL" | "G1_G4" | "OPS">("ALL");
+    const [isMobileViewport, setIsMobileViewport] = useState<boolean>(
+        typeof window !== "undefined" ? window.innerWidth <= 640 : false
+    );
+
+    useEffect(() => {
+        if (typeof window === "undefined") return;
+        const onResize = () => setIsMobileViewport(window.innerWidth <= 640);
+        window.addEventListener("resize", onResize);
+        return () => window.removeEventListener("resize", onResize);
+    }, []);
 
     const [showCommArcs, setShowCommArcs] = useState<boolean>(true);
     const [showTrails, setShowTrails] = useState<boolean>(false);
@@ -399,9 +414,52 @@ export const RunCinemaReplayPlayer: React.FC<RunCinemaReplayPlayerProps> = ({
     const [showBubbles, setShowBubbles] = useState<boolean>(true);
     const [showAmbience, setShowAmbience] = useState<boolean>(true);
     const [showPip, setShowPip] = useState<boolean>(true);
+    const [isFullscreenCanvas, setIsFullscreenCanvas] = useState<boolean>(false);
+    const [fsXRayOpen, setFsXRayOpen] = useState<boolean>(false);
     const [mapViewStyle, setMapViewStyle] = useState<MapViewStyle>("isometric");
     const [isoRotation, setIsoRotation] = useState<IsoRotationAngle>(0);
     const [stampStudioOpen, setStampStudioOpen] = useState(false);
+
+    const enterFullscreenCanvas = useCallback(() => {
+        setFsXRayOpen(false); // Default collapsed in fullscreen for 100% canvas visibility
+        setIsFullscreenCanvas(true);
+        try {
+            if (document.documentElement.requestFullscreen && !document.fullscreenElement) {
+                void document.documentElement.requestFullscreen().catch(() => undefined);
+            }
+        } catch {
+            // Fixed 100vw x 100vh theater fallback works identically
+        }
+    }, []);
+
+    const exitFullscreenCanvas = useCallback(() => {
+        setIsFullscreenCanvas(false);
+        setFsXRayOpen(false);
+        try {
+            if (document.fullscreenElement && document.exitFullscreen) {
+                void document.exitFullscreen().catch(() => undefined);
+            }
+        } catch {
+            // ignore
+        }
+    }, []);
+
+    useEffect(() => {
+        if (!active) return;
+        const onKeyDown = (e: KeyboardEvent) => {
+            const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase();
+            if (tag === "input" || tag === "textarea" || tag === "select") return;
+            if (e.key === "Escape" && isFullscreenCanvas) {
+                exitFullscreenCanvas();
+            } else if ((e.key === "f" || e.key === "F") && !e.ctrlKey && !e.metaKey && !e.altKey) {
+                e.preventDefault();
+                if (isFullscreenCanvas) exitFullscreenCanvas();
+                else enterFullscreenCanvas();
+            }
+        };
+        window.addEventListener("keydown", onKeyDown);
+        return () => window.removeEventListener("keydown", onKeyDown);
+    }, [active, isFullscreenCanvas, enterFullscreenCanvas, exitFullscreenCanvas]);
 
     const [pipAuthBlob, setPipAuthBlob] = useState<{ srcUrl: string; objectUrl: string } | null>(null);
 
@@ -805,15 +863,171 @@ export const RunCinemaReplayPlayer: React.FC<RunCinemaReplayPlayerProps> = ({
         setExportStatusText("");
     };
 
-    const activeInspectedAgentId = inspectedAgentId ?? followAgentId ?? null;
+    const activeInspectedAgentId: number | null =
+        inspectedAgentId === "ALL" ? (followAgentId ?? null) : inspectedAgentId;
     const inspectedAgentObj = useMemo(() => {
-        if (!frame) return null;
-        if (activeInspectedAgentId !== null) {
-            const found = frame.positionedAgents.find((p) => p.agent.agent_id === activeInspectedAgentId);
-            if (found) return found.agent;
+        if (!frame || inspectedAgentId === "ALL") return null;
+        const found = frame.positionedAgents.find((p) => p.agent.agent_id === inspectedAgentId);
+        return found ? found.agent : null;
+    }, [frame, inspectedAgentId]);
+
+    const agentMetaMap = useMemo(() => {
+        const m = new Map<number, { group_type: string; avatar_icon: string; full_name: string }>();
+        for (const a of payload?.agents || []) {
+            m.set(a.agent_id, {
+                group_type: a.group_type || "RESIDENT",
+                avatar_icon: a.avatar_icon || "",
+                full_name: a.full_name || `#${a.agent_id}`,
+            });
         }
-        return frame.followedAgent?.agent || frame.positionedAgents[0]?.agent || null;
-    }, [frame, activeInspectedAgentId]);
+        return m;
+    }, [payload]);
+
+    const societyItems = useMemo<SocietyXRayItem[]>(() => {
+        if (!payload) return [];
+        const tzMin = payload.meta?.tz_offset_minutes ?? 420;
+        const items: SocietyXRayItem[] = [];
+        for (const c of payload.event_cues || []) {
+            const tMs = getCueEpochMs(c, pacingMode);
+            const meta = c.agent_id !== null ? agentMetaMap.get(c.agent_id) : undefined;
+            const actLower = String(c.action || "").toLowerCase();
+            const isStandby =
+                meta?.group_type === "EMERGENCY_STANDBY" ||
+                actLower.includes("standby") ||
+                actLower.includes("emergency_response") ||
+                actLower.includes("call_emergency");
+            const isAlert =
+                c.stream === "WORLD" ||
+                c.stream === "INCIDENT" ||
+                actLower.includes("evacuate") ||
+                actLower.includes("inject") ||
+                isStandby;
+            items.push({
+                id: `cue-${c.seq}`,
+                seq: c.seq,
+                t_ms: tMs,
+                clock_label: formatReplayClock(tMs, tzMin).timeWithSeconds,
+                agent_id: c.agent_id,
+                agent_name: c.agent_name || meta?.full_name || "Hệ thống",
+                group_type: meta?.group_type || (c.agent_id === null ? "SYSTEM" : "RESIDENT"),
+                avatar_icon: meta?.avatar_icon || undefined,
+                stream: c.stream,
+                action: c.action,
+                summary: c.summary,
+                zone_key: c.zone_key,
+                ok: c.ok,
+                is_alert: isAlert,
+                is_standby_dispatch: isStandby,
+            });
+        }
+        for (const inj of payload.injected_events || []) {
+            const tMs = Number(inj.sim_epoch_ms || 0);
+            items.push({
+                id: `inj-${inj.event_id || inj.command_id || tMs}`,
+                seq: 0,
+                t_ms: tMs,
+                clock_label: formatReplayClock(tMs, tzMin).timeWithSeconds,
+                agent_id: null,
+                agent_name: `🚨 SỰ KIỆN TIÊM GIỮA CHỪNG: ${inj.name}`,
+                group_type: "SYSTEM",
+                avatar_icon: "🔥",
+                stream: "WORLD",
+                action: "inject_world_event",
+                summary: `Kích hoạt tại ${(inj.target_zones || []).join(", ")} (mức độ ${Math.round((inj.severity || 0) * 100)}%)${inj.note ? ` — ${inj.note}` : ""}`,
+                zone_key: (inj.target_zones || [])[0] || null,
+                ok: true,
+                is_alert: true,
+                is_standby_dispatch: false,
+            });
+        }
+        for (const sd of payload.standby_dispatches || []) {
+            const tMs = Number(sd.sim_epoch_ms || 0);
+            const meta = agentMetaMap.get(sd.agent_id);
+            items.push({
+                id: `sb-${sd.agent_id}-${tMs}-${sd.status}`,
+                seq: 0,
+                t_ms: tMs,
+                clock_label: formatReplayClock(tMs, tzMin).timeWithSeconds,
+                agent_id: sd.agent_id,
+                agent_name: meta?.full_name || sd.unit_key || `#${sd.agent_id}`,
+                group_type: "EMERGENCY_STANDBY",
+                avatar_icon: sd.category === "medical" ? "👨‍⚕️" : "🧑‍🚒",
+                stream: "WORLD",
+                action: "standby_dispatch",
+                summary: `Xuất kích khẩn cấp (${sd.status}) tới ${sd.target_zone || "hiện trường"}${sd.vehicle_code ? ` · Xe ${sd.vehicle_code}` : ""}`,
+                zone_key: sd.target_zone || null,
+                ok: true,
+                is_alert: true,
+                is_standby_dispatch: true,
+            });
+        }
+        items.sort((a, b) => (a.t_ms ?? 0) - (b.t_ms ?? 0) || (a.seq ?? 0) - (b.seq ?? 0));
+        return items;
+    }, [payload, pacingMode, agentMetaMap]);
+
+    const visibleCueEndIdx = useMemo(() => {
+        if (!societyItems.length) return 0;
+        let lo = 0;
+        let hi = societyItems.length;
+        const target = clampedPlayheadMs;
+        while (lo < hi) {
+            const mid = (lo + hi) >>> 1;
+            if ((societyItems[mid].t_ms ?? 0) <= target) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo;
+    }, [societyItems, clampedPlayheadMs]);
+
+    const replayStandbySummary = useMemo(() => {
+        const tl = payload?.standby_timeline;
+        if (!tl || tl.length === 0) return null;
+        let best = tl[0];
+        for (const snap of tl) {
+            if ((snap.sim_epoch_ms || 0) <= clampedPlayheadMs) {
+                best = snap;
+            } else {
+                break;
+            }
+        }
+        const agentsMap = best.agents || {};
+        let dormant = 0;
+        let dispatched = 0;
+        let onScene = 0;
+        let standingDown = 0;
+        const units: Array<{
+            agent_id: number;
+            unit_key?: string;
+            category?: string;
+            status: string;
+            target_zone?: string | null;
+            vehicle_code?: string | null;
+        }> = [];
+        for (const [aidStr, st] of Object.entries(agentsMap)) {
+            const s = String(st.status || "DORMANT_STANDBY");
+            if (s === "DORMANT_STANDBY") dormant += 1;
+            else if (s === "DISPATCHED" || s === "EN_ROUTE") dispatched += 1;
+            else if (s === "ON_SCENE") onScene += 1;
+            else if (s === "STANDING_DOWN") standingDown += 1;
+            units.push({
+                agent_id: Number(aidStr),
+                category: st.category,
+                status: s,
+                target_zone: st.target_zone,
+                vehicle_code: st.vehicle_code,
+            });
+        }
+        return {
+            total_standby_agents: units.length,
+            dormant_count: dormant,
+            dispatched_count: dispatched,
+            on_scene_count: onScene,
+            standing_down_count: standingDown,
+            units,
+        };
+    }, [payload, clampedPlayheadMs]);
 
     if (isInitialLoading) {
         return (
@@ -1059,8 +1273,19 @@ export const RunCinemaReplayPlayer: React.FC<RunCinemaReplayPlayerProps> = ({
                                         Web: {frame.metrics.webCount} · Atlas: {frame.metrics.atlasCount}
                                     </Tag>
                                     {frame.activeWorldEvents.length > 0 && (
-                                        <Tag color="red" icon={<FireOutlined />} style={{ marginInlineEnd: 0 }}>
+                                        <Tag
+                                            color="red"
+                                            icon={<FireOutlined />}
+                                            data-testid="replay-active-shock-banner"
+                                            style={{ marginInlineEnd: 0, fontWeight: 700 }}
+                                        >
                                             {frame.activeWorldEvents[0].name}
+                                            {frame.activeWorldEvents[0].applied_tick
+                                                ? ` · Tiêm @ B${frame.activeWorldEvents[0].applied_tick}`
+                                                : ""}
+                                            {frame.activeWorldEvents[0].target_zones?.length
+                                                ? ` (${frame.activeWorldEvents[0].target_zones.join(", ")})`
+                                                : ""}
                                         </Tag>
                                     )}
                                 </Space>
@@ -1129,6 +1354,18 @@ export const RunCinemaReplayPlayer: React.FC<RunCinemaReplayPlayerProps> = ({
                                         <Switch size="small" checked={showPip} onChange={setShowPip} />
                                         <Text style={{ fontSize: 12 }}>X-Quang &amp; PiP</Text>
                                     </Space>
+                                    <Tooltip title="Xem Full màn hình Canvas (phím tắt F · Kính X-Quang dạng Toggle Panel)">
+                                        <Button
+                                            size="small"
+                                            type="primary"
+                                            ghost
+                                            data-testid="replay-fullscreen-toggle-btn"
+                                            icon={<FullscreenOutlined />}
+                                            onClick={enterFullscreenCanvas}
+                                        >
+                                            Toàn màn hình (F)
+                                        </Button>
+                                    </Tooltip>
                                 </Space>
                             </Col>
                         </Row>
@@ -1193,6 +1430,48 @@ export const RunCinemaReplayPlayer: React.FC<RunCinemaReplayPlayerProps> = ({
                                         </Tooltip>
                                     );
                                 })}
+                                {(payload.injected_events || []).map((inj) => {
+                                    const leftPct = Math.max(
+                                        2,
+                                        Math.min(98, ((inj.sim_epoch_ms - minPlayheadMs) / totalSpanMs) * 100)
+                                    );
+                                    const tStr = formatReplayClock(inj.sim_epoch_ms, tzOffset).time;
+                                    const bLbl = inj.applied_tick ? `B${inj.applied_tick}` : "Tiêm";
+                                    return (
+                                        <Tooltip
+                                            key={`inj-pin-${inj.event_id}`}
+                                            title={`🔥 TIÊM SỰ KIỆN GIỮA CHỪNG @ ${bLbl} (${tStr}): ${inj.name} → ${(inj.target_zones || []).join(", ")}${inj.note ? ` · ${inj.note}` : ""}`}
+                                        >
+                                            <button
+                                                type="button"
+                                                data-testid="replay-injected-event-pin"
+                                                onClick={() => {
+                                                    setPlaying(false);
+                                                    setPlayheadSync(inj.sim_epoch_ms);
+                                                }}
+                                                style={{
+                                                    position: "absolute",
+                                                    left: `${leftPct}%`,
+                                                    top: -3,
+                                                    transform: "translateX(-50%)",
+                                                    padding: "1px 6px",
+                                                    borderRadius: 999,
+                                                    background: "#dc2626",
+                                                    color: "#ffffff",
+                                                    fontSize: 10,
+                                                    fontWeight: 700,
+                                                    border: "1.5px solid #fef08a",
+                                                    cursor: "pointer",
+                                                    whiteSpace: "nowrap",
+                                                    zIndex: 5,
+                                                    boxShadow: "0 2px 6px rgba(220,38,38,0.45)",
+                                                }}
+                                            >
+                                                🔥 TIÊM @ {bLbl} · {tStr}
+                                            </button>
+                                        </Tooltip>
+                                    );
+                                })}
                             </div>
                             <div
                                 style={{
@@ -1246,23 +1525,94 @@ export const RunCinemaReplayPlayer: React.FC<RunCinemaReplayPlayerProps> = ({
                     </Space>
                 </Card>
 
-                {/* Main Map + Side / Docked X-Ray Mind Inspector Panel (390px Mobile stacks cleanly below Map) */}
+                {/* Main Map + Side / Docked X-Ray Mind Inspector Panel (Fullscreen Theater expands Canvas 100vw x 100vh!) */}
                 <Row gutter={[12, 12]} align="stretch">
-                    <Col xs={24} lg={showPip ? 15 : 24} style={{ minWidth: 0 }}>
+                    <Col xs={24} lg={showPip && !isFullscreenCanvas ? 15 : 24} style={{ minWidth: 0 }}>
                         <div
-                            data-testid="replay-map-container"
-                            style={{
-                                width: "100%",
-                                maxWidth: "100%",
-                                position: isDesktopDocked ? "sticky" : "relative",
-                                top: isDesktopDocked ? 12 : undefined,
-                                alignSelf: "flex-start",
-                            }}
+                            data-testid={isFullscreenCanvas ? "replay-fullscreen-stage" : "replay-map-container"}
+                            style={
+                                isFullscreenCanvas
+                                    ? {
+                                          position: "fixed",
+                                          inset: 0,
+                                          width: "100vw",
+                                          height: "100dvh",
+                                          zIndex: 1050,
+                                          background: "#0f172a",
+                                          overflow: "hidden",
+                                      }
+                                    : {
+                                          width: "100%",
+                                          maxWidth: "100%",
+                                          position: isDesktopDocked ? "sticky" : "relative",
+                                          top: isDesktopDocked ? 12 : undefined,
+                                          alignSelf: "flex-start",
+                                      }
+                            }
                         >
+                            {isFullscreenCanvas && (
+                                <div
+                                    data-testid="replay-fs-top-bar"
+                                    style={{
+                                        position: "absolute",
+                                        top: 10,
+                                        left: "50%",
+                                        transform: "translateX(-50%)",
+                                        zIndex: 1090,
+                                        display: "flex",
+                                        flexWrap: "wrap",
+                                        justifyContent: "center",
+                                        alignItems: "center",
+                                        gap: 6,
+                                        maxWidth: "calc(100vw - 16px)",
+                                        padding: "6px 10px",
+                                        borderRadius: isMobileViewport ? 14 : 999,
+                                        background: "rgba(15, 23, 42, 0.88)",
+                                        backdropFilter: "blur(10px)",
+                                        border: "1px solid rgba(148, 163, 184, 0.35)",
+                                        boxShadow: "0 8px 24px rgba(0,0,0,0.35)",
+                                    }}
+                                >
+                                    <Tag color="gold" style={{ margin: 0, fontWeight: 700 }}>
+                                        {frame.clock.timeWithSeconds} · Bước {frame.metrics.stepIndex}/{frame.metrics.totalTicks}
+                                    </Tag>
+                                    {!payload.map.image_url && (
+                                        <Segmented
+                                            size="small"
+                                            value={mapViewStyle}
+                                            onChange={(v) => setMapViewStyle(v as MapViewStyle)}
+                                            options={[
+                                                { label: "2.5D", value: "isometric" },
+                                                { label: "3D", value: "3d" },
+                                                { label: "2D", value: "topdown" },
+                                            ]}
+                                        />
+                                    )}
+                                    <Button
+                                        size="small"
+                                        type={fsXRayOpen ? "primary" : "default"}
+                                        data-testid="replay-fs-xray-toggle-btn"
+                                        icon={<EyeOutlined />}
+                                        onClick={() => setFsXRayOpen((prev) => !prev)}
+                                    >
+                                        {fsXRayOpen ? "Ẩn Kính X-Quang" : "Kính X-Quang"}
+                                    </Button>
+                                    <Button
+                                        size="small"
+                                        danger
+                                        data-testid="replay-fs-exit-btn"
+                                        icon={<FullscreenExitOutlined />}
+                                        onClick={exitFullscreenCanvas}
+                                    >
+                                        Thoát (ESC)
+                                    </Button>
+                                </div>
+                            )}
+
                             {effectiveMapViewStyle === "3d" ? (
                                 <React.Suspense
                                     fallback={
-                                        <div style={{ minHeight: 460, display: "flex", alignItems: "center", justifyContent: "center", background: "#f8fafc", borderRadius: 12, border: "1px solid #e2e8f0" }}>
+                                        <div style={{ minHeight: isFullscreenCanvas ? "100vh" : 460, display: "flex", alignItems: "center", justifyContent: "center", background: "#f8fafc", borderRadius: isFullscreenCanvas ? 0 : 12, border: "1px solid #e2e8f0" }}>
                                             <Text type="secondary">Đang tải không gian 3D WebGL...</Text>
                                         </div>
                                     }
@@ -1271,6 +1621,7 @@ export const RunCinemaReplayPlayer: React.FC<RunCinemaReplayPlayerProps> = ({
                                         zones={mappedZones}
                                         checkpoints={payload.checkpoints}
                                         positionedAgents={frame.positionedAgents}
+                                        livePhysicalAssets={frame.physicalAssets ?? livePhysicalAssets}
                                         commArcs={frame.activeCommArcs}
                                         eventBadges={frame.activeEventBadges}
                                         speechBubbles={frame.activeSpeechBubbles}
@@ -1288,6 +1639,7 @@ export const RunCinemaReplayPlayer: React.FC<RunCinemaReplayPlayerProps> = ({
                                         selectedAgentId={activeInspectedAgentId}
                                         scientificTruth={payload.meta.scientific_truth}
                                         aspectRatio={payload.map.map_aspect_ratio}
+                                        minHeight={isFullscreenCanvas && typeof window !== "undefined" ? window.innerHeight : 460}
                                         playing={playing}
                                         liveEvalRef={liveEvalRef}
                                         cameraPoseRef={cameraPoseRef}
@@ -1306,6 +1658,7 @@ export const RunCinemaReplayPlayer: React.FC<RunCinemaReplayPlayerProps> = ({
                                     zones={mappedZones}
                                     checkpoints={payload.checkpoints}
                                     positionedAgents={frame.positionedAgents}
+                                    livePhysicalAssets={frame.physicalAssets ?? livePhysicalAssets}
                                     commArcs={frame.activeCommArcs}
                                     eventBadges={frame.activeEventBadges}
                                     speechBubbles={frame.activeSpeechBubbles}
@@ -1323,6 +1676,7 @@ export const RunCinemaReplayPlayer: React.FC<RunCinemaReplayPlayerProps> = ({
                                     selectedAgentId={activeInspectedAgentId}
                                     scientificTruth={payload.meta.scientific_truth}
                                     aspectRatio={payload.map.map_aspect_ratio}
+                                    minHeight={isFullscreenCanvas && typeof window !== "undefined" ? window.innerHeight : undefined}
                                     playing={playing}
                                     rotation={isoRotation}
                                     onRotationChange={setIsoRotation}
@@ -1378,16 +1732,141 @@ export const RunCinemaReplayPlayer: React.FC<RunCinemaReplayPlayerProps> = ({
                                     onOpenAgentTimeline={onOpenAgentTimeline}
                                 />
                             )}
+
+                            {/* Fullscreen Overlay Toggle Panel: Kính X-Quang Xã hội / Nội tâm */}
+                            {isFullscreenCanvas && fsXRayOpen && (
+                                <div
+                                    data-testid="replay-fs-xray-overlay"
+                                    style={
+                                        isMobileViewport
+                                            ? {
+                                                  position: "fixed",
+                                                  left: 8,
+                                                  right: 8,
+                                                  bottom: "calc(72px + env(safe-area-inset-bottom))",
+                                                  maxHeight: "56dvh",
+                                                  width: "auto",
+                                                  minWidth: 0,
+                                                  zIndex: 1080,
+                                                  overflowY: "auto",
+                                                  overflowX: "hidden",
+                                                  borderRadius: 14,
+                                                  background: "rgba(255, 255, 255, 0.97)",
+                                                  backdropFilter: "blur(10px)",
+                                                  boxShadow: "0 16px 40px rgba(15, 23, 42, 0.36)",
+                                                  border: "1px solid rgba(148, 163, 184, 0.45)",
+                                              }
+                                            : {
+                                                  position: "fixed",
+                                                  top: 62,
+                                                  right: 14,
+                                                  bottom: 76,
+                                                  width: "min(430px, 92vw)",
+                                                  minWidth: 0,
+                                                  zIndex: 1080,
+                                                  overflowY: "auto",
+                                                  overflowX: "hidden",
+                                                  borderRadius: 12,
+                                                  background: "rgba(255, 255, 255, 0.96)",
+                                                  backdropFilter: "blur(10px)",
+                                                  boxShadow: "0 16px 40px rgba(15, 23, 42, 0.36)",
+                                                  border: "1px solid rgba(148, 163, 184, 0.45)",
+                                              }
+                                    }
+                                >
+                                    <DockedMindXRayPanel
+                                        projectId={projectId}
+                                        runId={runId}
+                                        mode="replay"
+                                        selectedAgentId={inspectedAgentId}
+                                        agent={inspectedAgentObj}
+                                        allAgents={frame.positionedAgents.map((p) => p.agent)}
+                                        currentStepIndex={frame.metrics.stepIndex}
+                                        currentClockLabel={frame.clock.timeWithSeconds}
+                                        pipCue={pipCue}
+                                        pipImgUrl={resolvedPipImgUrl}
+                                        webAppEnabled={payload.meta.web_app_enabled}
+                                        webAppName={payload.meta.web_app_name}
+                                        societyItems={societyItems}
+                                        visibleCueEndIdx={visibleCueEndIdx}
+                                        standbySummary={replayStandbySummary}
+                                        onSelectAgent={(aid) => setInspectedAgentId(aid)}
+                                        followAgentId={followAgentId}
+                                        onToggleFollowAgent={(aid) => {
+                                            setFollowAgentId(aid);
+                                            if (aid !== null) setInspectedAgentId(aid);
+                                        }}
+                                        onQuickWhisper={onQuickWhisperAgent}
+                                        onOpenFullTimeline={onOpenAgentTimeline}
+                                        onOpenLightbox={onOpenLightbox}
+                                        onClose={() => setFsXRayOpen(false)}
+                                        scrollBodyMaxHeight={isMobileViewport ? "38dvh" : "calc(100dvh - 260px)"}
+                                    />
+                                </div>
+                            )}
+
+                            {/* Fullscreen Compact Floating Bottom Transport Bar */}
+                            {isFullscreenCanvas && (
+                                <div
+                                    data-testid="replay-fs-transport-bar"
+                                    style={{
+                                        position: "fixed",
+                                        left: isMobileViewport ? 8 : 16,
+                                        right: isMobileViewport ? 8 : 16,
+                                        bottom: "calc(10px + env(safe-area-inset-bottom))",
+                                        zIndex: 1085,
+                                        display: "flex",
+                                        alignItems: "center",
+                                        gap: isMobileViewport ? 8 : 12,
+                                        padding: isMobileViewport ? "6px 10px" : "8px 16px",
+                                        borderRadius: 14,
+                                        background: "rgba(15, 23, 42, 0.9)",
+                                        backdropFilter: "blur(10px)",
+                                        border: "1px solid rgba(56, 189, 248, 0.4)",
+                                        color: "#f8fafc",
+                                    }}
+                                >
+                                    <Button
+                                        size="small"
+                                        type="primary"
+                                        icon={playing ? <PauseOutlined /> : <CaretRightOutlined />}
+                                        onClick={() => setPlaying((p) => !p)}
+                                    >
+                                        {playing ? "Tạm dừng" : "Phát"}
+                                    </Button>
+                                    <div style={{ flex: 1, minWidth: 120 }}>
+                                        <ReplayTimelineScrubber
+                                            min={minPlayheadMs}
+                                            max={Math.max(minPlayheadMs + 1, maxPlayheadMs)}
+                                            value={clampedPlayheadMs}
+                                            playing={playing}
+                                            tzOffset={tzOffset}
+                                            onSeek={(nextMs) => {
+                                                setPlaying(false);
+                                                setPlayheadSync(nextMs);
+                                            }}
+                                        />
+                                    </div>
+                                    <Select
+                                        size="small"
+                                        value={speed}
+                                        onChange={setSpeed}
+                                        style={{ width: 78 }}
+                                        options={[1, 2, 5, 10, 20, 30].map((v) => ({ value: v, label: `${v}×` }))}
+                                    />
+                                </div>
+                            )}
                         </div>
                     </Col>
 
-                    {showPip && (
+                    {showPip && !isFullscreenCanvas && (
                         <Col xs={24} lg={9} style={{ minWidth: 0 }}>
                             <Space direction="vertical" size="small" style={{ width: "100%" }}>
                                 <DockedMindXRayPanel
                                     projectId={projectId}
                                     runId={runId}
                                     mode="replay"
+                                    selectedAgentId={inspectedAgentId}
                                     agent={inspectedAgentObj}
                                     allAgents={frame.positionedAgents.map((p) => p.agent)}
                                     currentStepIndex={frame.metrics.stepIndex}
@@ -1396,6 +1875,9 @@ export const RunCinemaReplayPlayer: React.FC<RunCinemaReplayPlayerProps> = ({
                                     pipImgUrl={resolvedPipImgUrl}
                                     webAppEnabled={payload.meta.web_app_enabled}
                                     webAppName={payload.meta.web_app_name}
+                                    societyItems={societyItems}
+                                    visibleCueEndIdx={visibleCueEndIdx}
+                                    standbySummary={replayStandbySummary}
                                     onSelectAgent={(aid) => setInspectedAgentId(aid)}
                                     followAgentId={followAgentId}
                                     onToggleFollowAgent={(aid) => {
@@ -1410,7 +1892,8 @@ export const RunCinemaReplayPlayer: React.FC<RunCinemaReplayPlayerProps> = ({
                                     }
                                 />
 
-                                {/* Live Ticker at Playhead */}
+                                {/* Live Ticker at Playhead — Auto-hidden when X-Ray is already showing ALL society stream (DEC-R3-03=3A) */}
+                                {inspectedAgentId !== "ALL" && (
                                 <Card
                                     size="small"
                                     data-testid="replay-live-ticker"
@@ -1466,10 +1949,138 @@ export const RunCinemaReplayPlayer: React.FC<RunCinemaReplayPlayerProps> = ({
                                         </div>
                                     )}
                                 </Card>
+                                )}
                             </Space>
                         </Col>
                     )}
                 </Row>
+
+                {/* All-Personas Before <-> After Mid-Run Event Reaction Board */}
+                {!isFullscreenCanvas && payload.agents.length > 0 && (() => {
+                    const firstInj = (payload.injected_events || [])[0];
+                    const baselineTick =
+                        firstInj && payload.ticks.length > 0
+                            ? payload.ticks.find((tk) => tk.t_ms < firstInj.sim_epoch_ms) || payload.ticks[0]
+                            : payload.ticks[0];
+                    const curTick =
+                        payload.ticks.find((tk) => tk.step_index === frame.metrics.stepIndex) ||
+                        payload.ticks[Math.max(0, frame.metrics.stepIndex - 1)];
+                    const zoneNameByKey = new Map(payload.zones.map((z) => [z.zone_key, z.name]));
+                    const isAfterInjection = firstInj ? clampedPlayheadMs >= firstInj.sim_epoch_ms : frame.activeWorldEvents.length > 0;
+                    const bubbleByAgent = new Map<number, string>();
+                    for (const b of frame.activeSpeechBubbles) bubbleByAgent.set(b.agentId, `💬 "${b.text}"`);
+                    for (const tb of frame.activeThoughtBubbles) {
+                        if (!bubbleByAgent.has(tb.agentId)) bubbleByAgent.set(tb.agentId, `💭 ${tb.text}`);
+                    }
+                    const awarenessMeta = (ch?: string | null) => {
+                        if (!isAfterInjection && !ch) return { color: "default", text: "Bình thường (Trước tiêm)" };
+                        if (!ch) return { color: "cyan", text: "⏳ Chưa biết (0% Thần giao)" };
+                        if (ch === "sight" || ch === "direct") return { color: "red", text: "🔥 Trực tiếp / Tâm chấn" };
+                        if (ch === "hearing") return { color: "volcano", text: "🔊 Nghe tiếng nổ / Còi" };
+                        if (ch === "smell") return { color: "orange", text: "💨 Ngửi thấy khói" };
+                        if (ch === "official_warning" || ch === "digital") return { color: "gold", text: "📢 Cảnh báo BQL / Loa" };
+                        return { color: "purple", text: "💬 Lan truyền xã hội" };
+                    };
+
+                    return (
+                        <Card
+                            size="small"
+                            data-testid="replay-all-personas-reaction-board"
+                            title={
+                                <Space wrap size={8}>
+                                    <FireOutlined style={{ color: isAfterInjection ? "#dc2626" : "#2563eb" }} />
+                                    <span>
+                                        Diễn biến Toàn bộ {payload.agents.length} Persona tại Bước {frame.metrics.stepIndex}/{frame.metrics.totalTicks} ({frame.clock.time})
+                                    </span>
+                                    {firstInj && (
+                                        <Tag color={isAfterInjection ? "red" : "green"} style={{ margin: 0 }}>
+                                            {isAfterInjection
+                                                ? `SAU TIÊM (${firstInj.name} @ B${firstInj.applied_tick || "?"} · ${formatReplayClock(firstInj.sim_epoch_ms, tzOffset).time})`
+                                                : `TRƯỚC TIÊM (Sẽ tiêm @ B${firstInj.applied_tick || "?"} · ${formatReplayClock(firstInj.sim_epoch_ms, tzOffset).time})`}
+                                        </Tag>
+                                    )}
+                                </Space>
+                            }
+                            styles={{ body: { padding: 10 } }}
+                        >
+                            <div
+                                style={{
+                                    display: "grid",
+                                    gridTemplateColumns: "repeat(auto-fill, minmax(250px, 1fr))",
+                                    gap: 8,
+                                }}
+                            >
+                                {frame.positionedAgents
+                                    .filter(({ agent }) => agent.lifecycle_status !== "DORMANT_STANDBY")
+                                    .map(({ agent }) => {
+                                    const aidStr = String(agent.agent_id);
+                                    const curA = curTick?.agents?.[aidStr];
+                                    const baseA = baselineTick?.agents?.[aidStr];
+                                    const curStressPct = Math.round((curA?.stress ?? agent.human_state?.stress ?? 0) * 100);
+                                    const baseStressPct = Math.round((baseA?.stress ?? 0) * 100);
+                                    const deltaStress = curStressPct - baseStressPct;
+                                    const aw = awarenessMeta(curA?.awareness_channel);
+                                    const curZoneName = zoneNameByKey.get(agent.current_zone || "") || agent.current_zone || "—";
+                                    const snippet =
+                                        bubbleByAgent.get(agent.agent_id) ||
+                                        (agent.inner_thought ? `💭 ${agent.inner_thought}` : "") ||
+                                        curA?.awareness_summary ||
+                                        agent.current_activity ||
+                                        "Sinh hoạt / Vận hành bình thường";
+                                    const isSelected = inspectedAgentId === agent.agent_id;
+                                    return (
+                                        <div
+                                            key={`pboard-${agent.agent_id}`}
+                                            data-testid={`persona-reaction-card-${agent.agent_id}`}
+                                            onClick={() => setInspectedAgentId(agent.agent_id)}
+                                            style={{
+                                                border: isSelected ? "1.5px solid #2563eb" : deltaStress >= 10 ? "1.5px solid #fca5a5" : "1px solid #e2e8f0",
+                                                background: deltaStress >= 10 ? "#fff5f5" : "#f8fafc",
+                                                borderRadius: 10,
+                                                padding: "8px 10px",
+                                                cursor: "pointer",
+                                            }}
+                                        >
+                                            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
+                                                <Text strong style={{ fontSize: 12.5 }} ellipsis>
+                                                    #{agent.agent_id} {agent.full_name}
+                                                </Text>
+                                                <Tag
+                                                    color={curStressPct >= 50 ? "red" : curStressPct >= 30 ? "orange" : "green"}
+                                                    style={{ margin: 0, fontSize: 11, fontWeight: 700 }}
+                                                >
+                                                    Stress {curStressPct}%{deltaStress > 0 ? ` (▲+${deltaStress}%)` : ""}
+                                                </Tag>
+                                            </div>
+                                            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 4, marginTop: 4, flexWrap: "wrap" }}>
+                                                <Text type="secondary" style={{ fontSize: 11 }} ellipsis>
+                                                    📍 {curZoneName}
+                                                </Text>
+                                                <Tag color={aw.color} style={{ margin: 0, fontSize: 10 }}>
+                                                    {aw.text}
+                                                </Tag>
+                                            </div>
+                                            <div
+                                                style={{
+                                                    marginTop: 5,
+                                                    fontSize: 11.5,
+                                                    color: "#334155",
+                                                    lineHeight: 1.35,
+                                                    display: "-webkit-box",
+                                                    WebkitLineClamp: 2,
+                                                    WebkitBoxOrient: "vertical",
+                                                    overflow: "hidden",
+                                                }}
+                                            >
+                                                {snippet}
+                                            </div>
+                                        </div>
+                                    );
+                                })}
+                            </div>
+                        </Card>
+                    );
+                })()}
             </Space>
 
             {/* Export Video Modal */}

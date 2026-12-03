@@ -217,8 +217,76 @@ class EphemeralPairingTokenManager:
         rows.sort(key=lambda x: x["created_at"], reverse=True)
         return rows
 
+    def exchange_pairing_code(
+        self,
+        *,
+        project_id: str,
+        run_id: str,
+        pairing_code: str,
+    ) -> tuple[bool, str, dict[str, Any] | None]:
+        """Exchange a 6-character pairing code for its signed ephemeral token (enforcing TTL/Lock/Revoke)."""
+        code = str(pairing_code or "").strip().upper()
+        if not code:
+            return False, "INVALID_PAIRING_CODE", None
+        now = time.time()
+        with self._lock:
+            token_id = self._by_code.get(code)
+            if not token_id:
+                return False, "PAIRING_CODE_NOT_FOUND", None
+            rec = self._records.get(token_id)
+            if rec is None or rec.project_id != project_id or rec.run_id != run_id:
+                return False, "TOKEN_SCOPE_MISMATCH", None
+            if rec.revoked:
+                return False, "TOKEN_REVOKED", None
+            if now >= rec.expires_at:
+                return False, "TOKEN_EXPIRED", None
+            if rec.locked:
+                return False, "TOKEN_LOCKED", None
+            out = rec.to_public_dict()
+            out["token"] = f"{rec.token_id}.{int(rec.expires_at)}.{rec.signature}"
+            return True, "OK", out
+
 
 GLOBAL_PAIRING_MANAGER = EphemeralPairingTokenManager()
+
+
+class ShowroomBroadcastHub:
+    """Thread-safe async Pub/Sub hub pushing Presenter Remote directives & Live-Shock VFX to all Kiosk WebSockets."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._subscribers: dict[tuple[str, str], list[tuple[Any, Any]]] = {}
+
+    def subscribe(self, project_id: str, run_id: str, loop: Any, queue: Any) -> None:
+        key = (project_id, run_id)
+        with self._lock:
+            self._subscribers.setdefault(key, []).append((loop, queue))
+
+    def unsubscribe(self, project_id: str, run_id: str, queue: Any) -> None:
+        key = (project_id, run_id)
+        with self._lock:
+            subs = self._subscribers.get(key)
+            if not subs:
+                return
+            self._subscribers[key] = [(lp, q) for (lp, q) in subs if q is not queue]
+            if not self._subscribers[key]:
+                self._subscribers.pop(key, None)
+
+    def broadcast(self, project_id: str, run_id: str, message: dict[str, Any]) -> int:
+        key = (project_id, run_id)
+        with self._lock:
+            subs = list(self._subscribers.get(key) or [])
+        delivered = 0
+        for lp, q in subs:
+            try:
+                lp.call_soon_threadsafe(q.put_nowait, message)
+                delivered += 1
+            except Exception:
+                continue
+        return delivered
+
+
+GLOBAL_SHOWROOM_HUB = ShowroomBroadcastHub()
 
 
 class BoundedFrameQueue:

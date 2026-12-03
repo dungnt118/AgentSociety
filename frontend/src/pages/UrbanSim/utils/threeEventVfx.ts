@@ -225,38 +225,61 @@ export class ThreeEventVfxController {
                     const fg = new THREE.Group();
                     fg.position.set(center.x, 0.6, center.z);
 
-                    const emberCount = 65;
+                    // Glowing blast core + ground shockwave ring for unmistakable 3D fire/explosion visibility
+                    const blastCore = new THREE.Mesh(
+                        new THREE.SphereGeometry(Math.max(2.6, Math.min(5.2, wWorld * 0.22)), 16, 12),
+                        new THREE.MeshBasicMaterial({
+                            color: new THREE.Color(2.2, 0.65, 0.12),
+                            transparent: true,
+                            opacity: 0.72,
+                        })
+                    );
+                    blastCore.position.set(0, 2.2, 0);
+
+                    const blastRing = new THREE.Mesh(
+                        new THREE.RingGeometry(Math.max(3.5, wWorld * 0.28), Math.max(5.0, wWorld * 0.42), 28),
+                        new THREE.MeshBasicMaterial({
+                            color: "#ef4444",
+                            transparent: true,
+                            opacity: 0.58,
+                            side: THREE.DoubleSide,
+                        })
+                    );
+                    blastRing.rotation.x = -Math.PI / 2;
+                    blastRing.position.set(0, 0.25, 0);
+
+                    const emberCount = 110;
                     const ePos = new Float32Array(emberCount * 3);
                     for (let i = 0; i < emberCount; i += 1) {
-                        ePos[i * 3] = (Math.random() - 0.5) * Math.min(8, wWorld * 0.6);
-                        ePos[i * 3 + 1] = Math.random() * 6.5;
-                        ePos[i * 3 + 2] = (Math.random() - 0.5) * Math.min(8, dWorld * 0.6);
+                        ePos[i * 3] = (Math.random() - 0.5) * Math.min(10, wWorld * 0.72);
+                        ePos[i * 3 + 1] = Math.random() * 9.5;
+                        ePos[i * 3 + 2] = (Math.random() - 0.5) * Math.min(10, dWorld * 0.72);
                     }
                     const eGeo = new THREE.BufferGeometry();
                     eGeo.setAttribute("position", new THREE.BufferAttribute(ePos, 3));
                     const embers = new THREE.Points(
                         eGeo,
-                        new THREE.PointsMaterial({ color: "#fb923c", size: 0.72, transparent: true, opacity: 0.92 })
+                        new THREE.PointsMaterial({ color: "#fb923c", size: 0.95, transparent: true, opacity: 0.96 })
                     );
 
-                    const smokeCount = 40;
+                    const smokeCount = 72;
                     const sPos = new Float32Array(smokeCount * 3);
                     for (let i = 0; i < smokeCount; i += 1) {
-                        sPos[i * 3] = (Math.random() - 0.5) * Math.min(9, wWorld * 0.65);
-                        sPos[i * 3 + 1] = 2.5 + Math.random() * 9.5;
-                        sPos[i * 3 + 2] = (Math.random() - 0.5) * Math.min(9, dWorld * 0.65);
+                        sPos[i * 3] = (Math.random() - 0.5) * Math.min(11, wWorld * 0.78);
+                        sPos[i * 3 + 1] = 2.8 + Math.random() * 12.5;
+                        sPos[i * 3 + 2] = (Math.random() - 0.5) * Math.min(11, dWorld * 0.78);
                     }
                     const sGeo = new THREE.BufferGeometry();
                     sGeo.setAttribute("position", new THREE.BufferAttribute(sPos, 3));
                     const smoke = new THREE.Points(
                         sGeo,
-                        new THREE.PointsMaterial({ color: "#334155", size: 1.45, transparent: true, opacity: 0.55 })
+                        new THREE.PointsMaterial({ color: "#1e293b", size: 1.95, transparent: true, opacity: 0.68 })
                     );
 
-                    const light = new THREE.PointLight("#f97316", 3.5 * sev, 24);
-                    light.position.set(0, 3.2, 0);
+                    const light = new THREE.PointLight("#f97316", 4.8 * sev, 32);
+                    light.position.set(0, 4.2, 0);
 
-                    fg.add(embers, smoke, light);
+                    fg.add(blastCore, blastRing, embers, smoke, light);
                     this.fireGroup.add(fg);
                     this.fireNodes.push({ group: fg, embers, smoke, light });
                 } else {

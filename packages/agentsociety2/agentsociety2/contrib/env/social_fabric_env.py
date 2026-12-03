@@ -594,6 +594,12 @@ class SocialFabricEnv(EnvBase):
 
         for aid in sorted(self._personas):
             meta = self._personas[aid]
+            # Exclude standby emergency reserve responders from resident neighbor graph & community chat (FND-R3-01)
+            if (
+                str(meta.get("group_type") or "").upper() == "EMERGENCY_STANDBY"
+                or str(meta.get("activation_mode") or "").lower() == "standby_reserve"
+            ):
+                continue
             zkey = str(meta.get("home_zone") or "LOBBY_MAIN").strip()
             by_zone[zkey].append(aid)
             if str(meta.get("group_type") or "").upper() == "BQL":
@@ -1581,53 +1587,117 @@ class SocialFabricEnv(EnvBase):
                         self._delivered_warning_ids = delivered_warns
 
                     zone_hazards = hdata.get("zone_hazards") if isinstance(hdata.get("zone_hazards"), dict) else {}
-                    for zkey, hz in zone_hazards.items():
-                        if not isinstance(hz, dict) or float(hz.get("hazard_level") or 0.0) <= 0.0:
-                            continue
-                        cues_list = [str(c) for c in (hz.get("sensory_cues") or []) if str(c).strip()]
-                        ev_tag = "+".join(sorted(str(x) for x in (hz.get("active_event_ids") or [])))
-                        cue_msg = "; ".join(cues_list) or f"Dấu hiệu nguy hiểm mức {hz.get('hazard_level')} tại {zkey}."
+                    sensory_exposures = (
+                        hdata.get("agent_sensory_exposures")
+                        if isinstance(hdata.get("agent_sensory_exposures"), dict)
+                        else {}
+                    )
+                    if sensory_exposures:
                         for aid in sorted(self._personas):
-                            if str((locs.get(aid) or {}).get("zone_key") or "") != str(zkey):
+                            exp_list = sensory_exposures.get(str(aid))
+                            if not isinstance(exp_list, list) or not exp_list:
                                 continue
                             als, _ = self._read_agent_life_and_stress(aid)
                             if als in _BLOCKED_LIFE_STATES:
                                 continue
-                            ckey = f"{aid}|{zkey}|{ev_tag}"
-                            if ckey in delivered_cues:
+                            for exp in exp_list:
+                                if not isinstance(exp, dict):
+                                    continue
+                                eid = str(exp.get("event_id") or "")
+                                ch_sense = str(exp.get("channel") or "sight")
+                                ev_zones = [str(z) for z in (exp.get("target_zones") or []) if str(z)]
+                                zkey_eff = ev_zones[0] if ev_zones else str((locs.get(aid) or {}).get("zone_key") or "")
+                                ckey = f"{aid}|{eid}|{ch_sense}"
+                                if ckey in delivered_cues:
+                                    continue
+                                delivered_cues.add(ckey)
+                                sev_val = max(0.5, min(1.0, float(exp.get("severity") or 0.75)))
+                                cue_msg = str(exp.get("sensory_cue") or "").strip() or (
+                                    f"Cảm nhận ({ch_sense}) sự cố {exp.get('event_name') or eid} tại {zkey_eff}."
+                                )
+                                cue_item = self._register_or_forward_item(
+                                    actor_id=aid,
+                                    topic=f"Dấu hiệu hiện trường ({zkey_eff})",
+                                    content=cue_msg,
+                                    source_channel=f"sensory_{ch_sense}",
+                                    credibility=0.95,
+                                    urgency=max(0.72, sev_val),
+                                )
+                                self._direct_messages[aid].append(
+                                    {
+                                        "dm_id": self._next_dm_seq,
+                                        "channel": f"sensory_{ch_sense}",
+                                        "sender_id": aid,
+                                        "recipient_id": aid,
+                                        "item_id": cue_item["item_id"],
+                                        "content": cue_msg,
+                                        "tick": self._step_idx,
+                                    }
+                                )
+                                self._next_dm_seq += 1
+                                self._emit_social_event(
+                                    aid=aid,
+                                    action="padm_cue_received",
+                                    summary=f"Nhận dấu hiệu PADM ({ch_sense}, cách {exp.get('distance_pct', 0)}%) tại {zkey_eff}: {cue_msg[:100]}",
+                                    details={
+                                        "phase_order": self.STEP_PHASE_ORDER,
+                                        "event_id": eid,
+                                        "zone_key": zkey_eff,
+                                        "channel": ch_sense,
+                                        "distance_pct": exp.get("distance_pct"),
+                                        "item_id": cue_item["item_id"],
+                                        "hazard_level": sev_val,
+                                    },
+                                )
+                    else:
+                        for zkey, hz in zone_hazards.items():
+                            if not isinstance(hz, dict) or float(hz.get("hazard_level") or 0.0) <= 0.0:
                                 continue
-                            delivered_cues.add(ckey)
-                            cue_item = self._register_or_forward_item(
-                                actor_id=aid,
-                                topic=f"Dấu hiệu hiện trường ({zkey})",
-                                content=cue_msg,
-                                source_channel="sensory_cue",
-                                credibility=0.95,
-                                urgency=max(0.7, min(1.0, float(hz.get("hazard_level") or 0.7))),
-                            )
-                            self._direct_messages[aid].append(
-                                {
-                                    "dm_id": self._next_dm_seq,
-                                    "channel": "sensory_cue",
-                                    "sender_id": aid,
-                                    "recipient_id": aid,
-                                    "item_id": cue_item["item_id"],
-                                    "content": cue_msg,
-                                    "tick": self._step_idx,
-                                }
-                            )
-                            self._next_dm_seq += 1
-                            self._emit_social_event(
-                                aid=aid,
-                                action="padm_cue_received",
-                                summary=f"Nhận dấu hiệu PADM trực tiếp tại {zkey}: {cue_msg[:100]}",
-                                details={
-                                    "phase_order": self.STEP_PHASE_ORDER,
-                                    "zone_key": zkey,
-                                    "item_id": cue_item["item_id"],
-                                    "hazard_level": hz.get("hazard_level"),
-                                },
-                            )
+                            cues_list = [str(c) for c in (hz.get("sensory_cues") or []) if str(c).strip()]
+                            ev_tag = "+".join(sorted(str(x) for x in (hz.get("active_event_ids") or [])))
+                            cue_msg = "; ".join(cues_list) or f"Dấu hiệu nguy hiểm mức {hz.get('hazard_level')} tại {zkey}."
+                            for aid in sorted(self._personas):
+                                if str((locs.get(aid) or {}).get("zone_key") or "") != str(zkey):
+                                    continue
+                                als, _ = self._read_agent_life_and_stress(aid)
+                                if als in _BLOCKED_LIFE_STATES:
+                                    continue
+                                ckey = f"{aid}|{zkey}|{ev_tag}"
+                                if ckey in delivered_cues:
+                                    continue
+                                delivered_cues.add(ckey)
+                                cue_item = self._register_or_forward_item(
+                                    actor_id=aid,
+                                    topic=f"Dấu hiệu hiện trường ({zkey})",
+                                    content=cue_msg,
+                                    source_channel="sensory_cue",
+                                    credibility=0.95,
+                                    urgency=max(0.7, min(1.0, float(hz.get("hazard_level") or 0.7))),
+                                )
+                                self._direct_messages[aid].append(
+                                    {
+                                        "dm_id": self._next_dm_seq,
+                                        "channel": "sensory_cue",
+                                        "sender_id": aid,
+                                        "recipient_id": aid,
+                                        "item_id": cue_item["item_id"],
+                                        "content": cue_msg,
+                                        "tick": self._step_idx,
+                                    }
+                                )
+                                self._next_dm_seq += 1
+                                self._emit_social_event(
+                                    aid=aid,
+                                    action="padm_cue_received",
+                                    summary=f"Nhận dấu hiệu PADM trực tiếp tại {zkey}: {cue_msg[:100]}",
+                                    details={
+                                        "phase_order": self.STEP_PHASE_ORDER,
+                                        "zone_key": zkey,
+                                        "channel": "sight",
+                                        "item_id": cue_item["item_id"],
+                                        "hazard_level": hz.get("hazard_level"),
+                                    },
+                                )
 
                     for warn in hdata.get("official_warnings") or []:
                         if not isinstance(warn, dict):

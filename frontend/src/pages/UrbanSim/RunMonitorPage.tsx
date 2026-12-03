@@ -69,7 +69,7 @@ import {
     WhisperRecordItem,
 } from "../../services/urbanSimApi";
 import { CompetencyEvaluationTab } from "./components/CompetencyEvaluationTab";
-import { DockedMindXRayPanel } from "./components/DockedMindXRayPanel";
+import { DockedMindXRayPanel, SocietyXRayItem } from "./components/DockedMindXRayPanel";
 import { PersonaTimelineDrawer } from "./components/PersonaTimelineDrawer";
 import { RunCinemaReplayPlayer } from "./components/RunCinemaReplayPlayer";
 import { RunResearchDashboardsTab } from "./components/RunResearchDashboardsTab";
@@ -386,7 +386,9 @@ export default function RunMonitorPage() {
     const [whisperBranch, setWhisperBranch] = useState("nhanh_g4_phan_thuc_te");
     const [whisperBusy, setWhisperBusy] = useState(false);
     const [whisperHistory, setWhisperHistory] = useState<WhisperRecordItem[]>([]);
-    const [liveSelectedAgentId, setLiveSelectedAgentId] = useState<number | null>(null);
+    const [liveSelectedAgentId, setLiveSelectedAgentId] = useState<number | "ALL">("ALL");
+    const [liveXRayOpen, setLiveXRayOpen] = useState<boolean>(true);
+    const [syncStandbyBusy, setSyncStandbyBusy] = useState<boolean>(false);
     const [replayRefreshNonce, setReplayRefreshNonce] = useState<number>(0);
 
     const latestSeqRef = useRef<number>(0);
@@ -941,8 +943,42 @@ export default function RunMonitorPage() {
             });
         }
     }
+    const liveCanvasSelectedAgentId: number | null =
+        liveSelectedAgentId === "ALL" ? null : liveSelectedAgentId;
     const liveSelectedAgentObj =
-        liveSelectedAgentId !== null ? agentByIdMap.get(liveSelectedAgentId) || null : null;
+        liveSelectedAgentId !== "ALL" ? agentByIdMap.get(liveSelectedAgentId) || null : null;
+
+    const liveSocietyItems: SocietyXRayItem[] = events.map((ev) => {
+        const ag = ev.agent_id !== null ? agentByIdMap.get(ev.agent_id) : undefined;
+        const actLower = String(ev.action || "").toLowerCase();
+        const isStandby =
+            ag?.group_type === "EMERGENCY_STANDBY" ||
+            actLower.includes("standby") ||
+            actLower.includes("emergency_response") ||
+            actLower.includes("call_emergency");
+        const isAlert =
+            ev.stream === "WORLD" ||
+            ev.stream === "INCIDENT" ||
+            actLower.includes("evacuate") ||
+            actLower.includes("inject") ||
+            isStandby;
+        return {
+            id: `ev-${ev.seq}`,
+            seq: ev.seq,
+            clock_label: formatEventSimTime(ev.sim_time) || `#${ev.seq}`,
+            agent_id: ev.agent_id,
+            agent_name: ev.agent_name || ag?.full_name || "Hệ thống",
+            group_type: ag?.group_type || (ev.agent_id === null ? "SYSTEM" : "RESIDENT"),
+            avatar_icon: ag?.avatar_icon || undefined,
+            stream: ev.stream,
+            action: ev.action,
+            summary: ev.summary || ev.action,
+            zone_key: ag?.current_zone || null,
+            ok: ev.ok,
+            is_alert: isAlert,
+            is_standby_dispatch: isStandby,
+        };
+    });
 
     const incidentColumns: ColumnsType<UrbanIncident> = [
         { title: "Mã", dataIndex: "incident_id", key: "incident_id", width: 95 },
@@ -1285,6 +1321,8 @@ export default function RunMonitorPage() {
                                 </Button>
                                 {["CREATED", "STARTING", "RUNNING", "PAUSING", "PAUSED"].includes(run.status) && (
                                     <Button
+                                        data-testid="run-inject-event-btn"
+                                        danger
                                         icon={<ThunderboltOutlined />}
                                         onClick={() => void openInjectDrawer()}
                                     >
@@ -1293,6 +1331,7 @@ export default function RunMonitorPage() {
                                 )}
                                 {["STARTING", "RUNNING"].includes(run.status) && (
                                     <Button
+                                        data-testid="run-pause-btn"
                                         icon={<PauseOutlined />}
                                         loading={actionBusy}
                                         onClick={() => void handleControl("pause")}
@@ -1302,6 +1341,7 @@ export default function RunMonitorPage() {
                                 )}
                                 {["PAUSED", "FAILED", "COMPLETED_WITH_ERRORS"].includes(run.status) && (
                                     <Button
+                                        data-testid="run-resume-btn"
                                         type="primary"
                                         icon={<CaretRightOutlined />}
                                         loading={actionBusy}
@@ -1318,6 +1358,18 @@ export default function RunMonitorPage() {
                                     onClick={() => setActiveTab("replay")}
                                 >
                                     {isMobile ? "Xem lại" : "Xem lại Video (Replay)"}
+                                </Button>
+                                <Button
+                                    data-testid="monitor-open-showroom-btn"
+                                    onClick={() => navigate(`/urban-sim/${projectId}/runs/${runId}/showroom`)}
+                                >
+                                    {isMobile ? "Showroom" : "Trình diễn Showroom (Kiosk)"}
+                                </Button>
+                                <Button
+                                    data-testid="monitor-open-remote-btn"
+                                    onClick={() => navigate(`/urban-sim/${projectId}/runs/${runId}/remote`)}
+                                >
+                                    {isMobile ? "Remote" : "Điều khiển iPad/Mobile"}
                                 </Button>
                                 <Button icon={<ReloadOutlined />} onClick={() => void fetchIncremental(true)}>
                                     Làm mới
@@ -1563,20 +1615,33 @@ export default function RunMonitorPage() {
                                 children: (
                                     <Space direction="vertical" size="middle" style={{ width: "100%" }}>
                                         <Row gutter={[12, 12]} align="stretch">
-                                            <Col xs={24} lg={liveSelectedAgentObj ? 15 : 24} style={{ minWidth: 0 }}>
+                                            <Col xs={24} lg={liveXRayOpen ? 15 : 24} style={{ minWidth: 0 }}>
                                                 <div
                                                     data-testid="live-map-sticky-container"
                                                     style={{
                                                         width: "100%",
                                                         position:
-                                                            isDesktopDocked && liveSelectedAgentObj
+                                                            isDesktopDocked && liveXRayOpen
                                                                 ? "sticky"
                                                                 : "relative",
                                                         top:
-                                                            isDesktopDocked && liveSelectedAgentObj ? 12 : undefined,
+                                                            isDesktopDocked && liveXRayOpen ? 12 : undefined,
                                                         alignSelf: "flex-start",
                                                     }}
                                                 >
+                                                    {!liveXRayOpen && (
+                                                        <div style={{ marginBottom: 8, textAlign: "right" }}>
+                                                            <Button
+                                                                size="small"
+                                                                type="primary"
+                                                                ghost
+                                                                data-testid="live-open-xray-btn"
+                                                                onClick={() => setLiveXRayOpen(true)}
+                                                            >
+                                                                🌐 Mở Kính X-Quang Xã hội
+                                                            </Button>
+                                                        </div>
+                                                    )}
                                                     <UrbanZoneMap
                                                         projectId={projectId}
                                                         runId={runId}
@@ -1592,7 +1657,7 @@ export default function RunMonitorPage() {
                                                         wsStreamConnected={wsStreamConnected}
                                                         replayCommArcs={liveCommArcs}
                                                         speechBubbles={liveSpeechBubbles}
-                                                        selectedAgentId={liveSelectedAgentId}
+                                                        selectedAgentId={liveCanvasSelectedAgentId}
                                                         simClockHour={displayClock?.hour ?? null}
                                                         scientificTruth={scientific_truth ?? null}
                                                         visualSimEpochMs={
@@ -1600,30 +1665,36 @@ export default function RunMonitorPage() {
                                                                 ? (liveClockOverride?.visualEpochMs ?? currentSimParsed?.epochMs ?? null)
                                                                 : (currentSimParsed?.epochMs ?? null)
                                                         }
-                                                        onSelectAgent={(aid) => setLiveSelectedAgentId(aid)}
+                                                        onSelectAgent={(aid) => {
+                                                            setLiveSelectedAgentId(aid);
+                                                            setLiveXRayOpen(true);
+                                                        }}
                                                         onQuickWhisperAgent={(ag) => void handleQuickWhisperAgent(ag)}
                                                         onOpenAgentTimeline={openPersonaTimeline}
                                                         onMapUpdated={() => void fetchIncremental(true)}
                                                     />
                                                 </div>
                                             </Col>
-                                            {liveSelectedAgentObj && (
+                                            {liveXRayOpen && (
                                                 <Col xs={24} lg={9} style={{ minWidth: 0 }}>
                                                     <DockedMindXRayPanel
                                                         projectId={projectId}
                                                         runId={runId}
                                                         mode="live"
+                                                        selectedAgentId={liveSelectedAgentId}
                                                         agent={liveSelectedAgentObj}
                                                         allAgents={agent_statuses}
                                                         currentStepIndex={run.step_count}
                                                         currentClockLabel={displayClock?.time}
                                                         webAppEnabled={project.web_app_enabled}
                                                         webAppName={webAppName}
+                                                        societyItems={liveSocietyItems}
+                                                        standbySummary={runState?.standby_summary ?? null}
                                                         onSelectAgent={(aid) => setLiveSelectedAgentId(aid)}
                                                         onQuickWhisper={(ag) => void handleQuickWhisperAgent(ag)}
                                                         onOpenFullTimeline={openPersonaTimeline}
                                                         onOpenLightbox={openLightbox}
-                                                        onClose={() => setLiveSelectedAgentId(null)}
+                                                        onClose={() => setLiveXRayOpen(false)}
                                                         scrollBodyMaxHeight={
                                                             isDesktopDocked
                                                                 ? "clamp(340px, calc(100vh - 350px), 470px)"
@@ -1724,6 +1795,7 @@ export default function RunMonitorPage() {
                                         runId={runId}
                                         runStatus={run.status}
                                         runStepCount={run.step_count}
+                                        livePhysicalAssets={physical_assets ?? null}
                                         externalRefreshNonce={replayRefreshNonce}
                                         onOpenAgentTimeline={openPersonaTimeline}
                                         onOpenLightbox={openLightbox}
@@ -2310,12 +2382,12 @@ export default function RunMonitorPage() {
                 open={injectDrawerOpen}
                 onClose={() => setInjectDrawerOpen(false)}
             >
-                <Space direction="vertical" size="middle" style={{ width: "100%" }}>
+                <Space direction="vertical" size="middle" style={{ width: "100%" }} data-testid="inject-drawer">
                     <Alert
                         type="info"
                         showIcon
-                        message="Áp tại biên tick kế tiếp (PENDING → APPLIED@tick)"
-                        description="Hỗ trợ bơm cả khi RUNNING, PAUSING hoặc PAUSED. Mỗi lệnh có command_id duy nhất nên không bị áp trùng nếu restart/resume."
+                        message={`Mốc hiện tại: Bước ${run.step_count}/${run.total_steps}${sim_clock?.current_sim_time ? ` (${formatEventSimTime(sim_clock.current_sim_time)})` : ""} → Áp tại Bước ${run.step_count + 1}`}
+                        description="Hỗ trợ bơm giữa chừng khi RUNNING, PAUSING hoặc PAUSED. Mỗi lệnh có command_id duy nhất (PENDING → APPLIED@tick) để kiểm chứng diễn biến Trước ↔ Sau."
                     />
                     <div>
                         <Text strong>Tầng tiêm sự kiện vi mô (4 Tầng · AC-04):</Text>
@@ -2336,6 +2408,7 @@ export default function RunMonitorPage() {
                     <div>
                         <Text strong>Chọn Mẫu sự kiện:</Text>
                         <Select
+                            data-testid="inject-template-select"
                             style={{ width: "100%", marginTop: 4 }}
                             value={injectTemplateKey}
                             onChange={setInjectTemplateKey}
@@ -2345,6 +2418,7 @@ export default function RunMonitorPage() {
                                     : [
                                           { value: "flood_basement_b1", label: "Ngập hầm B1 (flood_basement_b1)" },
                                           { value: "apartment_fire", label: "Cháy căn hộ (apartment_fire)" },
+                                          { value: "gas_explosion", label: "Sự cố rò rỉ / Cháy nổ kỹ thuật (gas_explosion)" },
                                           { value: "power_water_outage", label: "Mất điện / nước (power_water_outage)" },
                                       ]
                             }
@@ -2353,6 +2427,7 @@ export default function RunMonitorPage() {
                     <div>
                         <Text strong>Khu vực ảnh hưởng:</Text>
                         <Select
+                            data-testid="inject-zones-select"
                             mode="multiple"
                             style={{ width: "100%", marginTop: 4 }}
                             placeholder="Mặc định chọn Zone đầu tiên nếu bỏ trống"
@@ -2361,6 +2436,101 @@ export default function RunMonitorPage() {
                             options={zones.map((z) => ({ value: z.zone_key, label: `${z.name} (${z.zone_key})` }))}
                         />
                     </div>
+                    {/* Pre-Injection Occupancy & Standby Readiness Card (WI-R3-04) */}
+                    {(() => {
+                        const targetSet = new Set(injectZones);
+                        const activeInside = agent_statuses.filter(
+                            (a) =>
+                                a.lifecycle_status !== "DORMANT_STANDBY" &&
+                                targetSet.has(a.current_zone)
+                        );
+                        const residentsInside = activeInside.filter((a) => a.group_type === "RESIDENT");
+                        const bqlInside = activeInside.filter((a) => a.group_type === "BQL");
+                        const hasResidentialTarget = zones.some(
+                            (z) =>
+                                targetSet.has(z.zone_key) &&
+                                (z.zone_type === "TOWER" || z.zone_type === "RESIDENTIAL" || z.zone_key.startsWith("TOWER_"))
+                        );
+                        const selectedTpl = eventTemplates.find((t) => t.template_key === injectTemplateKey);
+                        const standbySpecs = selectedTpl?.standby_roster || [];
+                        const standbySummary = runState?.standby_summary;
+                        return (
+                            <Card
+                                size="small"
+                                data-testid="inject-occupancy-readiness-card"
+                                title="🎯 Kiểm tra Sẵn sàng Hiện trường & Lực lượng 114/115"
+                                style={{ background: "#f8fafc", borderColor: "#cbd5e1" }}
+                            >
+                                <Space direction="vertical" size={6} style={{ width: "100%" }}>
+                                    <div style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 6, fontSize: 12 }}>
+                                        <span>
+                                            Hiện có tại vùng tiêm:{" "}
+                                            <Text strong style={{ color: residentsInside.length > 0 ? "#15803d" : "#b91c1c" }}>
+                                                {residentsInside.length} Cư dân
+                                            </Text>{" "}
+                                            · <Text strong>{bqlInside.length} BQL</Text>
+                                        </span>
+                                        {standbySummary && (
+                                            <Tag color={standbySummary.total_standby_agents > 0 ? "green" : "orange"} style={{ margin: 0 }}>
+                                                🚨 Dự phòng: {standbySummary.total_standby_agents} nhân sự ({standbySummary.dormant_count} chờ lệnh)
+                                            </Tag>
+                                        )}
+                                    </div>
+                                    {hasResidentialTarget && residentsInside.length === 0 && (
+                                        <Alert
+                                            type="warning"
+                                            showIcon
+                                            message="Tòa căn hộ đích hiện có 0 cư dân bên trong!"
+                                            description="Nếu tiêm lúc này, cư dân tòa này sẽ không ở tâm chấn. Khuyến nghị chạy chế độ Toàn cư dân (tắt Pilot Mode) hoặc chọn tòa đang có cư dân."
+                                        />
+                                    )}
+                                    {standbySpecs.length > 0 && (
+                                        <div style={{ fontSize: 11.5 }}>
+                                            <Text strong style={{ display: "block", marginBottom: 4 }}>
+                                                Đội dự phòng khai báo kèm mẫu sự kiện ({standbySpecs.length}):
+                                            </Text>
+                                            <Space wrap size={[4, 4]}>
+                                                {standbySpecs.map((u) => (
+                                                    <Tag key={u.unit_key} color="volcano" style={{ margin: 0 }}>
+                                                        {u.category === "medical" ? "🚑" : "🚒"} {u.label}
+                                                    </Tag>
+                                                ))}
+                                            </Space>
+                                            {selectedTpl && projectId && (
+                                                <div style={{ marginTop: 6 }}>
+                                                    <Button
+                                                        size="small"
+                                                        loading={syncStandbyBusy}
+                                                        data-testid="inject-sync-standby-btn"
+                                                        onClick={async () => {
+                                                            setSyncStandbyBusy(true);
+                                                            try {
+                                                                const res = await urbanSimApi.syncEventTemplateStandby(
+                                                                    projectId,
+                                                                    selectedTpl.id
+                                                                );
+                                                                message.success(
+                                                                    `Đã đồng bộ lực lượng dự phòng (+${res.created_personas} nhân sự, +${res.created_vehicles} phương tiện).`
+                                                                );
+                                                            } catch (err) {
+                                                                message.error(
+                                                                    err instanceof Error ? err.message : "Đồng bộ thất bại"
+                                                                );
+                                                            } finally {
+                                                                setSyncStandbyBusy(false);
+                                                            }
+                                                        }}
+                                                    >
+                                                        🔄 Đồng bộ lực lượng dự phòng vào dự án
+                                                    </Button>
+                                                </div>
+                                            )}
+                                        </div>
+                                    )}
+                                </Space>
+                            </Card>
+                        );
+                    })()}
                     <div>
                         <Text strong>Chốt đóng cửa thêm (tùy chọn):</Text>
                         <Select
@@ -2478,15 +2648,17 @@ export default function RunMonitorPage() {
                         />
                     </div>
                     <div>
-                        <Text strong>Ghi chú (tùy chọn):</Text>
+                        <Text strong>Ghi chú thời điểm / kịch bản (tùy chọn):</Text>
                         <Input
+                            data-testid="inject-note-input"
                             style={{ marginTop: 4 }}
                             value={injectNote}
                             onChange={(e) => setInjectNote(e.target.value)}
-                            placeholder="vd: Giả lập mưa lớn 09:30"
+                            placeholder="vd: Tiêm giữa chừng lúc 08:20 (Bước 3): Cháy nổ Tháp ZA"
                         />
                     </div>
                     <Button
+                        data-testid="inject-drawer-submit-btn"
                         type="primary"
                         danger
                         icon={<ThunderboltOutlined />}
@@ -2504,8 +2676,15 @@ export default function RunMonitorPage() {
                             <Space direction="vertical" size={6} style={{ width: "100%" }}>
                                 {[...(world_events?.pending_commands || []), ...(world_events?.applied_commands || [])].map((cmd) => (
                                     <div key={cmd.command_id} style={{ fontSize: 12, borderBottom: "1px solid #f1f5f9", paddingBottom: 4 }}>
-                                        <Tag color={cmd.status === "APPLIED" ? "green" : "orange"}>{cmd.status}{cmd.applied_tick ? `@tick${cmd.applied_tick}` : ""}</Tag>
+                                        <Tag color={cmd.status === "APPLIED" ? "green" : "orange"}>
+                                            {cmd.status}
+                                            {cmd.applied_tick ? `@B${cmd.applied_tick}` : ""}
+                                            {cmd.applied_sim_time ? ` · ${formatEventSimTime(cmd.applied_sim_time)}` : ""}
+                                        </Tag>
                                         <Text code>{cmd.template_key}</Text> → {(cmd.target_zones || []).join(", ") || "mặc định"}
+                                        {cmd.note ? (
+                                            <div style={{ fontSize: 11, color: "#64748b", marginTop: 2 }}>{cmd.note}</div>
+                                        ) : null}
                                     </div>
                                 ))}
                             </Space>

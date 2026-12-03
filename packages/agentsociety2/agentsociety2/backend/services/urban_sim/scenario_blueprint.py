@@ -213,6 +213,9 @@ def build_scenario_blueprint_v2(
                 "role_title": p.role_title,
                 "department": p.department,
                 "group_type": p.group_type,
+                "activation_mode": getattr(p, "activation_mode", "always_active") or "always_active",
+                "bound_event_templates": _safe_json_loads(getattr(p, "bound_event_templates_json", "[]"), []),
+                "assigned_vehicle_key": getattr(p, "assigned_vehicle_key", None),
                 "software_access_enabled": bool(p.software_access_enabled),
                 "is_pilot_member": bool(p.is_pilot_member),
                 "is_active": bool(p.is_active),
@@ -253,6 +256,9 @@ def build_scenario_blueprint_v2(
                 "asset_key": v.asset_key,
                 "name": v.name,
                 "vehicle_type": v.vehicle_type,
+                "vehicle_subtype": getattr(v, "vehicle_subtype", "general") or "general",
+                "standby_only": bool(getattr(v, "standby_only", False)),
+                "bound_event_templates": _safe_json_loads(getattr(v, "bound_event_templates_json", "[]"), []),
                 "icon_emoji": v.icon_emoji,
                 "zone_key": v.zone_key,
                 "x_pct": float(v.x_pct),
@@ -274,6 +280,7 @@ def build_scenario_blueprint_v2(
                 "description": et.description or "",
                 "severity_default": float(et.severity_default),
                 "phases": _safe_json_loads(et.phases_json, []),
+                "standby_roster": _safe_json_loads(getattr(et, "standby_roster_json", "[]"), []),
             }
             for et in event_templates
         ],
@@ -632,6 +639,12 @@ def _apply_entities_in_tx(
                 row.role_title = str(pdata.get("role_title") or row.role_title)
                 row.department = str(pdata.get("department") or row.department)
                 row.group_type = str(pdata.get("group_type") or row.group_type)
+                if pdata.get("activation_mode") is not None:
+                    row.activation_mode = str(pdata["activation_mode"])
+                if isinstance(pdata.get("bound_event_templates"), list):
+                    row.bound_event_templates_json = json.dumps(pdata["bound_event_templates"], ensure_ascii=False)
+                if "assigned_vehicle_key" in pdata:
+                    row.assigned_vehicle_key = pdata.get("assigned_vehicle_key")
                 row.home_zone = str(pdata.get("home_zone") or row.home_zone)
                 row.is_active = bool(pdata.get("is_active", row.is_active))
                 row.is_pilot_member = bool(pdata.get("is_pilot_member", row.is_pilot_member))
@@ -654,6 +667,9 @@ def _apply_entities_in_tx(
                         role_title=str(pdata.get("role_title") or "Cư dân"),
                         department=str(pdata.get("department") or "Cư dân"),
                         group_type=str(pdata.get("group_type") or "RESIDENT"),
+                        activation_mode=str(pdata.get("activation_mode") or "always_active"),
+                        bound_event_templates_json=json.dumps(pdata.get("bound_event_templates") or [], ensure_ascii=False),
+                        assigned_vehicle_key=pdata.get("assigned_vehicle_key"),
                         software_access_enabled=bool(pdata.get("software_access_enabled", False)),
                         is_pilot_member=bool(pdata.get("is_pilot_member", False)),
                         is_active=bool(pdata.get("is_active", True)),
@@ -741,6 +757,10 @@ def _apply_entities_in_tx(
                 row.asset_key = str(vdata.get("asset_key") or row.asset_key)
                 row.name = str(vdata.get("name") or row.name)
                 row.vehicle_type = str(vdata.get("vehicle_type") or row.vehicle_type)
+                row.vehicle_subtype = str(vdata.get("vehicle_subtype") or getattr(row, "vehicle_subtype", "general") or "general")
+                row.standby_only = bool(vdata.get("standby_only", getattr(row, "standby_only", False)))
+                if isinstance(vdata.get("bound_event_templates"), list):
+                    row.bound_event_templates_json = json.dumps(vdata["bound_event_templates"], ensure_ascii=False)
                 row.icon_emoji = str(vdata.get("icon_emoji") or row.icon_emoji)
                 row.zone_key = str(vdata.get("zone_key") or row.zone_key)
                 row.x_pct = float(vdata.get("x_pct", row.x_pct))
@@ -761,6 +781,9 @@ def _apply_entities_in_tx(
                         asset_key=str(vdata.get("asset_key") or "service_ev"),
                         name=str(vdata.get("name") or vc),
                         vehicle_type=str(vdata.get("vehicle_type") or "service_ev"),
+                        vehicle_subtype=str(vdata.get("vehicle_subtype") or "general"),
+                        standby_only=bool(vdata.get("standby_only", False)),
+                        bound_event_templates_json=json.dumps(vdata.get("bound_event_templates") or [], ensure_ascii=False),
                         icon_emoji=str(vdata.get("icon_emoji") or "🚗"),
                         zone_key=str(vdata.get("zone_key") or "LOBBY_MAIN"),
                         x_pct=float(vdata.get("x_pct", 50.0)),
@@ -791,6 +814,7 @@ def _apply_entities_in_tx(
                 continue
             seen_et.add(tk)
             phases_json = json.dumps(etdata.get("phases") or [], ensure_ascii=False)
+            standby_roster_json = json.dumps(etdata.get("standby_roster") or [], ensure_ascii=False)
             if tk in existing_et:
                 row = existing_et[tk]
                 row.name = str(etdata.get("name") or row.name)
@@ -798,6 +822,8 @@ def _apply_entities_in_tx(
                 row.description = str(etdata.get("description") or "")
                 row.severity_default = float(etdata.get("severity_default", row.severity_default))
                 row.phases_json = phases_json
+                if "standby_roster" in etdata:
+                    row.standby_roster_json = standby_roster_json
                 row.updated_at = _utcnow_iso()
                 session.add(row)
             else:
@@ -810,6 +836,7 @@ def _apply_entities_in_tx(
                         description=str(etdata.get("description") or ""),
                         severity_default=float(etdata.get("severity_default", 0.7)),
                         phases_json=phases_json,
+                        standby_roster_json=standby_roster_json,
                     )
                 )
         if replace:

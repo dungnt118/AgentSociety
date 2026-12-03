@@ -903,6 +903,58 @@ export interface UrbanSimSkillOption {
     applies_to?: Record<string, unknown> | null;
 }
 
+export interface StandbyPersonaSpec {
+    unit_key: string;
+    full_name: string;
+    role_code: string;
+    role_title: string;
+    department?: string;
+    avatar_icon?: string;
+    domain_knowledge_prompt?: string;
+}
+
+export interface StandbyVehicleSpec {
+    vehicle_code: string;
+    asset_key: string;
+    name: string;
+    vehicle_type?: string;
+    vehicle_subtype: "fire_truck" | "ambulance" | "rescue_van" | "police_car" | "general" | string;
+    icon_emoji?: string;
+    speed_mps?: number;
+    capacity?: number;
+}
+
+export interface StandbyResponderSpec {
+    unit_key: string;
+    label: string;
+    category: "fire_rescue" | "medical" | "security_police" | "utility_rescue" | string;
+    dispatch_trigger?: "hybrid" | "auto_alarm" | "manual_call" | string;
+    min_severity?: number;
+    dispatch_delay_ticks?: number;
+    entry_zone?: string;
+    hazard_mitigation_rate?: number;
+    cooldown_ticks?: number;
+    personas?: StandbyPersonaSpec[];
+    vehicles?: StandbyVehicleSpec[];
+}
+
+export interface StandbySummaryInfo {
+    total_standby_agents: number;
+    dormant_count: number;
+    dispatched_count: number;
+    on_scene_count: number;
+    standing_down_count: number;
+    units: Array<{
+        agent_id: number;
+        unit_key?: string;
+        category?: string;
+        status: string;
+        target_zone?: string | null;
+        vehicle_code?: string | null;
+        dispatched_by?: string | null;
+    }>;
+}
+
 export interface UrbanSimPersona {
     id: string;
     project_id: string;
@@ -911,7 +963,10 @@ export interface UrbanSimPersona {
     role_code: string;
     role_title: string;
     department: string;
-    group_type: "BQL" | "RESIDENT";
+    group_type: "BQL" | "RESIDENT" | "EMERGENCY_STANDBY";
+    activation_mode?: "always_active" | "standby_reserve" | string;
+    bound_event_templates?: string[];
+    assigned_vehicle_key?: string | null;
     software_access_enabled: boolean;
     is_pilot_member: boolean;
     is_active: boolean;
@@ -1420,7 +1475,9 @@ export interface AgentStatusRow {
     role_code: string;
     role_title: string;
     department: string;
-    group_type: "BQL" | "RESIDENT";
+    group_type: "BQL" | "RESIDENT" | "EMERGENCY_STANDBY";
+    activation_mode?: "always_active" | "standby_reserve" | string;
+    lifecycle_status?: "ACTIVE" | "DORMANT_STANDBY" | "DISPATCHED" | "EN_ROUTE" | "ON_SCENE" | "STANDING_DOWN" | string;
     software_access_enabled: boolean;
     avatar_icon?: string | null;
     current_zone: string;
@@ -1473,6 +1530,8 @@ export interface AgentStatusRow {
     attention_narrowed?: boolean;
     routine_disrupted?: boolean;
     routine_disruption_reason?: string | null;
+    awareness_channel?: string | null;
+    awareness_summary?: string | null;
     reflection_flash?: AgentReflectionFlash | null;
     whisper_flash?: AgentWhisperFlash | null;
     say_do_flag?: AgentSayDoFlag | null;
@@ -1582,6 +1641,7 @@ export interface UrbanSimEventTemplate {
     description: string;
     severity_default: number;
     phases: EventPhaseSpec[];
+    standby_roster?: StandbyResponderSpec[];
     is_builtin: boolean;
     created_at: string;
     updated_at: string;
@@ -1906,6 +1966,7 @@ export interface UrbanSimRunState {
     scientific_truth?: RunScientificTruthSummary | null;
     world_events?: WorldEventsState;
     physical_assets?: PhysicalAssetsLiveSnapshot | null;
+    standby_summary?: StandbySummaryInfo | null;
     zones: ZoneTopologyCard[];
     checkpoints?: UrbanSimCheckpoint[];
     recent_movements?: RecentMovementEvent[];
@@ -2926,7 +2987,8 @@ export interface PlaybackAgentMeta {
     full_name: string;
     role_code: string;
     role_title: string;
-    group_type: "BQL" | "RESIDENT" | string;
+    group_type: "BQL" | "RESIDENT" | "EMERGENCY_STANDBY" | string;
+    activation_mode?: "always_active" | "standby_reserve" | string;
     avatar_icon: string;
     home_zone: string;
     home_x_pct: number;
@@ -2941,6 +3003,7 @@ export interface PlaybackTickAgentState {
     y_pct: number;
     checkpoint_key: string;
     activity: string;
+    lifecycle_status?: string;
     unread_messages: number;
     open_incidents_owned: number;
     energy: number | null;
@@ -2961,6 +3024,8 @@ export interface PlaybackTickAgentState {
     attention_narrowed?: boolean;
     routine_disrupted?: boolean;
     routine_disruption_reason?: string | null;
+    awareness_channel?: string | null;
+    awareness_summary?: string | null;
     reflection_flash?: AgentReflectionFlash | null;
     whisper_flash?: AgentWhisperFlash | null;
     say_do_flag?: AgentSayDoFlag | null;
@@ -2981,7 +3046,24 @@ export interface PlaybackTickActiveEvent {
     template_key: string;
     name: string;
     current_phase?: string;
+    severity?: number;
+    applied_tick?: number | null;
+    source?: string;
     target_zones: string[];
+}
+
+export interface PlaybackInjectedEventMarker {
+    event_id: string;
+    command_id?: string | null;
+    name: string;
+    template_key: string;
+    target_zones: string[];
+    severity: number;
+    injection_tier?: string;
+    applied_tick?: number | null;
+    sim_time?: string | null;
+    sim_epoch_ms: number;
+    note?: string;
 }
 
 export interface PlaybackTick {
@@ -3088,6 +3170,22 @@ export interface RunPlaybackPayload {
     movement_segments: PlaybackMovementSegment[];
     event_cues: PlaybackEventCue[];
     hotspots: PlaybackHotspot[];
+    injected_events?: PlaybackInjectedEventMarker[];
+    standby_timeline?: Array<{
+        step_index: number;
+        sim_epoch_ms: number;
+        agents: Record<string, { status: string; target_zone?: string | null; vehicle_code?: string | null; category?: string }>;
+    }>;
+    physical_assets_timeline?: Array<PhysicalAssetsLiveSnapshot & { sim_epoch_ms?: number }>;
+    standby_dispatches?: Array<{
+        agent_id: number;
+        unit_key?: string;
+        category?: string;
+        target_zone?: string | null;
+        vehicle_code?: string | null;
+        sim_epoch_ms: number;
+        status: string;
+    }>;
     active_intervals: {
         raw: PlaybackInterval[];
         paced: PlaybackInterval[];
@@ -4021,6 +4119,23 @@ export const urbanSimApi = {
             { method: "DELETE" }
         );
     },
+    syncEventTemplateStandby: async (
+        projectId: string,
+        templateId: string
+    ): Promise<{
+        synced: boolean;
+        created_personas: number;
+        updated_personas: number;
+        created_vehicles: number;
+        updated_vehicles: number;
+        total_standby_personas: number;
+        total_standby_vehicles: number;
+    }> => {
+        return requestJson(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/event-templates/${encodeURIComponent(templateId)}/sync-standby`,
+            { method: "POST" }
+        );
+    },
     listEventSchedules: async (projectId: string): Promise<UrbanSimEventSchedule[]> => {
         const res = await requestJson<{ schedules: UrbanSimEventSchedule[] }>(
             `${API_BASE}/projects/${encodeURIComponent(projectId)}/event-schedules`
@@ -4882,7 +4997,128 @@ export const urbanSimApi = {
             { method: "POST" }
         );
     },
+    // Phase 5 (WI-11): Showroom Pre-Baked Branching, Hybrid Live-Shock (<1.5s) & Pairing Code Exchange
+    exchangePairingCode: async (
+        projectId: string,
+        runId: string,
+        pairingCode: string
+    ): Promise<{ success: boolean; pairing: PairingTokenInfo & { token: string } }> => {
+        return requestJson(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/runs/${encodeURIComponent(runId)}/stream/pairing-tokens/exchange`,
+            { method: "POST", body: JSON.stringify({ pairing_code: pairingCode }) }
+        );
+    },
+    listShowroomBranches: async (
+        projectId: string,
+        runId: string
+    ): Promise<{
+        success: boolean;
+        branches: ShowroomBranchItem[];
+        max_quota: number;
+        active_overlay: ShowroomOverlayState | null;
+        calibration_label: string;
+    }> => {
+        return requestJson(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/runs/${encodeURIComponent(runId)}/showroom/branches`
+        );
+    },
+    activateShowroomBranch: async (
+        projectId: string,
+        runId: string,
+        branchId: string,
+        token: string
+    ): Promise<{ success: boolean; overlay: ShowroomOverlayState }> => {
+        return requestJson(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/runs/${encodeURIComponent(runId)}/showroom/branches/${encodeURIComponent(branchId)}/activate`,
+            {
+                method: "POST",
+                headers: { "X-Showroom-Token": token },
+                body: JSON.stringify({ token }),
+            }
+        );
+    },
+    triggerShowroomLiveShock: async (
+        projectId: string,
+        runId: string,
+        token: string,
+        payload: {
+            shock_kind: "flood" | "fire" | "power_water_outage" | "broken_asset";
+            label: string;
+            target_zone: string;
+            severity?: number;
+            asset_code?: string;
+        }
+    ): Promise<{ success: boolean; overlay: ShowroomOverlayState }> => {
+        return requestJson(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/runs/${encodeURIComponent(runId)}/showroom/live-shock`,
+            {
+                method: "POST",
+                headers: { "X-Showroom-Token": token },
+                body: JSON.stringify({ ...payload, token }),
+            }
+        );
+    },
+    resetShowroomOverlay: async (
+        projectId: string,
+        runId: string,
+        token: string
+    ): Promise<{ success: boolean; reset: boolean; kiosks_notified: number }> => {
+        return requestJson(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/runs/${encodeURIComponent(runId)}/showroom/reset`,
+            {
+                method: "POST",
+                headers: { "X-Showroom-Token": token },
+                body: JSON.stringify({ token }),
+            }
+        );
+    },
 };
+
+export interface ShowroomFastReaction {
+    agent_id: number;
+    full_name: string;
+    role_code: string;
+    zone_key: string;
+    distance_pct: number;
+    emotion_tag: string;
+    chosen_impulse: string;
+    speech: string;
+    lane: string;
+}
+
+export interface ShowroomBranchItem {
+    branch_id: string;
+    title: string;
+    subtitle: string;
+    shock_kind: string;
+    target_zone: string;
+    severity: number;
+    world_events: WorldEventsState;
+    asset_overrides: Record<string, Record<string, unknown>>;
+    vfx_hints: Array<Record<string, unknown>>;
+    first_reactions: ShowroomFastReaction[];
+    calibration_label: string;
+}
+
+export interface ShowroomOverlayState {
+    mode: "prebaked_branch" | "hybrid_live_shock";
+    branch_id?: string | null;
+    title: string;
+    shock_kind: string;
+    target_zone: string;
+    severity?: number;
+    world_events: WorldEventsState;
+    asset_overrides: Record<string, Record<string, unknown>>;
+    vfx_hints: Array<Record<string, unknown>>;
+    first_reactions: ShowroomFastReaction[];
+    unaffected_count?: number;
+    zero_telepathy_enforced?: boolean;
+    vfx_ms: number;
+    reaction_ms: number;
+    calibration_label: string;
+    activated_at_ms: number;
+    kiosks_notified?: number;
+}
 
 export interface PairingTokenInfo {
     token_id: string;
@@ -5003,6 +5239,9 @@ export interface UrbanSimVehicle {
     asset_key: string;
     name: string;
     vehicle_type: VehicleType;
+    vehicle_subtype?: "fire_truck" | "ambulance" | "rescue_van" | "police_car" | "general" | string;
+    standby_only?: boolean;
+    bound_event_templates?: string[];
     icon_emoji: string;
     zone_key: string;
     x_pct: number;
@@ -5046,6 +5285,10 @@ export interface PhysicalAssetsLiveSnapshot {
             vehicle_code: string;
             name: string;
             vehicle_type: string;
+            vehicle_subtype?: string;
+            standby_only?: boolean;
+            lifecycle_status?: string;
+            siren_active?: boolean;
             icon_emoji?: string;
             zone_key: string;
             x_pct: number;

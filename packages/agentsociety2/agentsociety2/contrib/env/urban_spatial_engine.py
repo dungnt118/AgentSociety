@@ -346,8 +346,10 @@ class SpatialMovementEngine:
         start_xy: tuple[float, float],
         start_node_hint: str | None,
         target_node: str,
+        *,
+        allow_blocked_destination: bool = False,
     ) -> list[str] | None:
-        if target_node not in self.nodes or self._is_node_blocked(target_node):
+        if target_node not in self.nodes or (not allow_blocked_destination and self._is_node_blocked(target_node)):
             return None
 
         pq: list[tuple[float, str]] = []
@@ -429,6 +431,7 @@ class SpatialMovementEngine:
         travel_mode: str = "walk",
         speed_override_mps: float | None = None,
         target_floor: int | None = None,
+        allow_blocked_destination: bool = False,
     ) -> dict[str, Any]:
         """Compute walkway route + ETA + segment, enforcing self-loop guard & hazard blocking."""
         cur_zone = str(current_pos.get("zone_key") or target_zone)
@@ -472,7 +475,12 @@ class SpatialMovementEngine:
                 start_hint = f"zone:{cur_zone}"
 
         target_node = f"cp:{target_checkpoint_key}" if target_checkpoint_key else f"zone:{target_zone}"
-        path_nodes = self._shortest_path_nodes((cur_x, cur_y), start_hint, target_node)
+        path_nodes = self._shortest_path_nodes(
+            (cur_x, cur_y),
+            start_hint,
+            target_node,
+            allow_blocked_destination=allow_blocked_destination,
+        )
         if path_nodes is None:
             return {
                 "ok": False,

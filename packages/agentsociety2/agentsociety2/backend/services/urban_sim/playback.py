@@ -35,7 +35,7 @@ _MOVEMENT_ACTIONS: frozenset[str] = frozenset(
     {"move_to_checkpoint", "move_to_zone", "explore_curious_location"}
 )
 _WORLD_ACTIVE_ACTIONS: frozenset[str] = frozenset(
-    {"world_event_started", "world_event_injected"}
+    {"world_event_started", "world_event_injected", "world_event_domino_triggered"}
 )
 _REDACTED_SUMMARY_LEN = 280
 
@@ -254,6 +254,8 @@ def _build_signature(
     step_mtime, _ = _file_sig(run_dir / "SOCIETY_STEP.json")
     wsp_mtime, wsp_size = _file_sig(run_dir / "artifacts" / "whisper_events.jsonl")
     aud_mtime, aud_size = _file_sig(run_dir / "scientific_audit_g3.json")
+    sb_mtime, sb_size = _file_sig(run_dir / "state" / "standby_history.jsonl")
+    pa_mtime, pa_size = _file_sig(run_dir / "state" / "physical_assets_history.jsonl")
     rep_mtime, rep_count = _replay_dir_signature(run_dir)
     return (
         ev_mtime,
@@ -263,6 +265,10 @@ def _build_signature(
         wsp_size,
         aud_mtime,
         aud_size,
+        sb_mtime,
+        sb_size,
+        pa_mtime,
+        pa_size,
         int(run_step_count),
         str(run_status or ""),
         rep_mtime,
@@ -371,7 +377,13 @@ def _reconstruct_world_hazards_for_ticks(
                 "end_ms": occ_end,
             }
 
-    for src_ev in (list(world_env_state.get("event_history") or []) + list(world_env_state.get("active_events") or [])):
+    raw_active_state = world_env_state.get("active_events")
+    active_state_list = (
+        list(raw_active_state.values())
+        if isinstance(raw_active_state, dict)
+        else list(raw_active_state or [])
+    )
+    for src_ev in list(world_env_state.get("event_history") or []) + active_state_list:
         if not isinstance(src_ev, dict):
             continue
         eid = str(src_ev.get("event_id") or "").strip()
@@ -382,7 +394,9 @@ def _reconstruct_world_hazards_for_ticks(
         phases = list(src_ev.get("phases") or tpl.get("phases") or [])
         dur_min = float(src_ev.get("duration_minutes") or sum(max(5, int(p.get("duration_minutes") or 30)) for p in phases) or 60.0)
         ev_start = None
-        if start_ms is not None and src_ev.get("start_offset_minutes") is not None:
+        if src_ev.get("applied_sim_time"):
+            ev_start, _ = _parse_iso_ms(src_ev.get("applied_sim_time"))
+        if ev_start is None and start_ms is not None and src_ev.get("start_offset_minutes") is not None:
             ev_start = start_ms + int(round(float(src_ev["start_offset_minutes"]) * 60_000))
         if ev_start is not None:
             instances_by_id[eid] = {
@@ -395,6 +409,9 @@ def _reconstruct_world_hazards_for_ticks(
                 "phases": phases,
                 "start_ms": ev_start,
                 "end_ms": ev_start + int(round(dur_min * 60_000)),
+                "applied_tick": src_ev.get("applied_tick"),
+                "source": str(src_ev.get("source") or ""),
+                "injection_tier": str(src_ev.get("injection_tier") or "zone"),
             }
 
     for ev in events:
@@ -435,11 +452,14 @@ def _reconstruct_world_hazards_for_ticks(
     for tick in ticks:
         t_ms = tick["t_ms"]
         direct = world_replay_by_ms.get(t_ms)
-        if isinstance(direct, dict) and direct.get("zone_hazards"):
+        if isinstance(direct, dict) and ("zone_hazards" in direct or "active_events" in direct):
             tick["zone_hazards"] = direct.get("zone_hazards") or {}
             tick["blocked_zones"] = list(direct.get("blocked_zones") or [])
             tick["closed_checkpoints"] = list(direct.get("closed_checkpoints") or [])
-            tick["active_events"] = list(direct.get("active_events") or [])
+            raw_da = direct.get("active_events")
+            tick["active_events"] = list(raw_da.values()) if isinstance(raw_da, dict) else list(raw_da or [])
+            if isinstance(direct.get("agent_sensory_exposures"), dict):
+                tick["_sensory_exposures"] = direct.get("agent_sensory_exposures")
             continue
 
         entries_by_zone: dict[str, list[dict[str, Any]]] = {}
@@ -460,7 +480,10 @@ def _reconstruct_world_hazards_for_ticks(
                     "template_key": inst["template_key"],
                     "name": inst["name"],
                     "current_phase": ph.get("phase_name"),
+                    "severity": float(inst.get("severity") or 0.7),
                     "target_zones": inst["target_zones"],
+                    "applied_tick": inst.get("applied_tick"),
+                    "source": inst.get("source") or "",
                 }
             )
             for z in inst["target_zones"]:
@@ -1506,6 +1529,23 @@ def build_run_playback(
             if ms is not None:
                 world_replay_by_ms[ms] = row
 
+        # Prefer exact per-tick snapshots from state/world_hazards_history.jsonl when present
+        haz_hist_path = resolved_dir / "state" / "world_hazards_history.jsonl"
+        if haz_hist_path.is_file():
+            try:
+                for raw_line in haz_hist_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                    raw_line = raw_line.strip()
+                    if not raw_line:
+                        continue
+                    rec = json.loads(raw_line)
+                    if not isinstance(rec, dict):
+                        continue
+                    ms_h, _ = _parse_iso_ms(rec.get("sim_time"))
+                    if ms_h is not None:
+                        world_replay_by_ms[ms_h] = rec
+            except (OSError, ValueError):
+                pass
+
         # Ensure any agent_id seen in events or replay is registered (without adding DB ghosts)
         for ev in events_raw:
             ev_ms, tz = _parse_iso_ms(ev.get("sim_time"))
@@ -1615,6 +1655,77 @@ def build_run_playback(
             default_zone_key=default_zone_key,
             start_ms=start_ms,
         )
+
+        # Build injected_events timeline & per-tick agent awareness channels (Zero-Telepathy auditability)
+        cmd_notes_by_id: dict[str, str] = {}
+        cmds_raw = _safe_read_json(resolved_dir / "state" / "event_commands.json")
+        if isinstance(cmds_raw, list):
+            for c_item in cmds_raw:
+                if isinstance(c_item, dict) and c_item.get("command_id"):
+                    cmd_notes_by_id[str(c_item["command_id"])] = str(c_item.get("note") or "")
+
+        injected_events: list[dict[str, Any]] = []
+        seen_inj_ids: set[str] = set()
+        social_awareness_events: list[tuple[int, int, str, str]] = []
+        for ev in events_raw:
+            st_up = str(ev.get("stream") or "").upper()
+            act = str(ev.get("action") or "")
+            det = ev.get("details") if isinstance(ev.get("details"), dict) else {}
+            ev_ms, _ = _parse_iso_ms(ev.get("sim_time"))
+            if st_up == "WORLD" and act in {"world_event_injected", "world_event_domino_triggered"}:
+                eid = str(det.get("event_id") or "").strip()
+                if eid and eid not in seen_inj_ids and ev_ms is not None:
+                    seen_inj_ids.add(eid)
+                    cid = str(det.get("command_id") or "")
+                    tkey = str(det.get("template_key") or "")
+                    injected_events.append(
+                        {
+                            "event_id": eid,
+                            "command_id": cid or None,
+                            "name": str(det.get("name") or tkey or eid),
+                            "template_key": tkey,
+                            "target_zones": [str(z) for z in (det.get("target_zones") or []) if str(z)],
+                            "severity": float(det.get("severity") or 0.8),
+                            "injection_tier": str(det.get("injection_tier") or ("domino" if act == "world_event_domino_triggered" else "zone")),
+                            "applied_tick": det.get("applied_tick"),
+                            "sim_time": str(det.get("applied_sim_time") or ev.get("sim_time") or ""),
+                            "sim_epoch_ms": int(ev_ms),
+                            "note": str(det.get("note") or cmd_notes_by_id.get(cid) or ""),
+                        }
+                    )
+            elif st_up == "SOCIAL" and ev.get("agent_id") is not None and ev_ms is not None:
+                aid_s = int(ev["agent_id"])
+                if act == "padm_cue_received":
+                    ch_s = str(det.get("channel") or "sight")
+                    social_awareness_events.append((int(ev_ms), aid_s, ch_s, str(ev.get("summary") or "")[:120]))
+                elif act in {"official_warning_delivered", "social_dm_received", "group_chat_posted"}:
+                    social_awareness_events.append((int(ev_ms), aid_s, "social", str(ev.get("summary") or "")[:120]))
+
+        injected_events.sort(key=lambda x: int(x.get("sim_epoch_ms") or 0))
+        cumulative_awareness: dict[int, tuple[str, str]] = {}
+        for tk in ticks:
+            t_end_ms = int(tk.get("next_t_ms") or tk.get("t_ms") or 0)
+            sens_map = tk.pop("_sensory_exposures", None)
+            if isinstance(sens_map, dict):
+                for aid_k, exps in sens_map.items():
+                    if isinstance(exps, list) and exps and str(aid_k).lstrip("-").isdigit():
+                        aid_i = int(aid_k)
+                        first_e = exps[0] if isinstance(exps[0], dict) else {}
+                        ch_e = str(first_e.get("channel") or "sight")
+                        if aid_i not in cumulative_awareness:
+                            cumulative_awareness[aid_i] = (
+                                ch_e,
+                                str(first_e.get("sensory_cue") or first_e.get("event_name") or "")[:120],
+                            )
+            for ev_ms_s, aid_s, ch_s, sum_s in social_awareness_events:
+                if ev_ms_s <= t_end_ms and aid_s not in cumulative_awareness:
+                    cumulative_awareness[aid_s] = (ch_s, sum_s)
+            for aid_k, a_st in (tk.get("agents") or {}).items():
+                if not str(aid_k).lstrip("-").isdigit():
+                    continue
+                aw = cumulative_awareness.get(int(aid_k))
+                a_st["awareness_channel"] = aw[0] if aw else None
+                a_st["awareness_summary"] = aw[1] if aw else None
 
         # Scan screenshots directory once via os.scandir (FND-03)
         screenshots_dir = resolved_dir / "artifacts" / "screenshots"
@@ -1801,10 +1912,91 @@ def build_run_playback(
         phys_assets_snap = _safe_read_json(resolved_dir / "state" / "physical_assets_state.json")
         if not isinstance(phys_assets_snap, dict):
             phys_assets_snap = {}
+
+        # Rev-3: Per-tick standby_history.jsonl & physical_assets_history.jsonl for 100% INV-H03 Replay Parity (FND-R3-02)
+        standby_timeline: list[dict[str, Any]] = []
+        sb_hist_path = resolved_dir / "state" / "standby_history.jsonl"
+        if sb_hist_path.is_file():
+            for raw_ln in sb_hist_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                s_ln = raw_ln.strip()
+                if not s_ln:
+                    continue
+                try:
+                    obj = json.loads(s_ln)
+                    if isinstance(obj, dict):
+                        sim_ms_sb = _parse_iso_ms(obj.get("sim_time"))
+                        obj["t_ms"] = sim_ms_sb if sim_ms_sb is not None else start_ms
+                        standby_timeline.append(obj)
+                except ValueError:
+                    continue
+
+        physical_assets_timeline: list[dict[str, Any]] = []
+        pa_hist_path = resolved_dir / "state" / "physical_assets_history.jsonl"
+        if pa_hist_path.is_file():
+            for raw_ln in pa_hist_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                s_ln = raw_ln.strip()
+                if not s_ln:
+                    continue
+                try:
+                    obj = json.loads(s_ln)
+                    if isinstance(obj, dict):
+                        sim_ms_pa = _parse_iso_ms(obj.get("sim_time"))
+                        obj["t_ms"] = sim_ms_pa if sim_ms_pa is not None else start_ms
+                        physical_assets_timeline.append(obj)
+                except ValueError:
+                    continue
+
+        # Annotate per-tick agent lifecycle_status from standby_timeline (backward-compatible with legacy runs)
+        sb_by_step = {int(rec.get("step_idx") or 0): rec.get("agents") or {} for rec in standby_timeline}
+        init_roster_raw = _safe_read_json(resolved_dir / "init" / "standby_roster.json")
+        standby_aid_set = {
+            int(r["agent_id"])
+            for r in ((init_roster_raw.get("roster") or []) if isinstance(init_roster_raw, dict) else [])
+            if isinstance(r, dict) and r.get("agent_id") is not None
+        }
+        for tk in ticks:
+            st_i = int(tk.get("step_index") or 0)
+            sb_map = sb_by_step.get(st_i) or {}
+            tk_agents = tk.get("agents") if isinstance(tk.get("agents"), dict) else {}
+            for aid_k, a_snap in tk_agents.items():
+                if not isinstance(a_snap, dict):
+                    continue
+                try:
+                    aid_num = int(aid_k)
+                except (TypeError, ValueError):
+                    continue
+                if aid_num in standby_aid_set or str(aid_k) in sb_map:
+                    s_info = sb_map.get(str(aid_k)) if isinstance(sb_map, dict) else None
+                    a_snap["lifecycle_status"] = (
+                        str(s_info.get("status") or "DORMANT_STANDBY")
+                        if isinstance(s_info, dict)
+                        else "DORMANT_STANDBY"
+                    )
+                else:
+                    a_snap["lifecycle_status"] = "ACTIVE"
+
+        streamed_all_events = _stream_urban_events(resolved_dir / "urban_events.jsonl")
         asset_events = [
             ev
-            for ev in _stream_urban_events(resolved_dir / "urban_events.jsonl")
+            for ev in streamed_all_events
             if str(ev.get("stream") or "").upper() == "ASSET"
+        ]
+        standby_dispatches = [
+            {
+                "seq": int(ev.get("seq") or 0),
+                "action": str(ev.get("action") or ""),
+                "summary": str(ev.get("summary") or ""),
+                "sim_time": ev.get("sim_time"),
+                "sim_epoch_ms": _parse_iso_ms(ev.get("sim_time")) or start_ms,
+                "details": ev.get("details") if isinstance(ev.get("details"), dict) else {},
+            }
+            for ev in streamed_all_events
+            if str(ev.get("action") or "") in {
+                "standby_unit_dispatched",
+                "standby_unit_on_scene",
+                "emergency_vehicle_dispatched",
+                "emergency_vehicle_arrived",
+            }
         ]
 
         payload: dict[str, Any] = {
@@ -1839,7 +2031,11 @@ def build_run_playback(
             "movement_segments": movement_segments,
             "event_cues": capped_cues,
             "hotspots": hotspots,
+            "injected_events": injected_events,
             "physical_assets": phys_assets_snap,
+            "standby_timeline": standby_timeline,
+            "physical_assets_timeline": physical_assets_timeline,
+            "standby_dispatches": standby_dispatches,
             "asset_events": asset_events,
             "active_intervals": {
                 "raw": raw_active,

@@ -80,6 +80,16 @@ def resolve_default_persona_icon(
     rc = (role_code or "").strip().upper()
     gt = (group_type or "BQL").strip().upper()
     name_low = (full_name or "").strip().lower()
+    if gt == "EMERGENCY_STANDBY":
+        if any(tok in rc for tok in ("FIRE", "PCCC")) or "cứu hỏa" in name_low or "pccc" in name_low:
+            return "🧑‍🚒"
+        if any(tok in rc for tok in ("MED", "DOC", "EMS", "NURSE")) or "bác sĩ" in name_low or "y tế" in name_low:
+            return "👨‍⚕️"
+        if any(tok in rc for tok in ("RESCUE", "CUU_HO")):
+            return "🦺"
+        if any(tok in rc for tok in ("POL", "CONG_AN", "ANTT")):
+            return "👮"
+        return "🚨"
     if gt == "RESIDENT":
         if any(tok in name_low for tok in ("bà ", "chị ", "cô ", "nữ")):
             return "👩"
@@ -121,7 +131,10 @@ class UrbanSimPersona(SQLModel, table=True):
     role_code: str = Field(index=True)
     role_title: str
     department: str
-    group_type: str = "BQL"  # "BQL" | "RESIDENT"
+    group_type: str = "BQL"  # "BQL" | "RESIDENT" | "EMERGENCY_STANDBY"
+    activation_mode: str = "always_active"  # "always_active" | "standby_reserve"
+    bound_event_templates_json: str = "[]"
+    assigned_vehicle_key: str | None = None
     software_access_enabled: bool = True
     is_pilot_member: bool = False
     is_active: bool = True
@@ -317,6 +330,7 @@ class UrbanSimEventTemplate(SQLModel, table=True):
     description: str = ""
     severity_default: float = 0.7
     phases_json: str = "[]"
+    standby_roster_json: str = "[]"
     is_builtin: bool = False
     created_at: str = Field(default_factory=_utcnow_iso)
     updated_at: str = Field(default_factory=_utcnow_iso)
@@ -461,6 +475,9 @@ class UrbanSimVehicleFleet(SQLModel, table=True):
     asset_key: str = Field(index=True)
     name: str
     vehicle_type: str = "service_ev"  # "motorbike" | "car" | "service_ev" | "emergency" | "utility"
+    vehicle_subtype: str = "general"  # "fire_truck" | "ambulance" | "rescue_van" | "police_car" | "general"
+    standby_only: bool = False
+    bound_event_templates_json: str = "[]"
     icon_emoji: str = "🚗"
     zone_key: str = Field(index=True)
     x_pct: float = 50.0
@@ -704,6 +721,18 @@ def _ensure_urban_sim_migrations(engine) -> None:
                     "identity_spec_json",
                     "ALTER TABLE urban_sim_personas ADD COLUMN identity_spec_json TEXT",
                 ),
+                (
+                    "activation_mode",
+                    "ALTER TABLE urban_sim_personas ADD COLUMN activation_mode TEXT NOT NULL DEFAULT 'always_active'",
+                ),
+                (
+                    "bound_event_templates_json",
+                    "ALTER TABLE urban_sim_personas ADD COLUMN bound_event_templates_json TEXT NOT NULL DEFAULT '[]'",
+                ),
+                (
+                    "assigned_vehicle_key",
+                    "ALTER TABLE urban_sim_personas ADD COLUMN assigned_vehicle_key TEXT",
+                ),
             ]
             for col_name, ddl in persona_migrations:
                 if col_name not in persona_cols:
@@ -800,6 +829,13 @@ def _ensure_urban_sim_migrations(engine) -> None:
             for row in session.exec(text("PRAGMA table_info(urban_sim_event_templates)")).all()
         }
         if evtpl_cols:
+            if "standby_roster_json" not in evtpl_cols:
+                session.exec(
+                    text(
+                        "ALTER TABLE urban_sim_event_templates "
+                        "ADD COLUMN standby_roster_json TEXT NOT NULL DEFAULT '[]'"
+                    )
+                )
             session.exec(
                 text(
                     "CREATE UNIQUE INDEX IF NOT EXISTS uq_urban_sim_event_templates_project_key "
@@ -840,6 +876,24 @@ def _ensure_urban_sim_migrations(engine) -> None:
             for row in session.exec(text("PRAGMA table_info(urban_sim_vehicle_fleet)")).all()
         }
         if veh_cols:
+            veh_migrations = [
+                (
+                    "vehicle_subtype",
+                    "ALTER TABLE urban_sim_vehicle_fleet ADD COLUMN vehicle_subtype TEXT NOT NULL DEFAULT 'general'",
+                ),
+                (
+                    "standby_only",
+                    "ALTER TABLE urban_sim_vehicle_fleet ADD COLUMN standby_only INTEGER NOT NULL DEFAULT 0",
+                ),
+                (
+                    "bound_event_templates_json",
+                    "ALTER TABLE urban_sim_vehicle_fleet ADD COLUMN bound_event_templates_json TEXT NOT NULL DEFAULT '[]'",
+                ),
+            ]
+            for col_name, ddl in veh_migrations:
+                if col_name not in veh_cols:
+                    session.exec(text(ddl))
+                    changed = True
             session.exec(
                 text(
                     "CREATE UNIQUE INDEX IF NOT EXISTS uq_urban_sim_vehicle_fleet_project_code "
@@ -971,6 +1025,22 @@ def _ensure_urban_sim_migrations(engine) -> None:
                             replace_existing=False,
                         )
                         changed = True
+
+                # Rev-3: Idempotently backfill expanded residents (ID >= 23) & default standby rosters on MulberryLane
+                try:
+                    from agentsociety2.backend.services.urban_sim.seed_mulberrylane import (
+                        backfill_mulberrylane_expanded_residents,
+                    )
+                    from agentsociety2.backend.services.urban_sim.world_events import (
+                        backfill_default_event_standby_rosters,
+                    )
+
+                    if backfill_mulberrylane_expanded_residents(session, ml_proj) > 0:
+                        changed = True
+                    if backfill_default_event_standby_rosters(session, ml_proj.id, sync_initial_standby=True) > 0:
+                        changed = True
+                except Exception:
+                    pass
 
         if changed:
             session.commit()

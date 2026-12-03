@@ -951,6 +951,8 @@ class UrbanCommAndIncidentEnv(EnvBase):
         activity: str = "",
         note: str = "",
         source: str = "agent",
+        allow_blocked_destination: bool = False,
+        travel_mode_override: str | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any] | None]:
         """Execute ``SpatialMovementEngine.start_move`` and update state under ``self._lock``."""
         prev_zone = self._agent_zones.get(aid, self._default_zone_key())
@@ -986,6 +988,9 @@ class UrbanCommAndIncidentEnv(EnvBase):
                 if veh_info.get("speed_mps"):
                     speed_override = float(veh_info["speed_mps"])
 
+        if travel_mode_override:
+            travel_mode = str(travel_mode_override)
+
         plan = self._spatial_engine.start_move(
             agent_id=aid,
             current_pos=prev_pos,
@@ -999,6 +1004,7 @@ class UrbanCommAndIncidentEnv(EnvBase):
             tick_budget_seconds=self._tick_seconds_hint,
             travel_mode=travel_mode,
             speed_override_mps=speed_override,
+            allow_blocked_destination=allow_blocked_destination,
         )
         if plan.get("already_here"):
             return plan, None
@@ -1352,8 +1358,94 @@ class UrbanCommAndIncidentEnv(EnvBase):
                 except Exception:
                     pass
 
+            # 1b. Rev-3: Standby Reserve isolation (skip DORMANT) & auto-dispatch movement into blocked_zones (FND-R3-01/03, OBS-R2-02)
+            dormant_standby_ids: set[int] = set()
+            standby_agents_map: dict[str, dict[str, Any]] = {}
+            rdir_sb = self._resolve_agents_run_dir()
+            if rdir_sb is not None:
+                sb_path = rdir_sb / "state" / "standby_activations.json"
+                if sb_path.is_file():
+                    try:
+                        sb_raw = json.loads(sb_path.read_text(encoding="utf-8"))
+                        if isinstance(sb_raw, dict) and isinstance(sb_raw.get("agents"), dict):
+                            standby_agents_map = sb_raw["agents"]
+                    except (OSError, ValueError):
+                        standby_agents_map = {}
+            for aid_s, srec in standby_agents_map.items():
+                if not isinstance(srec, dict):
+                    continue
+                try:
+                    s_aid = int(aid_s)
+                except (TypeError, ValueError):
+                    continue
+                st_u = str(srec.get("status") or "DORMANT_STANDBY").upper()
+                entry_z = str(srec.get("entry_zone") or self._default_zone_key())
+                if st_u == "DORMANT_STANDBY":
+                    dormant_standby_ids.add(s_aid)
+                    # Keep anchored at entry_zone off-map (OBS-R2-02)
+                    ex, ey = self._zone_center(entry_z)
+                    self._agent_zones[s_aid] = entry_z
+                    self._agent_positions[s_aid] = {
+                        "x_pct": ex,
+                        "y_pct": ey,
+                        "zone_key": entry_z,
+                        "checkpoint_key": None,
+                        "checkpoint_name": None,
+                        "activity": "standby_dormant",
+                        "movement_status": "idle",
+                    }
+                elif st_u in {"DISPATCHED", "ON_SCENE"}:
+                    tz = str(srec.get("target_zone") or "").strip()
+                    if tz and self._agent_zones.get(s_aid) != tz and s_aid not in self._manual_moved_in_tick:
+                        # Anchor at entry_zone on first dispatch tick if still dormant-marked (OBS-R2-02)
+                        if (self._agent_positions.get(s_aid) or {}).get("activity") == "standby_dormant":
+                            ex, ey = self._zone_center(entry_z)
+                            self._agent_zones[s_aid] = entry_z
+                            self._agent_positions[s_aid] = {
+                                "x_pct": ex,
+                                "y_pct": ey,
+                                "zone_key": entry_z,
+                                "checkpoint_key": None,
+                                "checkpoint_name": None,
+                                "activity": "emergency_dispatch_start",
+                                "movement_status": "idle",
+                            }
+                        tx, ty = self._zone_center(tz)
+                        res_sb, ev_sb = self._apply_planned_move_locked(
+                            aid=s_aid,
+                            action="move_to_zone",
+                            target_zone=tz,
+                            target_xy=(tx, ty),
+                            purpose="emergency_response",
+                            activity=f"Ứng cứu khẩn cấp tại {tz}",
+                            source="standby_dispatch",
+                            allow_blocked_destination=True,
+                            travel_mode_override="emergency",
+                        )
+                        self._manual_moved_in_tick.add(s_aid)
+                        if ev_sb is not None and res_sb.get("ok"):
+                            autopilot_events.append(ev_sb)
+                elif st_u == "STANDING_DOWN":
+                    if self._agent_zones.get(s_aid) != entry_z and s_aid not in self._manual_moved_in_tick:
+                        ex, ey = self._zone_center(entry_z)
+                        res_sd, ev_sd = self._apply_planned_move_locked(
+                            aid=s_aid,
+                            action="move_to_zone",
+                            target_zone=entry_z,
+                            target_xy=(ex, ey),
+                            purpose="stand_down",
+                            activity=f"Thu quân về {entry_z}",
+                            source="standby_stand_down",
+                            travel_mode_override="emergency",
+                        )
+                        self._manual_moved_in_tick.add(s_aid)
+                        if ev_sd is not None and res_sd.get("ok"):
+                            autopilot_events.append(ev_sd)
+
             # 2. Routine Autopilot (WI-B3): move idle non-transit agents toward their active routine slot
             for aid in sorted(self._personas):
+                if aid in dormant_standby_ids:
+                    continue
                 if aid in self._manual_moved_in_tick:
                     continue
                 cur_seg = self._spatial_engine.active_segments.get(aid)

@@ -9,12 +9,18 @@ import threading
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 from sqlmodel import Session, select
 
-from agentsociety2.backend.services.urban_sim.db import UrbanSimEventTemplate
+from agentsociety2.backend.services.urban_sim.db import (
+    UrbanSimEventTemplate,
+    UrbanSimPersona,
+    UrbanSimVehicleFleet,
+    UrbanSimZone,
+    resolve_default_persona_icon,
+)
 from agentsociety2.backend.services.urban_sim.reproducibility import derive_subsystem_seed
 from agentsociety2.storage.workspace_state import atomic_write_text
 
@@ -42,6 +48,42 @@ class EventPhaseSpec(BaseModel):
     sensory_cue: str = ""
 
 
+class StandbyPersonaSpec(BaseModel):
+    role_code: str = Field(..., min_length=2, max_length=64)
+    role_title: str = Field(..., min_length=1, max_length=120)
+    full_name: str = Field(..., min_length=1, max_length=120)
+    avatar_icon: str = Field(default="🧑‍🚒", max_length=16)
+    department: str = Field(default="Lực lượng Ứng cứu Dự phòng", max_length=120)
+    skills: list[str] = Field(default_factory=list)
+    domain_knowledge_prompt: str = ""
+
+
+class StandbyVehicleSpec(BaseModel):
+    asset_key: str = Field(default="fire_engine_truck", min_length=2, max_length=64)
+    vehicle_code: str = Field(..., min_length=2, max_length=64)
+    name: str = Field(..., min_length=1, max_length=120)
+    vehicle_type: str = Field(default="emergency", max_length=32)
+    vehicle_subtype: Literal["fire_truck", "ambulance", "rescue_van", "police_car", "general"] = "fire_truck"
+    icon_emoji: str = Field(default="🚒", max_length=16)
+    speed_mps: float = Field(default=13.0, ge=3.0, le=30.0)
+    capacity: int = Field(default=4, ge=1, le=20)
+
+
+class StandbyResponderSpec(BaseModel):
+    unit_key: str = Field(..., min_length=2, max_length=64)
+    label: str = Field(..., min_length=1, max_length=140)
+    category: Literal["fire_rescue", "medical", "structural_rescue", "security_response"] = "fire_rescue"
+    persona_templates: list[StandbyPersonaSpec] = Field(default_factory=list)
+    vehicle_template: StandbyVehicleSpec | None = None
+    entry_zone: str = Field(default="SEC_CONTROL", max_length=64)
+    dispatch_trigger: Literal["auto_on_event", "on_emergency_call", "hybrid"] = "hybrid"
+    min_severity: float = Field(default=0.70, ge=0.1, le=1.0)
+    dispatch_delay_ticks: int = Field(default=1, ge=0, le=20)
+    hazard_mitigation_rate: float = Field(default=0.25, ge=0.0, le=1.0)
+    cooldown_ticks: int = Field(default=2, ge=1, le=20)
+    enabled: bool = True
+
+
 class EventTemplatePayload(BaseModel):
     template_key: str = Field(..., min_length=2, max_length=64)
     name: str = Field(..., min_length=1, max_length=120)
@@ -49,6 +91,7 @@ class EventTemplatePayload(BaseModel):
     description: str = ""
     severity_default: float = Field(default=0.7, ge=0.1, le=1.0)
     phases: list[EventPhaseSpec] = Field(default_factory=list)
+    standby_roster: list[StandbyResponderSpec] = Field(default_factory=list)
 
 
 class EventSchedulePayload(BaseModel):
@@ -226,6 +269,196 @@ DEFAULT_EVENT_TEMPLATES: list[dict[str, Any]] = [
 ]
 
 
+DEFAULT_STANDBY_UNITS: dict[str, dict[str, Any]] = {
+    "pccc_fire_squad_1": {
+        "unit_key": "pccc_fire_squad_1",
+        "label": "Xe cứu hỏa & Tổ Lính PCCC 114",
+        "category": "fire_rescue",
+        "entry_zone": "SEC_CONTROL",
+        "dispatch_trigger": "hybrid",
+        "min_severity": 0.70,
+        "dispatch_delay_ticks": 1,
+        "hazard_mitigation_rate": 0.30,
+        "cooldown_ticks": 2,
+        "enabled": True,
+        "vehicle_template": {
+            "asset_key": "fire_engine_truck",
+            "vehicle_code": "VEH-FIRE-114",
+            "name": "Xe cứu hỏa PCCC 114",
+            "vehicle_type": "emergency",
+            "vehicle_subtype": "fire_truck",
+            "icon_emoji": "🚒",
+            "speed_mps": 14.0,
+            "capacity": 4,
+        },
+        "persona_templates": [
+            {
+                "role_code": "RESPONDER_FIREFIGHTER",
+                "role_title": "Đội trưởng PCCC 114",
+                "full_name": "Đội trưởng PCCC Minh Đức",
+                "avatar_icon": "🧑‍🚒",
+                "department": "Cảnh sát PCCC & CNCH 114",
+                "skills": ["fire_suppression", "evacuation_lead"],
+                "domain_knowledge_prompt": (
+                    "Bạn là Đội trưởng Cảnh sát PCCC & CNCH 114. Khi được điều động tới hiện trường hỏa hoạn/cháy nổ, "
+                    "hãy di chuyển ngay tới vùng tâm chấn, gọi deploy_emergency_response(action_type='suppress_fire') để khống chế đám cháy, "
+                    "phối hợp BQL hướng dẫn cư dân sơ tán an toàn và thông báo khi hiện trường được kiểm soát."
+                ),
+            },
+            {
+                "role_code": "RESPONDER_FIREFIGHTER",
+                "role_title": "Chiến sĩ PCCC 114",
+                "full_name": "Chiến sĩ PCCC Hoàng Nam",
+                "avatar_icon": "🧑‍🚒",
+                "department": "Cảnh sát PCCC & CNCH 114",
+                "skills": ["fire_suppression", "hose_ops"],
+                "domain_knowledge_prompt": (
+                    "Bạn là Chiến sĩ PCCC 114. Khi có lệnh xuất kích, lập tức tiếp cận tâm chấn đám cháy, "
+                    "gọi deploy_emergency_response(action_type='suppress_fire') hỗ trợ phun nước/dập lửa và kiểm tra an toàn hành lang."
+                ),
+            },
+        ],
+    },
+    "med_ems_squad_1": {
+        "unit_key": "med_ems_squad_1",
+        "label": "Xe cứu thương & Tổ Bác sĩ Cấp cứu 115",
+        "category": "medical",
+        "entry_zone": "SEC_CONTROL",
+        "dispatch_trigger": "hybrid",
+        "min_severity": 0.65,
+        "dispatch_delay_ticks": 1,
+        "hazard_mitigation_rate": 0.05,
+        "cooldown_ticks": 2,
+        "enabled": True,
+        "vehicle_template": {
+            "asset_key": "emergency_ambulance_van",
+            "vehicle_code": "VEH-EMS-115",
+            "name": "Xe cứu thương Cấp cứu 115",
+            "vehicle_type": "emergency",
+            "vehicle_subtype": "ambulance",
+            "icon_emoji": "🚑",
+            "speed_mps": 13.0,
+            "capacity": 4,
+        },
+        "persona_templates": [
+            {
+                "role_code": "RESPONDER_DOCTOR",
+                "role_title": "Bác sĩ Cấp cứu 115",
+                "full_name": "BS. Nguyễn Thu Hà (Cấp cứu 115)",
+                "avatar_icon": "👨‍⚕️",
+                "department": "Trung tâm Cấp cứu 115",
+                "skills": ["medical_triage", "first_aid"],
+                "domain_knowledge_prompt": (
+                    "Bạn là Bác sĩ Cấp cứu 115. Khi được điều động tới hiện trường sự cố cháy nổ/y tế, "
+                    "hãy tiếp cận khu vực có nạn nhân, gọi deploy_emergency_response(action_type='medical_triage') để sơ cứu, "
+                    "ổn định tâm lý và phục hồi sức khỏe cho cư dân bị ảnh hưởng."
+                ),
+            },
+            {
+                "role_code": "RESPONDER_MEDIC",
+                "role_title": "Điều dưỡng Cấp cứu 115",
+                "full_name": "Điều dưỡng 115 Quốc Bảo",
+                "avatar_icon": "👨‍⚕️",
+                "department": "Trung tâm Cấp cứu 115",
+                "skills": ["first_aid", "evacuation_support"],
+                "domain_knowledge_prompt": (
+                    "Bạn là Điều dưỡng Cấp cứu 115. Phối hợp cùng Bác sĩ tại hiện trường, "
+                    "gọi deploy_emergency_response(action_type='medical_triage') hỗ trợ sơ cứu cư dân ngạt khói hoặc hoảng loạn."
+                ),
+            },
+        ],
+    },
+    "rescue_tech_squad_1": {
+        "unit_key": "rescue_tech_squad_1",
+        "label": "Xe cứu hộ & Đội Cứu nạn Kỹ thuật 114",
+        "category": "structural_rescue",
+        "entry_zone": "SEC_CONTROL",
+        "dispatch_trigger": "hybrid",
+        "min_severity": 0.70,
+        "dispatch_delay_ticks": 1,
+        "hazard_mitigation_rate": 0.25,
+        "cooldown_ticks": 2,
+        "enabled": True,
+        "vehicle_template": {
+            "asset_key": "rescue_command_van",
+            "vehicle_code": "VEH-RESCUE-114",
+            "name": "Xe cứu hộ Kỹ thuật 114",
+            "vehicle_type": "emergency",
+            "vehicle_subtype": "rescue_van",
+            "icon_emoji": "🚐",
+            "speed_mps": 12.0,
+            "capacity": 4,
+        },
+        "persona_templates": [
+            {
+                "role_code": "RESPONDER_RESCUE",
+                "role_title": "Đội trưởng Cứu hộ Kỹ thuật",
+                "full_name": "Đội trưởng Cứu hộ Văn Hùng",
+                "avatar_icon": "🦺",
+                "department": "Đội Cứu nạn Cứu hộ 114",
+                "skills": ["structural_rescue", "pump_ops"],
+                "domain_knowledge_prompt": (
+                    "Bạn là Đội trưởng Cứu hộ Kỹ thuật. Khi có sự cố ngập hầm, sụt lún hoặc kẹt thang máy, "
+                    "hãy di chuyển tới tâm chấn và gọi deploy_emergency_response(action_type='rescue_assist') để khắc phục sự cố."
+                ),
+            },
+        ],
+    },
+    "police_resp_squad_1": {
+        "unit_key": "police_resp_squad_1",
+        "label": "Xe ANTT & Cảnh sát Cơ động 113",
+        "category": "security_response",
+        "entry_zone": "SEC_CONTROL",
+        "dispatch_trigger": "hybrid",
+        "min_severity": 0.65,
+        "dispatch_delay_ticks": 1,
+        "hazard_mitigation_rate": 0.20,
+        "cooldown_ticks": 2,
+        "enabled": True,
+        "vehicle_template": {
+            "asset_key": "police_response_car",
+            "vehicle_code": "VEH-POL-113",
+            "name": "Xe Cảnh sát Cơ động 113",
+            "vehicle_type": "emergency",
+            "vehicle_subtype": "police_car",
+            "icon_emoji": "🚓",
+            "speed_mps": 13.0,
+            "capacity": 4,
+        },
+        "persona_templates": [
+            {
+                "role_code": "RESPONDER_POLICE",
+                "role_title": "Cán bộ Cảnh sát ANTT 113",
+                "full_name": "Cán bộ ANTT 113 Tuấn Kiệt",
+                "avatar_icon": "👮",
+                "department": "Cảnh sát Phản ứng nhanh 113",
+                "skills": ["perimeter_control", "traffic_control"],
+                "domain_knowledge_prompt": (
+                    "Bạn là Cán bộ Cảnh sát ANTT 113. Khi có sự cố tai nạn hoặc mất trật tự nghiêm trọng, "
+                    "hãy tới hiện trường gọi deploy_emergency_response(action_type='perimeter_control') để phân luồng và giữ an toàn."
+                ),
+            },
+        ],
+    },
+}
+
+DEFAULT_STANDBY_BY_TEMPLATE: dict[str, list[str]] = {
+    "apartment_fire": ["pccc_fire_squad_1", "med_ems_squad_1"],
+    "gas_explosion": ["pccc_fire_squad_1", "med_ems_squad_1"],
+    "food_poisoning": ["med_ems_squad_1"],
+    "infectious_outbreak": ["med_ems_squad_1"],
+    "basement_subsidence": ["rescue_tech_squad_1"],
+    "elevator_trap": ["rescue_tech_squad_1"],
+    "flood_basement_b1": ["rescue_tech_squad_1"],
+    "traffic_accident": ["police_resp_squad_1", "med_ems_squad_1"],
+}
+
+
+def default_standby_roster_for_template(template_key: str) -> list[dict[str, Any]]:
+    keys = DEFAULT_STANDBY_BY_TEMPLATE.get(str(template_key or "").strip(), [])
+    return [json.loads(json.dumps(DEFAULT_STANDBY_UNITS[k])) for k in keys if k in DEFAULT_STANDBY_UNITS]
+
+
 def ensure_default_event_templates(session: Session, project_id: str) -> list[UrbanSimEventTemplate]:
     """Idempotently seed declared event templates for a project if none exist yet."""
     existing = list(
@@ -234,9 +467,11 @@ def ensure_default_event_templates(session: Session, project_id: str) -> list[Ur
         ).all()
     )
     if existing:
+        backfill_default_event_standby_rosters(session, project_id, sync_initial_standby=False)
         return existing
     created: list[UrbanSimEventTemplate] = []
     for item in DEFAULT_EVENT_TEMPLATES:
+        roster = default_standby_roster_for_template(item["template_key"])
         row = UrbanSimEventTemplate(
             project_id=project_id,
             template_key=item["template_key"],
@@ -245,12 +480,229 @@ def ensure_default_event_templates(session: Session, project_id: str) -> list[Ur
             description=item["description"],
             severity_default=float(item["severity_default"]),
             phases_json=json.dumps(item["phases"], ensure_ascii=False),
+            standby_roster_json=json.dumps(roster, ensure_ascii=False),
             is_builtin=True,
         )
         session.add(row)
         created.append(row)
     session.commit()
     return created
+
+
+def sync_event_template_standby_to_project(
+    session: Session,
+    project_id: str,
+    template: UrbanSimEventTemplate,
+) -> dict[str, Any]:
+    """Idempotently upsert standby personas & emergency vehicles declared on an EventTemplate by (project_id, unit_key)."""
+    try:
+        raw_roster = json.loads(getattr(template, "standby_roster_json", "[]") or "[]")
+    except ValueError:
+        raw_roster = []
+    if not isinstance(raw_roster, list):
+        raw_roster = []
+
+    existing_personas = list(
+        session.exec(select(UrbanSimPersona).where(UrbanSimPersona.project_id == project_id)).all()
+    )
+    existing_vehicles = list(
+        session.exec(select(UrbanSimVehicleFleet).where(UrbanSimVehicleFleet.project_id == project_id)).all()
+    )
+    zones = list(
+        session.exec(select(UrbanSimZone).where(UrbanSimZone.project_id == project_id)).all()
+    )
+    zone_map = {z.zone_key: z for z in zones}
+    default_entry_zone = "SEC_CONTROL" if "SEC_CONTROL" in zone_map else (zones[0].zone_key if zones else "LOBBY_MAIN")
+
+    max_aid = max((int(p.agent_id) for p in existing_personas), default=0)
+    next_aid = max(max_aid + 1, 101)
+    persona_by_unit_slot: dict[tuple[str, int], UrbanSimPersona] = {}
+    for p in existing_personas:
+        try:
+            tr = json.loads(p.profile_traits_json or "{}") if p.profile_traits_json else {}
+        except ValueError:
+            tr = {}
+        if isinstance(tr, dict) and tr.get("standby_unit_key"):
+            persona_by_unit_slot[(str(tr["standby_unit_key"]), int(tr.get("standby_slot_idx") or 0))] = p
+
+    veh_by_code = {v.vehicle_code: v for v in existing_vehicles}
+    created_personas = 0
+    updated_personas = 0
+    created_vehicles = 0
+    updated_vehicles = 0
+    tkey = str(template.template_key)
+
+    for raw_unit in raw_roster:
+        if not isinstance(raw_unit, dict) or not raw_unit.get("enabled", True):
+            continue
+        unit_key = str(raw_unit.get("unit_key") or "").strip()
+        if not unit_key:
+            continue
+        entry_zone = str(raw_unit.get("entry_zone") or default_entry_zone).strip()
+        if entry_zone not in zone_map:
+            entry_zone = default_entry_zone
+        ez_obj = zone_map.get(entry_zone)
+        ex = float(ez_obj.center_x_pct) if ez_obj and ez_obj.center_x_pct is not None else 17.0
+        ey = float(ez_obj.center_y_pct) if ez_obj and ez_obj.center_y_pct is not None else 81.5
+
+        vspec = raw_unit.get("vehicle_template")
+        assigned_vcode: str | None = None
+        if isinstance(vspec, dict) and str(vspec.get("vehicle_code") or "").strip():
+            vcode = str(vspec["vehicle_code"]).strip()
+            assigned_vcode = vcode
+            existing_v = veh_by_code.get(vcode)
+            if existing_v is None:
+                vrow = UrbanSimVehicleFleet(
+                    project_id=project_id,
+                    vehicle_code=vcode,
+                    asset_key=str(vspec.get("asset_key") or "fire_engine_truck"),
+                    name=str(vspec.get("name") or vcode),
+                    vehicle_type=str(vspec.get("vehicle_type") or "emergency"),
+                    vehicle_subtype=str(vspec.get("vehicle_subtype") or "fire_truck"),
+                    standby_only=True,
+                    bound_event_templates_json=json.dumps([tkey], ensure_ascii=False),
+                    icon_emoji=str(vspec.get("icon_emoji") or "🚒"),
+                    zone_key=entry_zone,
+                    x_pct=ex,
+                    y_pct=ey,
+                    floor=0,
+                    speed_mps=float(vspec.get("speed_mps") or 13.0),
+                    capacity=int(vspec.get("capacity") or 4),
+                    status="STANDBY_OFFMAP",
+                    properties_json=json.dumps({"standby_unit_key": unit_key, "entry_zone": entry_zone}, ensure_ascii=False),
+                )
+                session.add(vrow)
+                veh_by_code[vcode] = vrow
+                created_vehicles += 1
+            else:
+                try:
+                    cur_bound = json.loads(getattr(existing_v, "bound_event_templates_json", "[]") or "[]")
+                except ValueError:
+                    cur_bound = []
+                if tkey not in cur_bound:
+                    cur_bound.append(tkey)
+                existing_v.standby_only = True
+                existing_v.vehicle_subtype = str(vspec.get("vehicle_subtype") or existing_v.vehicle_subtype or "general")
+                existing_v.bound_event_templates_json = json.dumps(sorted(set(cur_bound)), ensure_ascii=False)
+                existing_v.zone_key = entry_zone
+                existing_v.name = str(vspec.get("name") or existing_v.name)
+                existing_v.icon_emoji = str(vspec.get("icon_emoji") or existing_v.icon_emoji)
+                session.add(existing_v)
+                updated_vehicles += 1
+
+        ptemplates = raw_unit.get("persona_templates") or []
+        for idx, pt in enumerate(ptemplates):
+            if not isinstance(pt, dict):
+                continue
+            slot_key = (unit_key, idx)
+            existing_p = persona_by_unit_slot.get(slot_key)
+            role_code = str(pt.get("role_code") or "RESPONDER_FIREFIGHTER").strip()
+            full_name = str(pt.get("full_name") or f"Nhân sự dự phòng {unit_key} #{idx + 1}").strip()
+            role_title = str(pt.get("role_title") or "Lực lượng Ứng cứu Dự phòng").strip()
+            avatar_icon = str(pt.get("avatar_icon") or resolve_default_persona_icon(role_code, "EMERGENCY_STANDBY", full_name))
+            traits_payload = {
+                "standby_unit_key": unit_key,
+                "standby_slot_idx": idx,
+                "standby_category": str(raw_unit.get("category") or "fire_rescue"),
+                "skills": list(pt.get("skills") or []),
+                "entry_zone": entry_zone,
+                "dispatch_trigger": str(raw_unit.get("dispatch_trigger") or "hybrid"),
+                "min_severity": float(raw_unit.get("min_severity") or 0.70),
+                "dispatch_delay_ticks": int(raw_unit.get("dispatch_delay_ticks") if raw_unit.get("dispatch_delay_ticks") is not None else 1),
+                "hazard_mitigation_rate": float(raw_unit.get("hazard_mitigation_rate") or 0.25),
+                "cooldown_ticks": int(raw_unit.get("cooldown_ticks") or 2),
+                "calibration_label": "UNVERIFIED_EXPLORATORY",
+            }
+            if existing_p is None:
+                prow = UrbanSimPersona(
+                    project_id=project_id,
+                    agent_id=next_aid,
+                    full_name=full_name,
+                    role_code=role_code,
+                    role_title=role_title,
+                    department=str(pt.get("department") or "Lực lượng Ứng cứu Dự phòng"),
+                    group_type="EMERGENCY_STANDBY",
+                    activation_mode="standby_reserve",
+                    bound_event_templates_json=json.dumps([tkey], ensure_ascii=False),
+                    assigned_vehicle_key=assigned_vcode,
+                    software_access_enabled=False,
+                    is_pilot_member=False,
+                    is_active=True,
+                    home_zone=entry_zone,
+                    avatar_icon=avatar_icon,
+                    domain_knowledge_prompt=str(pt.get("domain_knowledge_prompt") or ""),
+                    initial_tasks_json="[]",
+                    profile_traits_json=json.dumps(traits_payload, ensure_ascii=False),
+                )
+                session.add(prow)
+                persona_by_unit_slot[slot_key] = prow
+                next_aid += 1
+                created_personas += 1
+            else:
+                try:
+                    cur_bound = json.loads(getattr(existing_p, "bound_event_templates_json", "[]") or "[]")
+                except ValueError:
+                    cur_bound = []
+                if tkey not in cur_bound:
+                    cur_bound.append(tkey)
+                existing_p.group_type = "EMERGENCY_STANDBY"
+                existing_p.activation_mode = "standby_reserve"
+                existing_p.bound_event_templates_json = json.dumps(sorted(set(cur_bound)), ensure_ascii=False)
+                existing_p.assigned_vehicle_key = assigned_vcode or existing_p.assigned_vehicle_key
+                existing_p.home_zone = entry_zone
+                existing_p.full_name = full_name
+                existing_p.role_title = role_title
+                existing_p.avatar_icon = avatar_icon
+                if pt.get("domain_knowledge_prompt"):
+                    existing_p.domain_knowledge_prompt = str(pt["domain_knowledge_prompt"])
+                existing_p.profile_traits_json = json.dumps(traits_payload, ensure_ascii=False)
+                session.add(existing_p)
+                updated_personas += 1
+
+    session.flush()
+    return {
+        "template_key": tkey,
+        "created_personas": created_personas,
+        "updated_personas": updated_personas,
+        "created_vehicles": created_vehicles,
+        "updated_vehicles": updated_vehicles,
+    }
+
+
+def backfill_default_event_standby_rosters(
+    session: Session,
+    project_id: str,
+    *,
+    sync_initial_standby: bool = False,
+) -> int:
+    """Idempotently populate standby_roster_json on built-in templates that currently have '[]' (FND-R3-08)."""
+    rows = list(
+        session.exec(
+            select(UrbanSimEventTemplate).where(UrbanSimEventTemplate.project_id == project_id)
+        ).all()
+    )
+    updated = 0
+    for row in rows:
+        raw = (getattr(row, "standby_roster_json", None) or "").strip()
+        if not raw or raw == "[]":
+            roster = default_standby_roster_for_template(row.template_key)
+            if roster:
+                row.standby_roster_json = json.dumps(roster, ensure_ascii=False)
+                session.add(row)
+                updated += 1
+    if sync_initial_standby and rows:
+        has_any_standby = session.exec(
+            select(UrbanSimPersona.id).where(
+                UrbanSimPersona.project_id == project_id,
+                UrbanSimPersona.activation_mode == "standby_reserve",
+            )
+        ).first()
+        if has_any_standby is None:
+            for row in rows:
+                if row.template_key in {"gas_explosion", "apartment_fire"}:
+                    res = sync_event_template_standby_to_project(session, project_id, row)
+                    updated += int(res["created_personas"]) + int(res["created_vehicles"])
+    return updated
 
 
 def aggregate_zone_hazards(

@@ -35,6 +35,7 @@ import React, { useCallback, useEffect, useState } from "react";
 import { useNavigate, useParams } from "react-router";
 import {
     EventDryRunResponse,
+    StandbyResponderSpec,
     urbanSimApi,
     UrbanSimCheckpoint,
     UrbanSimEventSchedule,
@@ -60,6 +61,9 @@ const EventStudioPage: React.FC = () => {
     const [tplModalOpen, setTplModalOpen] = useState(false);
     const [editingTpl, setEditingTpl] = useState<UrbanSimEventTemplate | null>(null);
     const [tplPhases, setTplPhases] = useState<VisualEventPhase[]>([]);
+    const [tplStandbyRoster, setTplStandbyRoster] = useState<StandbyResponderSpec[]>([]);
+    const [tplActiveTab, setTplActiveTab] = useState<string>("phases");
+    const [syncingTplId, setSyncingTplId] = useState<string | null>(null);
     const [tplForm] = Form.useForm();
 
     const [schDrawerOpen, setSchDrawerOpen] = useState(false);
@@ -139,6 +143,8 @@ const EventStudioPage: React.FC = () => {
             },
         ];
         setTplPhases(defaultPhases);
+        setTplStandbyRoster([]);
+        setTplActiveTab("phases");
         tplForm.setFieldsValue({
             template_key: "",
             name: "",
@@ -152,6 +158,8 @@ const EventStudioPage: React.FC = () => {
     const openEditTemplate = (tpl: UrbanSimEventTemplate) => {
         setEditingTpl(tpl);
         setTplPhases((tpl.phases || []) as VisualEventPhase[]);
+        setTplStandbyRoster(Array.isArray(tpl.standby_roster) ? tpl.standby_roster : []);
+        setTplActiveTab("phases");
         tplForm.setFieldsValue({
             template_key: tpl.template_key,
             name: tpl.name,
@@ -160,6 +168,21 @@ const EventStudioPage: React.FC = () => {
             severity_default: tpl.severity_default,
         });
         setTplModalOpen(true);
+    };
+
+    const handleSyncStandby = async (tpl: UrbanSimEventTemplate) => {
+        if (!projectId) return;
+        setSyncingTplId(tpl.id);
+        try {
+            const res = await urbanSimApi.syncEventTemplateStandby(projectId, tpl.id);
+            message.success(
+                `Đã đồng bộ lực lượng dự phòng cho "${tpl.name}": +${res.created_personas} nhân sự, +${res.created_vehicles} phương tiện (tổng ${res.total_standby_personas} nhân sự, ${res.total_standby_vehicles} xe).`
+            );
+        } catch (err) {
+            message.error(err instanceof Error ? err.message : "Đồng bộ lực lượng dự phòng thất bại");
+        } finally {
+            setSyncingTplId(null);
+        }
     };
 
     const handleSaveTemplate = async () => {
@@ -173,6 +196,7 @@ const EventStudioPage: React.FC = () => {
                 description: vals.description || "",
                 severity_default: Number(vals.severity_default || 0.7),
                 phases: tplPhases,
+                standby_roster: tplStandbyRoster,
             };
             if (editingTpl) {
                 await urbanSimApi.updateEventTemplate(projectId, editingTpl.id, payload);
@@ -379,14 +403,45 @@ const EventStudioPage: React.FC = () => {
                                             ),
                                         },
                                         {
+                                            title: "Lực lượng Dự phòng (114/115)",
+                                            key: "standby_roster",
+                                            render: (_, r) => {
+                                                const roster = r.standby_roster || [];
+                                                if (roster.length === 0) {
+                                                    return <Text type="secondary" style={{ fontSize: 12 }}>—</Text>;
+                                                }
+                                                return (
+                                                    <Space wrap size={[4, 4]}>
+                                                        {roster.map((u) => (
+                                                            <Tag key={u.unit_key} color="volcano" style={{ margin: 0 }}>
+                                                                {u.category === "medical" ? "🚑" : u.category === "security_police" ? "🚓" : "🚒"} {u.label}
+                                                            </Tag>
+                                                        ))}
+                                                    </Space>
+                                                );
+                                            },
+                                        },
+                                        {
                                             title: "Thao tác",
                                             key: "actions",
-                                            width: 130,
+                                            width: 210,
                                             render: (_, r) => (
-                                                <Space>
+                                                <Space wrap size={4}>
                                                     <Button size="small" onClick={() => openEditTemplate(r)}>
                                                         Sửa
                                                     </Button>
+                                                    {(r.standby_roster || []).length > 0 && (
+                                                        <Button
+                                                            size="small"
+                                                            type="primary"
+                                                            ghost
+                                                            loading={syncingTplId === r.id}
+                                                            data-testid={`event-sync-standby-${r.template_key}`}
+                                                            onClick={() => void handleSyncStandby(r)}
+                                                        >
+                                                            🔄 Đồng bộ
+                                                        </Button>
+                                                    )}
                                                     <Popconfirm
                                                         title="Xóa mẫu sự kiện này?"
                                                         onConfirm={async () => {
@@ -579,7 +634,7 @@ const EventStudioPage: React.FC = () => {
                 title={editingTpl ? `Sửa mẫu: ${editingTpl.name}` : "Thêm Mẫu sự kiện Thế giới"}
                 onCancel={() => setTplModalOpen(false)}
                 onOk={handleSaveTemplate}
-                width={680}
+                width="min(780px, 96vw)"
                 okText="Lưu mẫu sự kiện"
             >
                 <Form form={tplForm} layout="vertical">
@@ -621,11 +676,248 @@ const EventStudioPage: React.FC = () => {
                     <Form.Item name="description" label="Mô tả nghiệp vụ">
                         <Input />
                     </Form.Item>
-                    <VisualDominoEventGraph
-                        phases={tplPhases}
-                        onChangePhases={setTplPhases}
-                        availableZones={zones.map((z) => ({ zone_key: z.zone_key, name: z.name }))}
-                        availableTemplates={templates.map((t) => ({ template_key: t.template_key, name: t.name }))}
+                    <Tabs
+                        activeKey={tplActiveTab}
+                        onChange={setTplActiveTab}
+                        items={[
+                            {
+                                key: "phases",
+                                label: `⚡ Các pha diễn biến (${tplPhases.length})`,
+                                children: (
+                                    <VisualDominoEventGraph
+                                        phases={tplPhases}
+                                        onChangePhases={setTplPhases}
+                                        availableZones={zones.map((z) => ({ zone_key: z.zone_key, name: z.name }))}
+                                        availableTemplates={templates.map((t) => ({ template_key: t.template_key, name: t.name }))}
+                                    />
+                                ),
+                            },
+                            {
+                                key: "standby",
+                                label: `🚨 Nhân tố & Phương tiện Dự phòng đi kèm (${tplStandbyRoster.length})`,
+                                children: (
+                                    <Space direction="vertical" size={10} style={{ width: "100%" }} data-testid="event-studio-standby-tab">
+                                        <Alert
+                                            type="info"
+                                            showIcon
+                                            message="Đội dự phòng ngủ đông ($0 token LLM) khi bình thường, tự xuất kích khi sự kiện kích hoạt"
+                                            description="Bạn có thể tùy chỉnh đội PCCC 114, Y tế 115, Cứu hộ kỹ thuật hoặc ANTT đi kèm mẫu sự kiện này rồi bấm Đồng bộ vào dự án."
+                                        />
+                                        <Space wrap>
+                                            <Button
+                                                size="small"
+                                                type="dashed"
+                                                icon={<PlusOutlined />}
+                                                data-testid="event-add-standby-unit-btn"
+                                                onClick={() => {
+                                                    const idx = tplStandbyRoster.length + 1;
+                                                    setTplStandbyRoster((prev) => [
+                                                        ...prev,
+                                                        {
+                                                            unit_key: `custom_standby_${idx}`,
+                                                            label: `Đội Ứng cứu Dự phòng #${idx}`,
+                                                            category: "fire_rescue",
+                                                            dispatch_trigger: "hybrid",
+                                                            min_severity: 0.65,
+                                                            dispatch_delay_ticks: 1,
+                                                            entry_zone: zones[0]?.zone_key || "SEC_CONTROL",
+                                                            hazard_mitigation_rate: 0.35,
+                                                            cooldown_ticks: 2,
+                                                            personas: [
+                                                                {
+                                                                    unit_key: `custom_standby_${idx}_lead`,
+                                                                    full_name: `Đội trưởng Ứng cứu #${idx}`,
+                                                                    role_code: "RESPONDER_FIREFIGHTER",
+                                                                    role_title: "Chỉ huy Ứng cứu",
+                                                                    avatar_icon: "🧑‍🚒",
+                                                                },
+                                                            ],
+                                                            vehicles: [
+                                                                {
+                                                                    vehicle_code: `VEH-RESCUE-${idx}`,
+                                                                    asset_key: "fire_engine_truck",
+                                                                    name: `Xe cứu hỏa #${idx}`,
+                                                                    vehicle_type: "emergency",
+                                                                    vehicle_subtype: "fire_truck",
+                                                                    icon_emoji: "🚒",
+                                                                    speed_mps: 14.0,
+                                                                    capacity: 6,
+                                                                },
+                                                            ],
+                                                        },
+                                                    ]);
+                                                }}
+                                            >
+                                                Thêm đội dự phòng
+                                            </Button>
+                                            {editingTpl && (
+                                                <Button
+                                                    size="small"
+                                                    type="primary"
+                                                    ghost
+                                                    loading={syncingTplId === editingTpl.id}
+                                                    data-testid="event-modal-sync-standby-btn"
+                                                    onClick={() => void handleSyncStandby(editingTpl)}
+                                                >
+                                                    🔄 Đồng bộ vào dự án
+                                                </Button>
+                                            )}
+                                        </Space>
+                                        {tplStandbyRoster.length === 0 ? (
+                                            <Empty
+                                                image={Empty.PRESENTED_IMAGE_SIMPLE}
+                                                description="Chưa khai báo đội dự phòng đi kèm mẫu sự kiện này."
+                                            />
+                                        ) : (
+                                            tplStandbyRoster.map((unit, uIdx) => (
+                                                <Card
+                                                    key={unit.unit_key || uIdx}
+                                                    size="small"
+                                                    title={
+                                                        <Space size={6}>
+                                                            <span>
+                                                                {unit.category === "medical"
+                                                                    ? "🚑"
+                                                                    : unit.category === "security_police"
+                                                                      ? "🚓"
+                                                                      : "🚒"}
+                                                            </span>
+                                                            <span>{unit.label}</span>
+                                                            <Tag style={{ margin: 0 }}>{unit.unit_key}</Tag>
+                                                        </Space>
+                                                    }
+                                                    extra={
+                                                        <Button
+                                                            size="small"
+                                                            danger
+                                                            type="text"
+                                                            icon={<DeleteOutlined />}
+                                                            onClick={() =>
+                                                                setTplStandbyRoster((prev) =>
+                                                                    prev.filter((_, i) => i !== uIdx)
+                                                                )
+                                                            }
+                                                        />
+                                                    }
+                                                >
+                                                    <Row gutter={[8, 8]}>
+                                                        <Col xs={24} sm={12}>
+                                                            <Text style={{ fontSize: 11 }}>Tên đội</Text>
+                                                            <Input
+                                                                size="small"
+                                                                value={unit.label}
+                                                                onChange={(e) => {
+                                                                    const val = e.target.value;
+                                                                    setTplStandbyRoster((prev) =>
+                                                                        prev.map((x, i) => (i === uIdx ? { ...x, label: val } : x))
+                                                                    );
+                                                                }}
+                                                            />
+                                                        </Col>
+                                                        <Col xs={12} sm={6}>
+                                                            <Text style={{ fontSize: 11 }}>Phân loại</Text>
+                                                            <Select
+                                                                size="small"
+                                                                style={{ width: "100%" }}
+                                                                value={unit.category}
+                                                                onChange={(val) =>
+                                                                    setTplStandbyRoster((prev) =>
+                                                                        prev.map((x, i) => (i === uIdx ? { ...x, category: val } : x))
+                                                                    )
+                                                                }
+                                                                options={[
+                                                                    { value: "fire_rescue", label: "🚒 PCCC 114" },
+                                                                    { value: "medical", label: "🚑 Y tế 115" },
+                                                                    { value: "utility_rescue", label: "🚐 Cứu hộ KT" },
+                                                                    { value: "security_police", label: "🚓 ANTT 113" },
+                                                                ]}
+                                                            />
+                                                        </Col>
+                                                        <Col xs={12} sm={6}>
+                                                            <Text style={{ fontSize: 11 }}>Cơ chế gọi</Text>
+                                                            <Select
+                                                                size="small"
+                                                                style={{ width: "100%" }}
+                                                                value={unit.dispatch_trigger || "hybrid"}
+                                                                onChange={(val) =>
+                                                                    setTplStandbyRoster((prev) =>
+                                                                        prev.map((x, i) =>
+                                                                            i === uIdx ? { ...x, dispatch_trigger: val } : x
+                                                                        )
+                                                                    )
+                                                                }
+                                                                options={[
+                                                                    { value: "hybrid", label: "Hybrid (Gọi + Tự động)" },
+                                                                    { value: "auto_alarm", label: "Tự động báo động" },
+                                                                    { value: "manual_call", label: "Chỉ khi BQL/CD gọi" },
+                                                                ]}
+                                                            />
+                                                        </Col>
+                                                        <Col xs={12} sm={8}>
+                                                            <Text style={{ fontSize: 11 }}>Cổng vào (entry_zone)</Text>
+                                                            <Select
+                                                                size="small"
+                                                                style={{ width: "100%" }}
+                                                                value={unit.entry_zone || "SEC_CONTROL"}
+                                                                onChange={(val) =>
+                                                                    setTplStandbyRoster((prev) =>
+                                                                        prev.map((x, i) => (i === uIdx ? { ...x, entry_zone: val } : x))
+                                                                    )
+                                                                }
+                                                                options={zones.map((z) => ({
+                                                                    value: z.zone_key,
+                                                                    label: `${z.name} (${z.zone_key})`,
+                                                                }))}
+                                                            />
+                                                        </Col>
+                                                        <Col xs={6} sm={8}>
+                                                            <Text style={{ fontSize: 11 }}>Ngưỡng Severity</Text>
+                                                            <InputNumber
+                                                                size="small"
+                                                                min={0.1}
+                                                                max={1.0}
+                                                                step={0.05}
+                                                                style={{ width: "100%" }}
+                                                                value={unit.min_severity ?? 0.65}
+                                                                onChange={(val) =>
+                                                                    setTplStandbyRoster((prev) =>
+                                                                        prev.map((x, i) =>
+                                                                            i === uIdx ? { ...x, min_severity: Number(val ?? 0.65) } : x
+                                                                        )
+                                                                    )
+                                                                }
+                                                            />
+                                                        </Col>
+                                                        <Col xs={6} sm={8}>
+                                                            <Text style={{ fontSize: 11 }}>Độ trễ (tick)</Text>
+                                                            <InputNumber
+                                                                size="small"
+                                                                min={0}
+                                                                max={10}
+                                                                style={{ width: "100%" }}
+                                                                value={unit.dispatch_delay_ticks ?? 1}
+                                                                onChange={(val) =>
+                                                                    setTplStandbyRoster((prev) =>
+                                                                        prev.map((x, i) =>
+                                                                            i === uIdx ? { ...x, dispatch_delay_ticks: Number(val ?? 1) } : x
+                                                                        )
+                                                                    )
+                                                                }
+                                                            />
+                                                        </Col>
+                                                    </Row>
+                                                    <div style={{ marginTop: 6, fontSize: 11.5, color: "#475569" }}>
+                                                        Nhân sự: {(unit.personas || []).map((p) => `${p.avatar_icon || "🧑‍🚒"} ${p.full_name}`).join(", ") || "—"}
+                                                        {" · "}
+                                                        Xe: {(unit.vehicles || []).map((v) => `${v.icon_emoji || "🚒"} ${v.name} (${v.vehicle_code})`).join(", ") || "—"}
+                                                    </div>
+                                                </Card>
+                                            ))
+                                        )}
+                                    </Space>
+                                ),
+                            },
+                        ]}
                     />
                 </Form>
             </Modal>

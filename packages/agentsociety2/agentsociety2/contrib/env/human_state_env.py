@@ -418,6 +418,7 @@ class HumanStateEnv(EnvBase):
         step_scale = min(1.0, max(0.20, dt_hours * 1.5))
 
         zone_hazards: dict[str, dict[str, Any]] = {}
+        sensory_exposures: dict[str, list[dict[str, Any]]] = {}
         agent_pos_map: dict[int, dict[str, Any]] = {}
         rdir = self._resolve_run_dir()
         if rdir is not None:
@@ -425,8 +426,11 @@ class HumanStateEnv(EnvBase):
             if haz_path.is_file():
                 try:
                     hdata = json.loads(haz_path.read_text(encoding="utf-8"))
-                    if isinstance(hdata, dict) and isinstance(hdata.get("zone_hazards"), dict):
-                        zone_hazards = dict(hdata["zone_hazards"])
+                    if isinstance(hdata, dict):
+                        if isinstance(hdata.get("zone_hazards"), dict):
+                            zone_hazards = dict(hdata["zone_hazards"])
+                        if isinstance(hdata.get("agent_sensory_exposures"), dict):
+                            sensory_exposures = dict(hdata["agent_sensory_exposures"])
                 except (OSError, ValueError):
                     pass
             pos_path = rdir / "state" / "agent_positions.json"
@@ -440,6 +444,38 @@ class HumanStateEnv(EnvBase):
                 except (OSError, ValueError, TypeError):
                     pass
 
+        # Rev-3: Read standby_activations (skip DORMANT_STANDBY from physiology/avg_stress) & medical_aid_commands.json (FND-R3-01/03)
+        dormant_standby_ids: set[int] = set()
+        medical_aid_by_zone: dict[str, list[dict[str, Any]]] = {}
+        if not hasattr(self, "_processed_medical_cmd_ids"):
+            self._processed_medical_cmd_ids: set[int] = set()
+        if rdir is not None:
+            st_p = rdir / "state" / "standby_activations.json"
+            if st_p.is_file():
+                try:
+                    raw_st = json.loads(st_p.read_text(encoding="utf-8"))
+                    for k, v in ((raw_st.get("agents") or {}) if isinstance(raw_st, dict) else {}).items():
+                        if isinstance(v, dict) and str(v.get("status") or "").upper() == "DORMANT_STANDBY":
+                            dormant_standby_ids.add(int(k))
+                except (OSError, ValueError):
+                    pass
+            med_p = rdir / "state" / "medical_aid_commands.json"
+            if med_p.is_file():
+                try:
+                    raw_med = json.loads(med_p.read_text(encoding="utf-8"))
+                    for mcmd in ((raw_med.get("commands") or []) if isinstance(raw_med, dict) else []):
+                        if not isinstance(mcmd, dict):
+                            continue
+                        mcid = int(mcmd.get("command_id") or 0)
+                        if mcid <= 0 or mcid in self._processed_medical_cmd_ids:
+                            continue
+                        self._processed_medical_cmd_ids.add(mcid)
+                        tz = str(mcmd.get("target_zone") or "").strip()
+                        if tz:
+                            medical_aid_by_zone.setdefault(tz, []).append(mcmd)
+                except (OSError, ValueError):
+                    pass
+
         records: list[dict[str, Any]] = []
         active_cnt = 0
         sick_cnt = 0
@@ -448,6 +484,8 @@ class HumanStateEnv(EnvBase):
         stress_sum = 0.0
 
         for aid in sorted(self._states):
+            if aid in dormant_standby_ids:
+                continue
             st = self._states[aid]
             ls = normalize_life_state(st.get("life_state"))
             neuro = self._neuroticism(aid)
@@ -458,6 +496,18 @@ class HumanStateEnv(EnvBase):
             # Phase 30 World Hazard Exposure (capped per world_hazards.json; never triggers DECEASED)
             pos_info = agent_pos_map.get(aid) or {}
             cur_zone = str(pos_info.get("zone_key") or (self._personas.get(aid) or {}).get("home_zone") or "")
+            # Apply real medical triage from EMS/Doctor responders at this zone (INV-H04, FND-R3-03)
+            for mcmd in medical_aid_by_zone.get(cur_zone, []):
+                h_gain = float(mcmd.get("health_restore") or 0.15)
+                s_drop = float(mcmd.get("stress_reduction") or 0.20)
+                st["health"] = _clamp01(float(st["health"]) + h_gain)
+                st["stress"] = _clamp01(float(st["stress"]) - s_drop)
+                self._emit_human_event(
+                    aid=aid,
+                    action="medical_aid_received",
+                    summary=f"Được đội Y tế 115 sơ cứu tại {cur_zone}: +{round(h_gain, 2)} sức khỏe, -{round(s_drop, 2)} stress",
+                    details={"zone_key": cur_zone, "command_id": mcmd.get("command_id")},
+                )
             hz = zone_hazards.get(cur_zone) if cur_zone else None
             hazard_reason = ""
             if isinstance(hz, dict) and float(hz.get("hazard_level") or 0.0) > 0.0 and ls != "HOSPITALIZED":
@@ -487,6 +537,35 @@ class HumanStateEnv(EnvBase):
                             "overlap_capped": bool(hz.get("overlap_capped", False)),
                         },
                     )
+            elif ls != "HOSPITALIZED":
+                # Psychological stress exposure for agents outside epicenter who directly hear/smell/see the shock (INV-P02)
+                s_exps = sensory_exposures.get(str(aid)) or []
+                if isinstance(s_exps, list) and s_exps:
+                    top_exp = max(s_exps, key=lambda x: float(x.get("severity") or 0.0) if isinstance(x, dict) else 0.0)
+                    if isinstance(top_exp, dict):
+                        sev_s = max(0.2, min(1.0, float(top_exp.get("severity") or 0.7)))
+                        dist_s = float(top_exp.get("distance_pct") or 20.0)
+                        ch_s = str(top_exp.get("channel") or "hearing")
+                        prox = max(0.25, 1.0 - dist_s / 60.0)
+                        sg_s = min(0.32, 0.28 * sev_s * prox) * (0.75 + 0.5 * neuro)
+                        if sg_s > 0.01:
+                            st["stress"] = _clamp01(float(st["stress"]) + sg_s)
+                            ev_n = str(top_exp.get("event_name") or top_exp.get("event_id") or "Sự cố")
+                            hazard_reason = f"Cảm nhận ({ch_s}) sự cố {ev_n} ở khoảng cách {round(dist_s, 1)}%"
+                            self._emit_human_event(
+                                aid=aid,
+                                action="hazard_exposure_applied",
+                                summary=f"Căng thẳng tâm lý ({ch_s}, cách {round(dist_s, 1)}%): +{round(sg_s, 4)} stress ({ev_n})",
+                                details={
+                                    "phase_order": self.STEP_PHASE_ORDER,
+                                    "zone_key": cur_zone,
+                                    "channel": ch_s,
+                                    "distance_pct": round(dist_s, 2),
+                                    "health_loss": 0.0,
+                                    "stress_gain": round(sg_s, 4),
+                                    "fatigue_gain": 0.0,
+                                },
+                            )
 
             routine = self._compiled_routines.get(aid)
             slot = (
@@ -852,6 +931,7 @@ class HumanStateEnv(EnvBase):
             "recovery_rate_scale": float(self._recovery_rate_scale),
             "states": {str(k): dict(v) for k, v in self._states.items()},
             "last_friction_step": {str(k): int(v) for k, v in self._last_friction_step.items()},
+            "processed_medical_cmd_ids": sorted(getattr(self, "_processed_medical_cmd_ids", set())),
             "last_contagion_step": {str(k): int(v) for k, v in self._last_contagion_step.items()},
             "stress_history": {str(k): list(v) for k, v in self._stress_history.items()},
         }
@@ -876,6 +956,9 @@ class HumanStateEnv(EnvBase):
             self._emotional_contagion_scale = float(data["emotional_contagion_scale"])
         if data.get("recovery_rate_scale") is not None:
             self._recovery_rate_scale = float(data["recovery_rate_scale"])
+        self._processed_medical_cmd_ids = {
+            int(x) for x in (data.get("processed_medical_cmd_ids") or [])
+        }
         raw_states = data.get("states") or {}
         for k, v in raw_states.items():
             if not isinstance(v, dict):

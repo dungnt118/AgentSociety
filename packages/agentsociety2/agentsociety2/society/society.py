@@ -1267,6 +1267,36 @@ class AgentSociety:
     # ------------------------------------------------------------------
     # Step / Run — the hot path (no agent objects held)
     # ------------------------------------------------------------------
+    def _dormant_standby_ids(self) -> set[int]:
+        """Return agent_ids currently in DORMANT_STANDBY from state/standby_activations.json ($0 token, FND-R3-01)."""
+        ws = getattr(self, "_workspace_root", None)
+        if ws is None:
+            return set()
+        act_path = Path(ws) / "state" / "standby_activations.json"
+        if not act_path.is_file():
+            return set()
+        try:
+            raw = json.loads(act_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return set()
+        agents_map = raw.get("agents") if isinstance(raw, dict) else None
+        if not isinstance(agents_map, dict):
+            return set()
+        dormant: set[int] = set()
+        for k, v in agents_map.items():
+            if isinstance(v, dict) and str(v.get("status") or "").upper() == "DORMANT_STANDBY":
+                try:
+                    dormant.add(int(k))
+                except (TypeError, ValueError):
+                    pass
+        return dormant
+
+    def _active_non_dormant_ids(self) -> list[int]:
+        dormant = self._dormant_standby_ids()
+        if not dormant:
+            return list(self._agent_ids)
+        return [aid for aid in self._agent_ids if int(aid) not in dormant]
+
     async def step(self, tick: int):
         """推进一次仿真步：sync clock → 切批 ``step_agent_batch`` → env.step → 前进时钟。
 
@@ -1282,14 +1312,15 @@ class AgentSociety:
         if self._replay_writer is not None:
             await self._write_simulation_timeline_point(self._step_count, self._t)
 
-        # Chunk ids and submit one Ray Task per chunk.
+        # Chunk ids and submit one Ray Task per chunk (skip DORMANT_STANDBY -> $0 LLM tokens, INV-R3-01).
         refs = []
         batch_agent_ids: list[list[int]] = []
-        if self._agent_ids:
+        step_agent_ids = self._active_non_dormant_ids()
+        if step_agent_ids:
             proxy = await self._resolve_service_proxy()
             # Retrying a crashed worker could reapply partially persisted actions.
             task = step_agent_batch.options(max_retries=0)
-            for ids in _chunked(self._agent_ids, self._batch_size):
+            for ids in _chunked(step_agent_ids, self._batch_size):
                 batch_agent_ids.append(ids)
                 refs.append(
                     task.remote(
@@ -1436,7 +1467,7 @@ class AgentSociety:
                 except Exception:
                     logger.debug("Failed to emit step_failed urban event", exc_info=True)
 
-        total_agents = max(1, len(self._agent_ids))
+        total_agents = max(1, len(self._active_non_dormant_ids()))
         failed_count = len(failed_ids) if failed_ids else len(failure_items)
         fail_ratio = float(failed_count) / float(total_agents)
         consecutive_ratio = float(getattr(self, "_consecutive_failure_ratio", 0.10))
@@ -1784,7 +1815,7 @@ class AgentSociety:
         ids = (
             [int(i) for i in target_agent_ids]
             if target_agent_ids is not None
-            else list(self._agent_ids)
+            else self._active_non_dormant_ids()
         )
         known = set(self._agent_ids)
         missing = [i for i in ids if i not in known]
@@ -1866,7 +1897,7 @@ class AgentSociety:
         ids = (
             list(target_agent_ids)
             if target_agent_ids is not None
-            else list(self._agent_ids)
+            else self._active_non_dormant_ids()
         )
         # Validate ids against known specs.
         known = set(self._agent_ids)

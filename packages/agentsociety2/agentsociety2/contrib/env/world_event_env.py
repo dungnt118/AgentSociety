@@ -53,6 +53,7 @@ class WorldEventEnv(EnvBase):
         checkpoints: list[dict[str, Any]] | None = None,
         personas: list[dict[str, Any]] | None = None,
         bql_agent_ids: list[int] | None = None,
+        standby_roster: list[dict[str, Any]] | None = None,
         run_seed: int = 42,
         events_log_path: str | None = None,
         run_dir: str | None = None,
@@ -102,6 +103,38 @@ class WorldEventEnv(EnvBase):
         self._closed_checkpoints: list[str] = []
         self._official_warnings: list[dict[str, Any]] = []
         self._triggered_domino_keys: set[str] = set()
+
+        # Rev-3: Event-bound Standby Reserve FSM, Mitigation Ledger & Single-Writer IPC Queues (FND-R3-01..04, INV-R3-01..02)
+        self._standby_roster: dict[int, dict[str, Any]] = {}
+        self._standby_activations: dict[str, dict[str, Any]] = {}
+        for item in (standby_roster or []):
+            if not isinstance(item, dict) or item.get("agent_id") is None:
+                continue
+            aid_i = int(item["agent_id"])
+            rec = dict(item)
+            self._standby_roster[aid_i] = rec
+            self._standby_activations[str(aid_i)] = {
+                "agent_id": aid_i,
+                "unit_key": str(rec.get("unit_key") or f"standby_{aid_i}"),
+                "category": str(rec.get("category") or "fire_rescue"),
+                "status": "DORMANT_STANDBY",
+                "entry_zone": str(rec.get("entry_zone") or self._default_zone_key()),
+                "target_zone": None,
+                "event_id": None,
+                "vehicle_code": rec.get("vehicle_code"),
+                "dispatched_tick": None,
+                "on_scene_tick": None,
+                "standing_down_tick": None,
+                "dispatch_brief": "",
+            }
+        self._pending_emergency_calls: list[dict[str, Any]] = []
+        self._pending_response_actions: list[dict[str, Any]] = []
+        self._emergency_calls_log: list[dict[str, Any]] = []
+        self._event_mitigation_delta: dict[str, float] = {}
+        self._contained_event_ids: set[str] = set()
+        self._next_ipc_cmd_id: int = 1
+        self._vehicle_dispatch_commands: list[dict[str, Any]] = []
+        self._medical_aid_commands: list[dict[str, Any]] = []
 
     def _resolve_run_dir(self) -> Path | None:
         if self._run_dir is not None:
@@ -324,15 +357,27 @@ class WorldEventEnv(EnvBase):
                     expired_ids.append(eid)
                 continue
             ev["current_phase"] = ph["phase_name"]
+            # Apply persistent cumulative mitigation from emergency responders (INV-H04, FND-R3-03)
+            mit_delta = float(self._event_mitigation_delta.get(eid) or 0.0)
+            eff_ph = dict(ph)
+            if mit_delta > 0.0:
+                eff_h = max(0.0, round(float(eff_ph.get("hazard_level") or 0.0) - mit_delta, 4))
+                eff_ph["hazard_level"] = eff_h
+                if eff_h <= 0.05:
+                    eff_ph["block_zone"] = False
+                    eff_ph["health_loss_per_hour"] = 0.0
+                    eff_ph["stress_gain_per_hour"] = 0.0
+                    ev["contained"] = True
+                    self._contained_event_ids.add(eid)
             for z in ev.get("target_zones") or []:
-                entries_by_zone.setdefault(z, []).append(ph)
-                if ph["block_zone"]:
+                entries_by_zone.setdefault(z, []).append(eff_ph)
+                if eff_ph["block_zone"]:
                     blocked_zones.add(z)
-                if ph["close_checkpoints"]:
+                if eff_ph["close_checkpoints"]:
                     for ckey, cp in self._checkpoints.items():
                         if str(cp.get("zone_key") or "") == z:
                             closed_cps.add(ckey)
-            if ph["close_checkpoints"]:
+            if eff_ph["close_checkpoints"]:
                 for ckey in ev.get("target_checkpoints") or []:
                     closed_cps.add(str(ckey).upper())
 
@@ -353,26 +398,105 @@ class WorldEventEnv(EnvBase):
         self._blocked_zones = sorted(blocked_zones)
         self._closed_checkpoints = sorted(closed_cps)
 
+        # Compute per-agent multi-modal sensory exposure map strictly honoring INV-P02 (Zero-Telepathy)
+        warned_zones: set[str] = set()
+        for w in self._official_warnings[-10:]:
+            for wz in w.get("target_zones") or []:
+                warned_zones.add(str(wz))
+
+        agent_sensory_exposures: dict[str, list[dict[str, Any]]] = {}
+        dormant_ids = {
+            int(k)
+            for k, v in self._standby_activations.items()
+            if isinstance(v, dict) and str(v.get("status") or "").upper() == "DORMANT_STANDBY"
+        }
+        if self._active_events and self._personas:
+            for aid in sorted(self._personas):
+                if aid in dormant_ids:
+                    continue
+                apos = self._get_agent_position(aid)
+                sensed_list: list[dict[str, Any]] = []
+                for eid, ev in self._active_events.items():
+                    sense = self._sense_event_for_agent(apos, aid, ev, warned_zones)
+                    if sense is None:
+                        continue
+                    rel_min = self._elapsed_minutes - float(ev.get("start_offset_minutes") or 0.0)
+                    ph_now = _phase_at_offset(ev, rel_min) or {}
+                    sensed_list.append(
+                        {
+                            "event_id": eid,
+                            "event_name": str(ev.get("name") or ev.get("template_key") or eid),
+                            "template_key": str(ev.get("template_key") or ""),
+                            "channel": str(sense.get("channel") or "sight"),
+                            "distance_pct": float(sense.get("distance_pct") or 0.0),
+                            "floor_diff": int(sense.get("floor_diff") or 0),
+                            "target_zones": [str(z) for z in (ev.get("target_zones") or [])],
+                            "severity": float(ev.get("severity") or 0.7),
+                            "sensory_cue": str(ph_now.get("sensory_cue") or f"Sự cố {ev.get('name') or eid}"),
+                            "applied_tick": int(ev.get("applied_tick") or self._step_idx),
+                            "applied_sim_time": str(
+                                ev.get("applied_sim_time")
+                                or (self.t.isoformat() if isinstance(getattr(self, "t", None), datetime) else "")
+                            ),
+                        }
+                    )
+                if sensed_list:
+                    agent_sensory_exposures[str(aid)] = sensed_list
+
         rdir = self._resolve_run_dir()
         if rdir is not None:
             hazards_path = rdir / "state" / "world_hazards.json"
             hazards_path.parent.mkdir(parents=True, exist_ok=True)
+            sim_time_iso = self.t.isoformat() if isinstance(getattr(self, "t", None), datetime) else ""
             payload = {
                 "step_idx": int(self._step_idx),
                 "tick_seconds": int(tick or 300),
-                "sim_time": self.t.isoformat() if isinstance(getattr(self, "t", None), datetime) else "",
+                "sim_time": sim_time_iso,
                 "elapsed_minutes": round(self._elapsed_minutes, 2),
                 "active_events": list(self._active_events.values()),
                 "zone_hazards": self._zone_hazards,
                 "blocked_zones": self._blocked_zones,
                 "closed_checkpoints": self._closed_checkpoints,
                 "official_warnings": self._official_warnings[-30:],
+                "agent_sensory_exposures": agent_sensory_exposures,
                 "overlap_capped_zones": [
                     z for z, hz in self._zone_hazards.items() if hz.get("overlap_capped")
                 ],
                 "applied_command_ids": sorted(self._applied_command_ids),
             }
             atomic_write_text(hazards_path, json.dumps(payload, ensure_ascii=False, indent=2))
+
+            # Append per-tick snapshot to state/world_hazards_history.jsonl for exact Replay reconstruction
+            if self._step_idx > 0 and sim_time_iso:
+                hist_path = rdir / "state" / "world_hazards_history.jsonl"
+                hist_rec = {
+                    "step_idx": int(self._step_idx),
+                    "sim_time": sim_time_iso,
+                    "active_events": [
+                        {
+                            "event_id": str(ev.get("event_id") or ""),
+                            "template_key": str(ev.get("template_key") or ""),
+                            "name": str(ev.get("name") or ev.get("template_key") or ""),
+                            "current_phase": ev.get("current_phase"),
+                            "severity": float(ev.get("severity") or 0.7),
+                            "target_zones": list(ev.get("target_zones") or []),
+                            "source": str(ev.get("source") or ""),
+                            "injection_tier": str(ev.get("injection_tier") or "zone"),
+                            "applied_tick": ev.get("applied_tick"),
+                            "applied_sim_time": ev.get("applied_sim_time"),
+                        }
+                        for ev in self._active_events.values()
+                    ],
+                    "zone_hazards": self._zone_hazards,
+                    "blocked_zones": self._blocked_zones,
+                    "closed_checkpoints": self._closed_checkpoints,
+                    "agent_sensory_exposures": agent_sensory_exposures,
+                }
+                try:
+                    with hist_path.open("a", encoding="utf-8") as hf:
+                        hf.write(json.dumps(hist_rec, ensure_ascii=False) + "\n")
+                except OSError:
+                    pass
 
             flag_path = rdir / "ACTIVE_EVENT_TICK"
             if self._active_events:
@@ -466,6 +590,8 @@ class WorldEventEnv(EnvBase):
             "domino_rules": list(domino_rules or []),
             "phases": eff_phases,
             "current_phase": eff_phases[0].get("phase_name", "onset"),
+            "applied_tick": int(self._step_idx),
+            "applied_sim_time": self.t.isoformat() if isinstance(getattr(self, "t", None), datetime) else "",
         }
         self._active_events[event_id] = inst
 
@@ -594,6 +720,10 @@ class WorldEventEnv(EnvBase):
                                 details={
                                     "event_id": eid,
                                     "command_id": cid,
+                                    "name": inst["name"],
+                                    "severity": inst["severity"],
+                                    "phases": inst["phases"],
+                                    "start_offset_minutes": inst["start_offset_minutes"],
                                     "injection_tier": inst["injection_tier"],
                                     "template_key": tkey,
                                     "target_zones": inst["target_zones"],
@@ -605,6 +735,8 @@ class WorldEventEnv(EnvBase):
                                     "matched_agent_ids": inst.get("target_agent_ids") or [],
                                     "sensory_profile": inst.get("sensory_profile") or {},
                                     "applied_tick": self._step_idx,
+                                    "applied_sim_time": t.isoformat(),
+                                    "note": str(cmd.get("note") or ""),
                                 },
                             )
                         if cmd_modified:
@@ -707,11 +839,20 @@ class WorldEventEnv(EnvBase):
                     details={
                         "parent_event_id": pev["event_id"],
                         "event_id": sp_eid,
+                        "name": sp_inst["name"],
+                        "severity": sp_inst["severity"],
+                        "phases": sp_inst["phases"],
+                        "start_offset_minutes": sp_inst["start_offset_minutes"],
                         "template_key": sp_tkey,
                         "target_zones": sp_inst["target_zones"],
                         "target_asset_code": sp_inst.get("target_asset_code"),
+                        "applied_tick": self._step_idx,
+                        "applied_sim_time": t.isoformat(),
                     },
                 )
+
+            # 2c. Rev-3: Advance Standby Reserve FSM, apply emergency responses & commit Single-Writer IPC (phase 10)
+            self._advance_standby_fsm_and_persist_ipc(t)
 
             # 3. Aggregate zone hazards + write world_hazards.json + update ACTIVE_EVENT_TICK
             self._recompute_hazards_and_persist_files(tick)
@@ -860,6 +1001,411 @@ class WorldEventEnv(EnvBase):
             )
             return {"ok": True, "agent_id": aid, "zone_key": z, "reported": True}
 
+    def _match_service_category(self, service_type: str, unit_category: str) -> bool:
+        st = str(service_type or "").strip().lower()
+        cat = str(unit_category or "").strip().lower()
+        if not st or st in {"all", "emergency", "114_115"}:
+            return True
+        if st in {"fire", "pccc", "114", "fire_rescue"}:
+            return cat in {"fire_rescue", "medical"}
+        if st in {"medical", "ems", "ambulance", "115", "doctor"}:
+            return cat == "medical"
+        if st in {"rescue", "structural", "structural_rescue"}:
+            return cat in {"structural_rescue", "fire_rescue"}
+        if st in {"police", "security", "113", "security_response"}:
+            return cat == "security_response"
+        return st == cat
+
+    def _advance_standby_fsm_and_persist_ipc(self, t: datetime) -> None:
+        """Single-Writer Phase-10 commit for Standby FSM, Mitigation Ledger & Vehicle/Medical IPC (FND-R3-03/04)."""
+        sim_time_iso = t.isoformat() if isinstance(t, datetime) else ""
+        rdir = self._resolve_run_dir()
+
+        # 1. Drain pending emergency calls (deduplicated by (event_id, unit_key))
+        calls_this_step = list(self._pending_emergency_calls)
+        self._pending_emergency_calls.clear()
+        called_units: dict[str, dict[str, Any]] = {}
+        for call in calls_this_step:
+            self._emergency_calls_log.append(call)
+            tz = str(call.get("zone_key") or "")
+            st = str(call.get("service_type") or "fire")
+            for aid_i, spec in self._standby_roster.items():
+                ukey = str(spec.get("unit_key") or f"standby_{aid_i}")
+                if self._match_service_category(st, str(spec.get("category") or "")):
+                    called_units.setdefault(
+                        ukey,
+                        {
+                            "zone_key": tz,
+                            "caller_agent_id": call.get("agent_id"),
+                            "reason": str(call.get("reason") or ""),
+                            "event_id": call.get("event_id"),
+                        },
+                    )
+
+        # 2. Drain pending emergency response actions (mitigation_ledger & medical_aid_commands)
+        actions_this_step = list(self._pending_response_actions)
+        self._pending_response_actions.clear()
+        medical_cmds_added = False
+        for act in actions_this_step:
+            aid_i = int(act["agent_id"])
+            eid = str(act.get("event_id") or "")
+            atype = str(act.get("action_type") or "suppress_fire").lower()
+            tzone = str(act.get("target_zone") or "")
+            spec = self._standby_roster.get(aid_i) or {}
+            if atype in {"suppress_fire", "rescue_assist", "perimeter_control", "evacuate_assist"}:
+                rate = float(spec.get("hazard_mitigation_rate") or 0.25)
+                if eid and eid in self._active_events:
+                    self._event_mitigation_delta[eid] = round(
+                        float(self._event_mitigation_delta.get(eid) or 0.0) + rate, 4
+                    )
+                else:
+                    for active_eid, aev in self._active_events.items():
+                        if not tzone or tzone in (aev.get("target_zones") or []):
+                            self._event_mitigation_delta[active_eid] = round(
+                                float(self._event_mitigation_delta.get(active_eid) or 0.0) + rate, 4
+                            )
+            if atype in {"medical_triage", "first_aid"}:
+                cmd = {
+                    "command_id": self._next_ipc_cmd_id,
+                    "step_idx": int(self._step_idx),
+                    "sim_time": sim_time_iso,
+                    "responder_agent_id": aid_i,
+                    "target_zone": tzone,
+                    "health_restore": 0.15,
+                    "stress_reduction": 0.20,
+                    "note": str(act.get("note") or "Sơ cứu y tế hiện trường 115"),
+                }
+                self._next_ipc_cmd_id += 1
+                self._medical_aid_commands.append(cmd)
+                medical_cmds_added = True
+
+        # 3. Advance FSM for every standby agent (DORMANT_STANDBY -> DISPATCHED -> ON_SCENE -> STANDING_DOWN -> DORMANT_STANDBY)
+        vehicle_cmds_added = False
+        dispatched_vehicles_this_step: set[str] = set()
+        recalled_vehicles_this_step: set[str] = set()
+
+        for aid_i, spec in sorted(self._standby_roster.items()):
+            aid_str = str(aid_i)
+            st_rec = self._standby_activations.setdefault(
+                aid_str,
+                {
+                    "agent_id": aid_i,
+                    "unit_key": str(spec.get("unit_key") or f"standby_{aid_i}"),
+                    "category": str(spec.get("category") or "fire_rescue"),
+                    "status": "DORMANT_STANDBY",
+                    "entry_zone": str(spec.get("entry_zone") or self._default_zone_key()),
+                    "target_zone": None,
+                    "event_id": None,
+                    "vehicle_code": spec.get("vehicle_code"),
+                    "dispatched_tick": None,
+                    "on_scene_tick": None,
+                    "standing_down_tick": None,
+                    "dispatch_brief": "",
+                },
+            )
+            cur_status = str(st_rec.get("status") or "DORMANT_STANDBY").upper()
+            ukey = str(spec.get("unit_key") or f"standby_{aid_i}")
+            bound_tpls = set(str(x) for x in (spec.get("bound_event_templates") or []))
+            trigger_mode = str(spec.get("dispatch_trigger") or "hybrid").lower()
+            min_sev = float(spec.get("min_severity") if spec.get("min_severity") is not None else 0.70)
+            delay_ticks = int(spec.get("dispatch_delay_ticks") if spec.get("dispatch_delay_ticks") is not None else 1)
+            cooldown = max(1, int(spec.get("cooldown_ticks") or 2))
+            entry_zone = str(spec.get("entry_zone") or self._default_zone_key())
+            vcode = spec.get("vehicle_code")
+
+            # Find matching active (non-contained) event
+            matched_ev: dict[str, Any] | None = None
+            for eid, ev in self._active_events.items():
+                if eid in self._contained_event_ids:
+                    continue
+                tkey = str(ev.get("template_key") or "")
+                if bound_tpls and tkey not in bound_tpls:
+                    continue
+                matched_ev = ev
+                break
+
+            if cur_status == "DORMANT_STANDBY":
+                call_hit = called_units.get(ukey)
+                auto_hit = False
+                if matched_ev is not None and trigger_mode in {"hybrid", "auto_on_event"}:
+                    ev_sev = float(matched_ev.get("severity") or 0.7)
+                    applied_tick = int(matched_ev.get("applied_tick") or self._step_idx)
+                    if ev_sev >= min_sev and (self._step_idx - applied_tick) >= delay_ticks:
+                        auto_hit = True
+                if call_hit is not None or auto_hit:
+                    tz = (
+                        str(call_hit.get("zone_key") or "")
+                        if call_hit and call_hit.get("zone_key")
+                        else (
+                            str((matched_ev.get("target_zones") or [self._default_zone_key()])[0])
+                            if matched_ev
+                            else self._default_zone_key()
+                        )
+                    )
+                    ev_id = (
+                        str(matched_ev.get("event_id") or "")
+                        if matched_ev
+                        else str((call_hit or {}).get("event_id") or "")
+                    )
+                    ev_name = str((matched_ev or {}).get("name") or "Sự cố khẩn cấp")
+                    src_label = (
+                        f"Cuộc gọi khẩn từ #{call_hit['caller_agent_id']}: {call_hit.get('reason') or ev_name}"
+                        if call_hit
+                        else f"Hệ thống báo động sự cố tự động ({ev_name})"
+                    )
+                    st_rec["status"] = "DISPATCHED"
+                    st_rec["entry_zone"] = entry_zone
+                    st_rec["target_zone"] = tz
+                    st_rec["event_id"] = ev_id or None
+                    st_rec["dispatched_tick"] = int(self._step_idx)
+                    st_rec["on_scene_tick"] = None
+                    st_rec["standing_down_tick"] = None
+                    st_rec["dispatch_brief"] = (
+                        f"LỆNH ĐIỀU ĐỘNG KHẨN ({src_label}): Tiếp cận ngay {tz} để xử lý {ev_name}."
+                    )
+                    self._emit_world_event(
+                        aid=aid_i,
+                        action="standby_unit_dispatched",
+                        summary=f"Điều động lực lượng dự phòng [{ukey}] xuất kích từ {entry_zone} tới {tz} ({src_label})",
+                        details={
+                            "unit_key": ukey,
+                            "category": st_rec["category"],
+                            "entry_zone": entry_zone,
+                            "target_zone": tz,
+                            "event_id": ev_id or None,
+                            "vehicle_code": vcode,
+                            "trigger": "emergency_call" if call_hit else "auto_alarm",
+                        },
+                    )
+                    if vcode and vcode not in dispatched_vehicles_this_step:
+                        dispatched_vehicles_this_step.add(vcode)
+                        tx, ty = self._zone_center_xy(tz)
+                        ex, ey = self._zone_center_xy(entry_zone)
+                        self._vehicle_dispatch_commands.append(
+                            {
+                                "command_id": self._next_ipc_cmd_id,
+                                "action": "dispatch",
+                                "step_idx": int(self._step_idx),
+                                "sim_time": sim_time_iso,
+                                "vehicle_code": vcode,
+                                "unit_key": ukey,
+                                "entry_zone": entry_zone,
+                                "entry_x_pct": ex,
+                                "entry_y_pct": ey,
+                                "target_zone": tz,
+                                "target_x_pct": tx,
+                                "target_y_pct": ty,
+                                "event_id": ev_id or None,
+                                "assigned_agent_ids": [
+                                    a for a, sp in self._standby_roster.items() if sp.get("vehicle_code") == vcode
+                                ],
+                            }
+                        )
+                        self._next_ipc_cmd_id += 1
+                        vehicle_cmds_added = True
+
+            elif cur_status == "DISPATCHED":
+                disp_tick = int(st_rec.get("dispatched_tick") or self._step_idx)
+                cur_pos = self._get_agent_position(aid_i)
+                arrived = (
+                    str(cur_pos.get("zone_key") or "") == str(st_rec.get("target_zone") or "")
+                    or (self._step_idx - disp_tick) >= 1
+                )
+                if arrived:
+                    st_rec["status"] = "ON_SCENE"
+                    st_rec["on_scene_tick"] = int(self._step_idx)
+                    self._emit_world_event(
+                        aid=aid_i,
+                        action="standby_unit_on_scene",
+                        summary=f"Lực lượng [{ukey}] đã tới hiện trường {st_rec.get('target_zone')} bắt đầu tác nghiệp",
+                        details={
+                            "unit_key": ukey,
+                            "target_zone": st_rec.get("target_zone"),
+                            "vehicle_code": vcode,
+                        },
+                    )
+
+            elif cur_status == "ON_SCENE":
+                ev_id = str(st_rec.get("event_id") or "")
+                still_active = (
+                    (ev_id and ev_id in self._active_events and ev_id not in self._contained_event_ids)
+                    or matched_ev is not None
+                )
+                if not still_active:
+                    st_rec["status"] = "STANDING_DOWN"
+                    st_rec["standing_down_tick"] = int(self._step_idx)
+                    self._emit_world_event(
+                        aid=aid_i,
+                        action="standby_unit_standing_down",
+                        summary=f"Sự cố đã được kiểm soát — lực lượng [{ukey}] chuẩn bị thu quân về {entry_zone}",
+                        details={"unit_key": ukey, "entry_zone": entry_zone, "vehicle_code": vcode},
+                    )
+
+            elif cur_status == "STANDING_DOWN":
+                sd_tick = int(st_rec.get("standing_down_tick") or self._step_idx)
+                if (self._step_idx - sd_tick) >= cooldown:
+                    st_rec["status"] = "DORMANT_STANDBY"
+                    st_rec["target_zone"] = None
+                    st_rec["event_id"] = None
+                    st_rec["dispatch_brief"] = ""
+                    self._emit_world_event(
+                        aid=aid_i,
+                        action="standby_unit_returned_dormant",
+                        summary=f"Lực lượng [{ukey}] đã thu quân hoàn tất, trở về chế độ Dự phòng ($0 token)",
+                        details={"unit_key": ukey, "vehicle_code": vcode},
+                    )
+                    if vcode and vcode not in recalled_vehicles_this_step:
+                        recalled_vehicles_this_step.add(vcode)
+                        ex, ey = self._zone_center_xy(entry_zone)
+                        self._vehicle_dispatch_commands.append(
+                            {
+                                "command_id": self._next_ipc_cmd_id,
+                                "action": "recall",
+                                "step_idx": int(self._step_idx),
+                                "sim_time": sim_time_iso,
+                                "vehicle_code": vcode,
+                                "unit_key": ukey,
+                                "entry_zone": entry_zone,
+                                "entry_x_pct": ex,
+                                "entry_y_pct": ey,
+                            }
+                        )
+                        self._next_ipc_cmd_id += 1
+                        vehicle_cmds_added = True
+
+        # 4. Atomic Single-Writer persistence
+        if rdir is not None and self._standby_activations:
+            state_dir = rdir / "state"
+            state_dir.mkdir(parents=True, exist_ok=True)
+            act_snap = {
+                "step_idx": int(self._step_idx),
+                "sim_time": sim_time_iso,
+                "agents": self._standby_activations,
+            }
+            atomic_write_text(
+                state_dir / "standby_activations.json",
+                json.dumps(act_snap, ensure_ascii=False, indent=2),
+            )
+            if self._step_idx > 0 and sim_time_iso:
+                hist_p = state_dir / "standby_history.jsonl"
+                with hist_p.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(act_snap, ensure_ascii=False) + "\n")
+            if vehicle_cmds_added:
+                atomic_write_text(
+                    state_dir / "vehicle_dispatch_commands.json",
+                    json.dumps({"commands": self._vehicle_dispatch_commands[-200:]}, ensure_ascii=False, indent=2),
+                )
+            if medical_cmds_added:
+                atomic_write_text(
+                    state_dir / "medical_aid_commands.json",
+                    json.dumps({"commands": self._medical_aid_commands[-200:]}, ensure_ascii=False, indent=2),
+                )
+
+    @tool(readonly=False)
+    async def call_emergency_services(
+        self,
+        agent_id: int,
+        service_type: str = "fire",
+        zone_key: str = "",
+        reason: str = "",
+    ) -> dict[str, Any]:
+        """Gọi lực lượng ứng cứu khẩn cấp (114 PCCC/Cứu hộ, 115 Y tế Cấp cứu, 113 ANTT) tới khu vực sự cố."""
+        aid = effective_caller_agent_id(agent_id)
+        ls = self._read_life_state(aid)
+        if ls in _BLOCKED_LIFE_STATES:
+            return {"ok": False, "code": "LIFE_STATE_BLOCKED", "error": f"Nhân vật ở trạng thái {ls}."}
+        z = str(zone_key or "").strip() or self._get_agent_zone(aid)
+        clean_reason = str(reason or "").strip()[:300] or f"Yêu cầu ứng cứu khẩn cấp ({service_type}) tại {z}"
+        async with self._lock:
+            matched_eid = None
+            for eid, ev in self._active_events.items():
+                if z in (ev.get("target_zones") or []):
+                    matched_eid = eid
+                    break
+            rec = {
+                "call_id": f"call_{uuid.uuid4().hex[:8]}",
+                "agent_id": aid,
+                "service_type": str(service_type or "fire").strip().lower(),
+                "zone_key": z,
+                "reason": clean_reason,
+                "event_id": matched_eid,
+                "step_idx": int(self._step_idx),
+                "sim_time": self.t.isoformat() if isinstance(getattr(self, "t", None), datetime) else "",
+            }
+            self._pending_emergency_calls.append(rec)
+            self._emit_world_event(
+                aid=aid,
+                action="emergency_service_called",
+                summary=f"Gọi khẩn cấp ({rec['service_type']}) tới {z}: {clean_reason[:120]}",
+                details=rec,
+            )
+            return {"ok": True, "queued": True, **rec}
+
+    @tool(readonly=False)
+    async def deploy_emergency_response(
+        self,
+        agent_id: int,
+        action_type: str = "suppress_fire",
+        target_zone: str = "",
+        event_id: str = "",
+        note: str = "",
+    ) -> dict[str, Any]:
+        """[Lực lượng Dự phòng ON_SCENE] Tác nghiệp hiện trường: dập lửa (suppress_fire), sơ cứu (medical_triage), cứu hộ (rescue_assist), phân luồng (perimeter_control)."""
+        aid = effective_caller_agent_id(agent_id)
+        async with self._lock:
+            spec = self._standby_roster.get(aid)
+            if spec is None:
+                return {
+                    "ok": False,
+                    "code": "ACL_DENIED",
+                    "error": "Chỉ lực lượng ứng cứu dự phòng chuyên trách (PCCC/Y tế/Cứu hộ/ANTT) mới có quyền thực hiện thao tác này.",
+                }
+            st_rec = self._standby_activations.get(str(aid)) or {}
+            if str(st_rec.get("status") or "").upper() != "ON_SCENE":
+                return {
+                    "ok": False,
+                    "code": "NOT_ON_SCENE",
+                    "error": f"Lực lượng chưa ở trạng thái ON_SCENE (hiện tại: {st_rec.get('status')}).",
+                }
+            tzone = str(target_zone or st_rec.get("target_zone") or "").strip()
+            cur_zone = self._get_agent_zone(aid)
+            if tzone and cur_zone != tzone and str(st_rec.get("target_zone") or "") != tzone:
+                return {
+                    "ok": False,
+                    "code": "NOT_AT_TARGET_ZONE",
+                    "error": f"Nhân sự đang ở {cur_zone}, chưa có mặt tại tâm chấn {tzone}.",
+                }
+            atype = str(action_type or "suppress_fire").strip().lower()
+            cat = str(spec.get("category") or "fire_rescue").lower()
+            allowed_by_cat = {
+                "fire_rescue": {"suppress_fire", "evacuate_assist", "rescue_assist"},
+                "medical": {"medical_triage", "first_aid", "evacuate_assist"},
+                "structural_rescue": {"rescue_assist", "evacuate_assist", "suppress_fire"},
+                "security_response": {"perimeter_control", "evacuate_assist"},
+            }
+            if atype not in allowed_by_cat.get(cat, {"suppress_fire", "medical_triage", "rescue_assist", "perimeter_control"}):
+                return {
+                    "ok": False,
+                    "code": "ROLE_ACTION_MISMATCH",
+                    "error": f"Lực lượng nhóm '{cat}' không thực hiện nghiệp vụ '{atype}'.",
+                }
+            rec = {
+                "agent_id": aid,
+                "action_type": atype,
+                "target_zone": tzone or cur_zone,
+                "event_id": str(event_id or st_rec.get("event_id") or "").strip(),
+                "note": str(note or "").strip()[:240],
+                "step_idx": int(self._step_idx),
+            }
+            self._pending_response_actions.append(rec)
+            self._emit_world_event(
+                aid=aid,
+                action="emergency_response_deployed",
+                summary=f"Tác nghiệp cứu hộ [{atype}] tại {rec['target_zone']}: {rec['note'] or 'Đang xử lý hiện trường'}",
+                details=rec,
+            )
+            return {"ok": True, "queued": True, **rec}
+
     async def to_workspace(self, workspace_path: Path | None = None) -> None:
         if workspace_path is not None:
             self._bind_workspace(workspace_path)
@@ -881,6 +1427,13 @@ class WorldEventEnv(EnvBase):
                 "blocked_zones": self._blocked_zones,
                 "closed_checkpoints": self._closed_checkpoints,
                 "official_warnings": self._official_warnings,
+                "standby_activations": self._standby_activations,
+                "event_mitigation_delta": self._event_mitigation_delta,
+                "contained_event_ids": sorted(self._contained_event_ids),
+                "emergency_calls_log": self._emergency_calls_log[-100:],
+                "next_ipc_cmd_id": int(self._next_ipc_cmd_id),
+                "vehicle_dispatch_commands": self._vehicle_dispatch_commands[-200:],
+                "medical_aid_commands": self._medical_aid_commands[-200:],
             }
             atomic_write_text(
                 state_dir / "ENV_STATE.json",
@@ -920,5 +1473,14 @@ class WorldEventEnv(EnvBase):
             self._blocked_zones = [str(x) for x in (snap.get("blocked_zones") or [])]
             self._closed_checkpoints = [str(x) for x in (snap.get("closed_checkpoints") or [])]
             self._official_warnings = list(snap.get("official_warnings") or [])
+            if isinstance(snap.get("standby_activations"), dict):
+                self._standby_activations = dict(snap["standby_activations"])
+            if isinstance(snap.get("event_mitigation_delta"), dict):
+                self._event_mitigation_delta = {str(k): float(v) for k, v in snap["event_mitigation_delta"].items()}
+            self._contained_event_ids = {str(x) for x in (snap.get("contained_event_ids") or [])}
+            self._emergency_calls_log = list(snap.get("emergency_calls_log") or [])
+            self._next_ipc_cmd_id = max(1, int(snap.get("next_ipc_cmd_id") or 1))
+            self._vehicle_dispatch_commands = list(snap.get("vehicle_dispatch_commands") or [])
+            self._medical_aid_commands = list(snap.get("medical_aid_commands") or [])
             self._recompute_hazards_and_persist_files(300)
         return True

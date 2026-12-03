@@ -935,12 +935,13 @@ export const ThreeUrbanDioramaCanvas: React.FC<ThreeUrbanDioramaCanvasProps> = (
                 }
             }
 
-            // Update live 3D Physical Assets/Vehicles & Volumetric Event VFX
+            // Update live 3D Physical Assets/Vehicles & Volumetric Event VFX (Playhead-accurate for INV-H03)
+            const activePhysicalAssets = liveFrame?.physicalAssets ?? lp.livePhysicalAssets;
             assetsLayerCtrl.update({
                 dt,
                 aspectRatio: ar,
                 isNightOrDusk: lp.lightingBucket !== "day",
-                livePhysicalAssets: lp.livePhysicalAssets,
+                livePhysicalAssets: activePhysicalAssets,
                 staticAssets: lp.placedAssets,
                 staticVehicles: lp.vehicles,
             });
@@ -949,7 +950,7 @@ export const ThreeUrbanDioramaCanvas: React.FC<ThreeUrbanDioramaCanvasProps> = (
                 timeSec,
                 compiledScene,
                 worldEvents: liveFrame ? liveFrame.worldEvents : lp.worldEvents,
-                livePhysicalAssets: lp.livePhysicalAssets,
+                livePhysicalAssets: activePhysicalAssets,
                 staticAssets: lp.placedAssets,
                 staticVehicles: lp.vehicles,
             });

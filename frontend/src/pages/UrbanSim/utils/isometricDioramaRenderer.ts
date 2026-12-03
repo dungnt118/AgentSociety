@@ -2554,9 +2554,9 @@ export function renderIsometricDioramaFrame(
     for (const ev of activeWorldEvents) {
         const keyTxt = `${ev.template_key || ""} ${ev.name || ""}`.toLowerCase();
         const isFlood = /flood|ngập|mưa|storm/.test(keyTxt);
-        const isFire = /fire|cháy|gas|explosion/.test(keyTxt);
+        const isFire = /fire|cháy|gas|explosion|nổ/.test(keyTxt);
         const isOutage = /power|outage|mất điện|nước/.test(keyTxt);
-        const col = isFlood ? "#0284c7" : isFire ? "#ea580c" : isOutage ? "#d97706" : "#dc2626";
+        const col = isFlood ? "#0284c7" : isFire ? "#dc2626" : isOutage ? "#d97706" : "#dc2626";
         const icon = isFlood ? "🌊" : isFire ? "🔥" : isOutage ? "⚡" : "⚠️";
         const pulse = 0.5 + 0.5 * Math.sin(timeSec * 4.5);
 
@@ -2564,8 +2564,8 @@ export function renderIsometricDioramaFrame(
             const zc = zoneCenterByKey.get(zk);
             if (!zc) continue;
             const p = proj.project(zc.cx, zc.cy, 0.4);
-            const rBase = Math.max(22 * s, Math.min(54 * s, (zc.w + zc.h) * 1.15 * s));
-            const rPulse = rBase * (0.85 + pulse * 0.25);
+            const rBase = Math.max(24 * s, Math.min(58 * s, (zc.w + zc.h) * 1.2 * s));
+            const rPulse = rBase * (0.85 + pulse * 0.28);
 
             ctx.save();
             ctx.beginPath();
@@ -2573,17 +2573,47 @@ export function renderIsometricDioramaFrame(
             ctx.fillStyle = isFlood
                 ? `rgba(14, 165, 233, ${0.16 + pulse * 0.14})`
                 : isFire
-                ? `rgba(239, 68, 68, ${0.16 + pulse * 0.16})`
+                ? `rgba(239, 68, 68, ${0.24 + pulse * 0.2})`
                 : `rgba(245, 158, 11, ${0.14 + pulse * 0.14})`;
             ctx.fill();
-            ctx.lineWidth = 2.2 * s;
+            ctx.lineWidth = 2.4 * s;
             ctx.strokeStyle = col;
             ctx.setLineDash([6 * s, 4 * s]);
             ctx.stroke();
             ctx.setLineDash([]);
 
+            if (isFire) {
+                // Concentric blast shockwave + rising smoke puffs & flame core
+                const rWave = rBase * (1.1 + ((timeSec * 0.9) % 1) * 0.65);
+                ctx.beginPath();
+                ctx.ellipse(p.x, p.y, rWave, rWave * 0.54, 0, 0, Math.PI * 2);
+                ctx.strokeStyle = `rgba(249, 115, 22, ${0.65 * (1 - ((timeSec * 0.9) % 1))})`;
+                ctx.lineWidth = 2.6 * s;
+                ctx.stroke();
+
+                for (let k = 0; k < 3; k += 1) {
+                    const phase = (timeSec * 0.7 + k * 0.33) % 1;
+                    const sy = p.y - 10 * s - phase * 34 * s;
+                    const sx = p.x + Math.sin(timeSec * 2 + k * 2.1) * 8 * s;
+                    ctx.beginPath();
+                    ctx.arc(sx, sy, (6 + phase * 10) * s, 0, Math.PI * 2);
+                    ctx.fillStyle = `rgba(51, 65, 85, ${(1 - phase) * 0.45})`;
+                    ctx.fill();
+                }
+                const grad = ctx.createRadialGradient(p.x, p.y - 4 * s, 2 * s, p.x, p.y - 4 * s, 18 * s);
+                grad.addColorStop(0, "rgba(254, 240, 138, 0.95)");
+                grad.addColorStop(0.5, "rgba(249, 115, 22, 0.85)");
+                grad.addColorStop(1, "rgba(220, 38, 38, 0)");
+                ctx.fillStyle = grad;
+                ctx.beginPath();
+                ctx.arc(p.x, p.y - 4 * s, 18 * s, 0, Math.PI * 2);
+                ctx.fill();
+            }
+
             // Floating animated event banner pill
-            const label = `${icon} ${ev.name || ev.template_key}`;
+            const label = isFire
+                ? `🔥 CHÁY NỔ · ${ev.name || ev.template_key}`
+                : `${icon} ${ev.name || ev.template_key}`;
             ctx.font = `700 ${Math.round(10 * s)}px ${FONT_FAMILY}`;
             const tw = Math.min(168 * s, ctx.measureText(label).width + 14 * s);
             const bx = p.x - tw / 2;
@@ -2664,26 +2694,85 @@ export function renderIsometricDioramaFrame(
         ctx.restore();
     }
 
-    // 9b.3 Vehicles in 2.5D
+    // 9b.3 Vehicles in 2.5D (Rev-3: distinct Emergency Fire/EMS/Rescue/Police sprites + flashing beacons; hide STANDBY_OFFMAP)
     const isoVehicles = livePhysicalAssets?.vehicles
-        ? Object.values(livePhysicalAssets.vehicles)
+        ? Object.values(livePhysicalAssets.vehicles).map((v) => ({
+              vehicle_code: v.vehicle_code,
+              name: v.name,
+              vehicle_type: v.vehicle_type,
+              vehicle_subtype: v.vehicle_subtype,
+              standby_only: Boolean(v.standby_only),
+              lifecycle_status: v.lifecycle_status,
+              siren_active: Boolean(v.siren_active),
+              icon_emoji: v.icon_emoji,
+              x_pct: v.x_pct,
+              y_pct: v.y_pct,
+              status: v.status,
+          }))
         : (vehicles || []).map((v) => ({
               vehicle_code: v.vehicle_code,
               name: v.name,
+              vehicle_type: v.vehicle_type,
+              vehicle_subtype: v.vehicle_subtype,
+              standby_only: Boolean(v.standby_only),
+              lifecycle_status: v.standby_only ? "STANDBY_OFFMAP" : undefined,
+              siren_active: false,
+              icon_emoji: v.icon_emoji,
               x_pct: v.x_pct,
               y_pct: v.y_pct,
               status: v.status,
           }));
+    const flashRed = Math.floor(Date.now() / 220) % 2 === 0;
     for (const v of isoVehicles) {
+        const lc = String(v.lifecycle_status || v.status || "").toUpperCase();
+        if (lc === "STANDBY_OFFMAP" || (v.standby_only && !v.lifecycle_status)) {
+            continue;
+        }
+        const sub = String(v.vehicle_subtype || v.vehicle_type || "").toLowerCase();
+        const isFire = sub === "fire_truck" || sub.includes("fire");
+        const isAmb = sub === "ambulance" || sub.includes("ambul") || sub.includes("ems");
+        const isRescue = sub === "rescue_van" || sub.includes("rescue");
+        const isPolice = sub === "police_car" || sub.includes("police");
+        const isEmerg = isFire || isAmb || isRescue || isPolice || sub === "emergency";
         const rPt = rotateIsoUV(Number(v.x_pct || 50), Number(v.y_pct || 50), rotation);
         const sp = proj.project(rPt.u, rPt.v, 0.35);
         ctx.save();
-        drawRoundedRect(ctx, sp.x - 8 * s, sp.y - 6 * s, 16 * s, 10 * s, 3 * s);
-        ctx.fillStyle = String(v.status || "").toUpperCase() === "IN_TRANSIT" ? "#0284c7" : "#475569";
+        const bw = (isEmerg ? 22 : 16) * s;
+        const bh = (isEmerg ? 14 : 10) * s;
+        drawRoundedRect(ctx, sp.x - bw / 2, sp.y - bh / 2, bw, bh, 3.5 * s);
+        ctx.fillStyle = isFire
+            ? "#dc2626"
+            : isAmb
+              ? "#ffffff"
+              : isRescue
+                ? "#ea580c"
+                : isPolice
+                  ? "#1e3a8a"
+                  : lc === "IN_TRANSIT"
+                    ? "#0284c7"
+                    : "#475569";
         ctx.fill();
-        ctx.lineWidth = 1.4 * s;
-        ctx.strokeStyle = "#ffffff";
+        ctx.lineWidth = (isEmerg ? 2.0 : 1.4) * s;
+        ctx.strokeStyle = isAmb ? "#ef4444" : "#ffffff";
         ctx.stroke();
+        if (isEmerg) {
+            const sirenOn = v.siren_active || lc === "EN_ROUTE" || lc === "ON_SCENE" || lc === "DISPATCHED";
+            if (sirenOn) {
+                ctx.beginPath();
+                ctx.arc(sp.x - 4 * s, sp.y - bh / 2 - 2 * s, 3 * s, 0, Math.PI * 2);
+                ctx.fillStyle = flashRed ? "#ef4444" : "#3b82f6";
+                ctx.fill();
+                ctx.beginPath();
+                ctx.arc(sp.x + 4 * s, sp.y - bh / 2 - 2 * s, 3 * s, 0, Math.PI * 2);
+                ctx.fillStyle = flashRed ? "#3b82f6" : "#ef4444";
+                ctx.fill();
+            }
+            const icon = v.icon_emoji || (isFire ? "🚒" : isAmb ? "🚑" : isRescue ? "🚐" : "🚓");
+            ctx.font = `${Math.round(11 * s)}px ${FONT_FAMILY}`;
+            ctx.textAlign = "center";
+            ctx.textBaseline = "middle";
+            ctx.fillText(icon, sp.x, sp.y);
+        }
         ctx.restore();
     }
 

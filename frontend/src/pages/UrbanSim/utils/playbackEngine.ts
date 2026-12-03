@@ -2,6 +2,7 @@ import type {
     AgentMovementTrailPoint,
     AgentStatusRow,
     LifeState,
+    PhysicalAssetsLiveSnapshot,
     PlaybackAgentMeta,
     PlaybackEventCue,
     PlaybackMovementSegment,
@@ -150,6 +151,7 @@ export interface EvaluatedPlaybackFrame {
     recentCues: PlaybackEventCue[];
     activeWorldEvents: PlaybackTickActiveEvent[];
     worldEvents: WorldEventsState;
+    physicalAssets?: PhysicalAssetsLiveSnapshot | null;
     metrics: PlaybackFrameMetrics;
 }
 
@@ -185,6 +187,12 @@ export function resolveAgentIconFE(agent: {
     if (agent.avatar_icon && agent.avatar_icon.trim()) return agent.avatar_icon.trim();
     const rc = (agent.role_code || "").toUpperCase();
     const low = (agent.full_name || "").toLowerCase();
+    if (agent.group_type === "EMERGENCY_STANDBY") {
+        if (rc.includes("DOCTOR") || rc.includes("PARAMEDIC") || rc.includes("MED")) return "👨‍⚕️";
+        if (rc.includes("FIRE")) return "🧑‍🚒";
+        if (rc.includes("POLICE")) return "👮";
+        return "🦺";
+    }
     if (agent.group_type === "RESIDENT") {
         if (low.includes("bà ") || low.includes("chị ") || low.includes("cô ")) return "👩";
         if (low.includes("ông ") || low.includes("anh ") || low.includes("chú ")) return "👨";
@@ -716,14 +724,28 @@ export function evaluatePlaybackFrame(
             }
         }
 
+        const resolvedGroupType: "BQL" | "RESIDENT" | "EMERGENCY_STANDBY" =
+            meta.group_type === "EMERGENCY_STANDBY"
+                ? "EMERGENCY_STANDBY"
+                : meta.group_type === "BQL"
+                  ? "BQL"
+                  : "RESIDENT";
+        const lifecycleStatus =
+            tickAg?.lifecycle_status ||
+            (meta.activation_mode === "standby_reserve" || resolvedGroupType === "EMERGENCY_STANDBY"
+                ? "DORMANT_STANDBY"
+                : "ACTIVE");
+
         const row: AgentStatusRow = {
             agent_id: meta.agent_id,
             full_name: meta.full_name,
             role_code: meta.role_code,
             role_title: meta.role_title,
             department: "",
-            group_type: meta.group_type === "BQL" ? "BQL" : "RESIDENT",
-            software_access_enabled: meta.group_type === "BQL",
+            group_type: resolvedGroupType,
+            activation_mode: meta.activation_mode,
+            lifecycle_status: lifecycleStatus,
+            software_access_enabled: resolvedGroupType === "BQL",
             avatar_icon: meta.avatar_icon,
             identity_l0_traits: meta.identity_l0_traits,
             identity_l1_summary: meta.identity_l1_summary,
@@ -786,7 +808,10 @@ export function evaluatePlaybackFrame(
             recalled_memories: tickAg?.recalled_memories ?? [],
         };
 
-        allPositionBases.push({ agent: row, baseX, baseY, inTransit });
+        // Exclude DORMANT_STANDBY agents BEFORE radial clustering so dormant responders never appear on map
+        if (lifecycleStatus !== "DORMANT_STANDBY") {
+            allPositionBases.push({ agent: row, baseX, baseY, inTransit });
+        }
     }
 
     const tickDurMs = Math.max(60_000, Number(currentTick?.duration_ms || data.meta.tick_seconds * 1000 || 300_000));
@@ -1062,6 +1087,51 @@ export function evaluatePlaybackFrame(
 
     const tickMetrics = currentTick?.env_metrics;
 
+    // Interpolate physicalAssets from physical_assets_timeline at playheadMs (INV-H03 Replay Parity)
+    let interpolatedPhysicalAssets: PhysicalAssetsLiveSnapshot | null = null;
+    const paTl = data.physical_assets_timeline;
+    if (Array.isArray(paTl) && paTl.length > 0) {
+        let prevIdx = 0;
+        for (let i = 0; i < paTl.length; i++) {
+            const snapMs = Number(paTl[i].sim_epoch_ms ?? 0);
+            if (snapMs <= playheadMs) {
+                prevIdx = i;
+            } else {
+                break;
+            }
+        }
+        const prevSnap = paTl[prevIdx];
+        const nextSnap = prevIdx + 1 < paTl.length ? paTl[prevIdx + 1] : null;
+        const prevMs = Number(prevSnap.sim_epoch_ms ?? 0);
+        const nextMs = nextSnap ? Number(nextSnap.sim_epoch_ms ?? prevMs) : prevMs;
+        const alpha =
+            nextSnap && nextMs > prevMs
+                ? Math.max(0, Math.min(1, (playheadMs - prevMs) / (nextMs - prevMs)))
+                : 0;
+
+        const outVehicles: PhysicalAssetsLiveSnapshot["vehicles"] = {};
+        for (const [vCode, vPrev] of Object.entries(prevSnap.vehicles || {})) {
+            const lc = String(vPrev.lifecycle_status || vPrev.status || "").toUpperCase();
+            if (lc === "STANDBY_OFFMAP") continue;
+            const vNext = nextSnap?.vehicles?.[vCode];
+            const nextLc = vNext ? String(vNext.lifecycle_status || vNext.status || "").toUpperCase() : lc;
+            const canLerp = Boolean(vNext && nextLc !== "STANDBY_OFFMAP" && alpha > 0);
+            outVehicles[vCode] = {
+                ...vPrev,
+                x_pct: canLerp
+                    ? Number(vPrev.x_pct) + (Number(vNext!.x_pct) - Number(vPrev.x_pct)) * alpha
+                    : Number(vPrev.x_pct),
+                y_pct: canLerp
+                    ? Number(vPrev.y_pct) + (Number(vNext!.y_pct) - Number(vPrev.y_pct)) * alpha
+                    : Number(vPrev.y_pct),
+            };
+        }
+        interpolatedPhysicalAssets = {
+            ...prevSnap,
+            vehicles: outVehicles,
+        };
+    }
+
     return {
         playheadMs,
         clock,
@@ -1077,6 +1147,7 @@ export function evaluatePlaybackFrame(
         recentCues: trimmedRecent,
         activeWorldEvents: currentTick?.active_events || [],
         worldEvents,
+        physicalAssets: interpolatedPhysicalAssets,
         metrics: {
             stepIndex: currentTick?.step_index || (data.ticks.length > 0 ? 1 : 0),
             totalTicks: data.ticks.length,
@@ -1132,7 +1203,8 @@ export function computeLivePositionedAgents(
     commPartnerMap?: Map<number, number>
 ): PositionedAgent[] {
     const headingMap = new Map<number, { facingLeft: boolean; headingDeg: number }>();
-    const bases = agents.map((ag) => {
+    const visibleAgents = agents.filter((ag) => ag.lifecycle_status !== "DORMANT_STANDBY");
+    const bases = visibleAgents.map((ag) => {
         const zc = zoneCenterMap.get(ag.current_zone) || [50, 50];
         let bx = typeof ag.current_x_pct === "number" ? ag.current_x_pct : zc[0];
         let by = typeof ag.current_y_pct === "number" ? ag.current_y_pct : zc[1];
