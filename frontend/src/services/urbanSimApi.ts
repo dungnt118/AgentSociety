@@ -939,7 +939,8 @@ export interface StandbyResponderSpec {
 }
 
 export interface StandbySummaryInfo {
-    total_standby_agents: number;
+    total_standby_agents?: number;
+    total_standby?: number;
     dormant_count: number;
     dispatched_count: number;
     on_scene_count: number;

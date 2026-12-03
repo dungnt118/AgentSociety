@@ -2470,11 +2470,14 @@ export default function RunMonitorPage() {
                                             </Text>{" "}
                                             · <Text strong>{bqlInside.length} BQL</Text>
                                         </span>
-                                        {standbySummary && (
-                                            <Tag color={standbySummary.total_standby_agents > 0 ? "green" : "orange"} style={{ margin: 0 }}>
-                                                🚨 Dự phòng: {standbySummary.total_standby_agents} nhân sự ({standbySummary.dormant_count} chờ lệnh)
-                                            </Tag>
-                                        )}
+                                        {standbySummary && (() => {
+                                            const totalSb = standbySummary.total_standby_agents ?? standbySummary.total_standby ?? 0;
+                                            return (
+                                                <Tag color={totalSb > 0 ? "green" : "orange"} style={{ margin: 0 }}>
+                                                    🚨 Dự phòng: {totalSb} nhân sự ({standbySummary.dormant_count} chờ lệnh)
+                                                </Tag>
+                                            );
+                                        })()}
                                     </div>
                                     {hasResidentialTarget && residentsInside.length === 0 && (
                                         <Alert
