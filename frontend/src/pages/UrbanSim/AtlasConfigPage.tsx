@@ -46,6 +46,10 @@ interface AtlasFormValues {
     attach_screenshot_on_ask: boolean;
     quota_per_min: number;
     max_asks_per_tick: number;
+    max_concurrency: number;
+    timeout_seconds: number;
+    qa_protocol_mode: "auto" | "sync" | "async_sse";
+    bypass_cache: boolean;
     guardrail_mode: "SAFE_WRITE" | "READ_ONLY" | "FULL_RBAC";
     record_prefix: string;
     blocked_keywords_text: string;
@@ -81,6 +85,10 @@ export default function AtlasConfigPage() {
             attach_screenshot_on_ask: cfg.attach_screenshot_on_ask,
             quota_per_min: cfg.quota_per_min,
             max_asks_per_tick: cfg.max_asks_per_tick,
+            max_concurrency: cfg.max_concurrency ?? 3,
+            timeout_seconds: cfg.timeout_seconds ?? 150,
+            qa_protocol_mode: cfg.qa_protocol_mode ?? "auto",
+            bypass_cache: Boolean(cfg.bypass_cache),
             guardrail_mode: cfg.guardrail_mode,
             record_prefix: cfg.record_prefix,
             blocked_keywords_text: (cfg.blocked_keywords || []).join("\n"),
@@ -121,6 +129,10 @@ export default function AtlasConfigPage() {
             attach_screenshot_on_ask: values.attach_screenshot_on_ask,
             quota_per_min: values.quota_per_min,
             max_asks_per_tick: values.max_asks_per_tick,
+            max_concurrency: values.max_concurrency,
+            timeout_seconds: values.timeout_seconds,
+            qa_protocol_mode: values.qa_protocol_mode,
+            bypass_cache: values.bypass_cache,
             guardrail_mode: values.guardrail_mode,
             record_prefix: values.record_prefix,
             blocked_keywords: keywords,
@@ -243,6 +255,14 @@ export default function AtlasConfigPage() {
                             <Space direction="vertical" size={2}>
                                 <Text>bound_project_id: <Text code>{testResult.bound_project_id || "-"}</Text></Text>
                                 <Text>scopes: {(testResult.scopes || []).join(", ") || "mặc định"}</Text>
+                                <Text>
+                                    Giao thức QA:{" "}
+                                    {testResult.supports_async_qa ? (
+                                        <Tag color="blue">Hỗ trợ Async 202 / SSE / Batch</Tag>
+                                    ) : (
+                                        <Tag>Chỉ Sync (bản cũ)</Tag>
+                                    )}
+                                </Text>
                                 <Text>verified_at: {testResult.verified_at}</Text>
                             </Space>
                         }
@@ -306,7 +326,7 @@ export default function AtlasConfigPage() {
                                     </Col>
                                     <Col xs={12}>
                                         <Form.Item name="quota_per_min" label="Quota toàn cục (req/phút)">
-                                            <InputNumber min={1} max={30} style={{ width: "100%" }} />
+                                            <InputNumber min={1} max={5000} style={{ width: "100%" }} />
                                         </Form.Item>
                                     </Col>
                                     <Col xs={12}>
@@ -314,11 +334,40 @@ export default function AtlasConfigPage() {
                                             <InputNumber min={1} max={10} style={{ width: "100%" }} />
                                         </Form.Item>
                                     </Col>
+                                    <Col xs={12}>
+                                        <Form.Item name="max_concurrency" label="Số luồng đồng thời tối đa (max_concurrency)">
+                                            <InputNumber min={1} max={16} style={{ width: "100%" }} />
+                                        </Form.Item>
+                                    </Col>
+                                    <Col xs={12}>
+                                        <Form.Item name="timeout_seconds" label="Timeout mỗi lượt hỏi (giây)">
+                                            <InputNumber min={10} max={240} style={{ width: "100%" }} />
+                                        </Form.Item>
+                                    </Col>
+                                    <Col xs={24}>
+                                        <Form.Item name="qa_protocol_mode" label="Chế độ giao thức QA API (mở rộng không cưỡng chế)">
+                                            <Select
+                                                options={[
+                                                    { value: "auto", label: "auto — Tự động (Sync trước, tự chuyển Async SSE khi 429 quá tải)" },
+                                                    { value: "async_sse", label: "async_sse — Ưu tiên Async 202 + SSE (/events), tương thích ngược server cũ" },
+                                                    { value: "sync", label: "sync — Chỉ gọi Sync (/qa-bot/ask)" },
+                                                ]}
+                                            />
+                                        </Form.Item>
+                                    </Col>
                                 </Row>
 
                                 <Form.Item
                                     name="attach_screenshot_on_ask"
                                     label="Đính kèm ảnh chụp màn hình gần nhất khi hỏi (<= 1.5MB)"
+                                    valuePropName="checked"
+                                >
+                                    <Switch />
+                                </Form.Item>
+
+                                <Form.Item
+                                    name="bypass_cache"
+                                    label="Bỏ qua Exact-Key Cache 15 phút của Atlas (bypass_cache)"
                                     valuePropName="checked"
                                 >
                                     <Switch />

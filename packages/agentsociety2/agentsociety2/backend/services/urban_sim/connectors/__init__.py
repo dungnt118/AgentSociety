@@ -1,5 +1,13 @@
 """Declarative external connectors registry, sandbox mapping, MCP pinning, tape & translator."""
 
+from agentsociety2.backend.services.urban_sim.connectors.atlas_protocol import (
+    QaProtocolMode,
+    execute_atlas_qa_ask,
+    is_atlas_concurrency_overload_429,
+    normalize_qa_protocol_mode,
+    parse_retry_after_seconds,
+    wait_for_qa_job_sse_or_poll,
+)
 from agentsociety2.backend.services.urban_sim.connectors.http_client import (
     build_auth_headers,
     compute_effective_allow_local,
@@ -94,4 +102,10 @@ __all__ = [
     "validate_template_safety",
     "verify_mcp_manifest",
     "verify_numeric_preservation",
+    "QaProtocolMode",
+    "execute_atlas_qa_ask",
+    "is_atlas_concurrency_overload_429",
+    "normalize_qa_protocol_mode",
+    "parse_retry_after_seconds",
+    "wait_for_qa_job_sse_or_poll",
 ]

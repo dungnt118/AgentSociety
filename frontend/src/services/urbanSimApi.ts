@@ -934,6 +934,8 @@ export interface UrbanSimPersona {
     updated_at: string;
 }
 
+export type QaProtocolMode = "auto" | "sync" | "async_sse";
+
 export interface UrbanSimAtlasConfig {
     project_id: string;
     enabled: boolean;
@@ -945,6 +947,10 @@ export interface UrbanSimAtlasConfig {
     attach_screenshot_on_ask: boolean;
     quota_per_min: number;
     max_asks_per_tick: number;
+    max_concurrency: number;
+    timeout_seconds: number;
+    qa_protocol_mode: QaProtocolMode;
+    bypass_cache: boolean;
     guardrail_mode: "SAFE_WRITE" | "READ_ONLY" | "FULL_RBAC";
     record_prefix: string;
     blocked_keywords: string[];
@@ -1021,6 +1027,8 @@ export interface UrbanSimConnector {
     quota_per_min: number;
     max_calls_per_sim_hour: number;
     max_response_bytes: number;
+    qa_protocol_mode?: QaProtocolMode;
+    bypass_cache?: boolean;
     enabled: boolean;
     created_at?: string;
     updated_at?: string;
@@ -1046,6 +1054,8 @@ export interface ConnectorPresetItem {
     quota_per_min: number;
     max_calls_per_sim_hour: number;
     max_response_bytes: number;
+    qa_protocol_mode?: QaProtocolMode;
+    bypass_cache?: boolean;
 }
 
 export interface ConnectorTestCallResponse {
@@ -1265,6 +1275,8 @@ export interface AtlasTestResult {
     project_name?: string;
     scopes?: string[];
     isolation_mode?: string;
+    supports_async_qa?: boolean;
+    qa_api_protocol?: Record<string, unknown> | null;
     verified_at?: string;
 }
 
@@ -4817,7 +4829,75 @@ export const urbanSimApi = {
             }
         );
     },
+    // Phase 4 (WI-10): Simulation State Stream WebSocket & Ephemeral Pairing Tokens (FND-04)
+    buildRunStateStreamWsUrl: (
+        projectId: string,
+        runId: string,
+        options?: { token?: string; hz?: number }
+    ): string => {
+        const proto = typeof window !== "undefined" && window.location.protocol === "https:" ? "wss:" : "ws:";
+        const host = typeof window !== "undefined" ? window.location.host : "127.0.0.1:5173";
+        const qs = new URLSearchParams();
+        if (options?.token) qs.set("token", options.token);
+        if (options?.hz) qs.set("hz", String(options.hz));
+        const suffix = qs.toString() ? `?${qs.toString()}` : "";
+        return `${proto}//${host}${API_BASE}/projects/${encodeURIComponent(projectId)}/runs/${encodeURIComponent(runId)}/stream${suffix}`;
+    },
+    issuePairingToken: async (
+        projectId: string,
+        runId: string,
+        payload: { role: "kiosk_readonly" | "presenter_remote"; ttl_seconds?: number; label?: string }
+    ): Promise<{ success: boolean; pairing: PairingTokenInfo & { token: string } }> => {
+        return requestJson(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/runs/${encodeURIComponent(runId)}/stream/pairing-tokens`,
+            { method: "POST", body: JSON.stringify(payload) }
+        );
+    },
+    listPairingTokens: async (
+        projectId: string,
+        runId: string
+    ): Promise<{ success: boolean; items: PairingTokenInfo[] }> => {
+        return requestJson(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/runs/${encodeURIComponent(runId)}/stream/pairing-tokens`
+        );
+    },
+    lockPairingToken: async (
+        projectId: string,
+        runId: string,
+        tokenId: string,
+        locked = true
+    ): Promise<{ success: boolean; pairing: PairingTokenInfo }> => {
+        return requestJson(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/runs/${encodeURIComponent(runId)}/stream/pairing-tokens/${encodeURIComponent(tokenId)}/lock`,
+            { method: "POST", body: JSON.stringify({ locked }) }
+        );
+    },
+    revokePairingToken: async (
+        projectId: string,
+        runId: string,
+        tokenId: string
+    ): Promise<{ success: boolean; pairing: PairingTokenInfo }> => {
+        return requestJson(
+            `${API_BASE}/projects/${encodeURIComponent(projectId)}/runs/${encodeURIComponent(runId)}/stream/pairing-tokens/${encodeURIComponent(tokenId)}/revoke`,
+            { method: "POST" }
+        );
+    },
 };
+
+export interface PairingTokenInfo {
+    token_id: string;
+    project_id: string;
+    run_id: string;
+    role: "kiosk_readonly" | "presenter_remote";
+    pairing_code: string;
+    label: string;
+    created_at: string;
+    expires_at: string;
+    ttl_remaining_seconds: number;
+    locked: boolean;
+    revoked: boolean;
+    expired: boolean;
+}
 
 export interface ShockVerificationGate {
     gate: string;

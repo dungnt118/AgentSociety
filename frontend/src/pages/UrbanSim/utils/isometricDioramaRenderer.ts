@@ -1,7 +1,10 @@
 import type {
     AgentStatusRow,
+    PhysicalAssetsLiveSnapshot,
     RunScientificTruthSummary,
     UrbanSimCheckpoint,
+    UrbanSimPlacedAsset,
+    UrbanSimVehicle,
     WorldEventsState,
 } from "../../../services/urbanSimApi";
 import {
@@ -256,6 +259,10 @@ export interface IsoRenderSceneInput {
     cameraPanY?: number;
     /** Mutable motion map for 60 FPS smooth damping & distance-driven stride. */
     motionMap?: Map<number, IsoAgentMotionState>;
+    /** Optional Phase 4 live/static physical assets & vehicles for 2.5D runtime animation. */
+    placedAssets?: UrbanSimPlacedAsset[];
+    vehicles?: UrbanSimVehicle[];
+    livePhysicalAssets?: PhysicalAssetsLiveSnapshot | null;
     /** Current wall timestamp (ms) for subtle water ripple & motion dt. */
     wallTimeMs?: number;
     /** Simulation playhead timestamp (ms), if available. */
@@ -1875,6 +1882,9 @@ export function renderIsometricDioramaFrame(
         scientificTruth,
         assetStamps,
         rotation = 0,
+        placedAssets,
+        vehicles,
+        livePhysicalAssets,
         cameraZoom = 1,
         cameraPanX = 0,
         cameraPanY = 0,
@@ -2527,6 +2537,156 @@ export function renderIsometricDioramaFrame(
         ...(showBubbles ? speechBubbles.map((b) => b.agentId) : []),
         ...(showBubbles ? thoughtBubbles.map((b) => b.agentId) : []),
     ]);
+    // 9b. Phase 4 (Phương án B): Animated 2.5D Runtime Physical Assets, Vehicles & World Event VFX
+    const timeSec = (input.wallTimeMs ?? performance.now()) / 1000;
+    const zoneCenterByKey = new Map<string, { cx: number; cy: number; w: number; h: number }>();
+    for (const cz of viewScene.zones) {
+        zoneCenterByKey.set(cz.zoneKey, { cx: cz.bbox.cx, cy: cz.bbox.cy, w: cz.bbox.w, h: cz.bbox.h });
+    }
+
+    // 9b.1 Animated World Events on 2.5D zones (Flood ripples / Fire embers / Outage pulsing rings)
+    const rawActiveEvs = worldEvents?.active_events as unknown;
+    const activeWorldEvents = Array.isArray(rawActiveEvs)
+        ? rawActiveEvs
+        : rawActiveEvs && typeof rawActiveEvs === "object"
+        ? Object.values(rawActiveEvs as Record<string, (typeof worldEvents extends { active_events: Array<infer U> } ? U : never)>)
+        : [];
+    for (const ev of activeWorldEvents) {
+        const keyTxt = `${ev.template_key || ""} ${ev.name || ""}`.toLowerCase();
+        const isFlood = /flood|ngập|mưa|storm/.test(keyTxt);
+        const isFire = /fire|cháy|gas|explosion/.test(keyTxt);
+        const isOutage = /power|outage|mất điện|nước/.test(keyTxt);
+        const col = isFlood ? "#0284c7" : isFire ? "#ea580c" : isOutage ? "#d97706" : "#dc2626";
+        const icon = isFlood ? "🌊" : isFire ? "🔥" : isOutage ? "⚡" : "⚠️";
+        const pulse = 0.5 + 0.5 * Math.sin(timeSec * 4.5);
+
+        for (const zk of ev.target_zones || []) {
+            const zc = zoneCenterByKey.get(zk);
+            if (!zc) continue;
+            const p = proj.project(zc.cx, zc.cy, 0.4);
+            const rBase = Math.max(22 * s, Math.min(54 * s, (zc.w + zc.h) * 1.15 * s));
+            const rPulse = rBase * (0.85 + pulse * 0.25);
+
+            ctx.save();
+            ctx.beginPath();
+            ctx.ellipse(p.x, p.y, rPulse, rPulse * 0.54, 0, 0, Math.PI * 2);
+            ctx.fillStyle = isFlood
+                ? `rgba(14, 165, 233, ${0.16 + pulse * 0.14})`
+                : isFire
+                ? `rgba(239, 68, 68, ${0.16 + pulse * 0.16})`
+                : `rgba(245, 158, 11, ${0.14 + pulse * 0.14})`;
+            ctx.fill();
+            ctx.lineWidth = 2.2 * s;
+            ctx.strokeStyle = col;
+            ctx.setLineDash([6 * s, 4 * s]);
+            ctx.stroke();
+            ctx.setLineDash([]);
+
+            // Floating animated event banner pill
+            const label = `${icon} ${ev.name || ev.template_key}`;
+            ctx.font = `700 ${Math.round(10 * s)}px ${FONT_FAMILY}`;
+            const tw = Math.min(168 * s, ctx.measureText(label).width + 14 * s);
+            const bx = p.x - tw / 2;
+            const by = p.y - rBase * 0.65 - 16 * s - Math.sin(timeSec * 3.2) * 2.5 * s;
+            drawRoundedRect(ctx, bx, by, tw, 18 * s, 6 * s);
+            ctx.fillStyle = col;
+            ctx.fill();
+            ctx.fillStyle = "#ffffff";
+            ctx.textAlign = "center";
+            drawTruncatedText(ctx, label, p.x, by + 12.5 * s, tw - 8 * s);
+            ctx.restore();
+        }
+    }
+
+    // 9b.2 Animated 2.5D Physical Assets (AVAILABLE / IN_USE / BROKEN shockwave / UNDER_REPAIR)
+    const isoAssets = livePhysicalAssets?.assets
+        ? Object.values(livePhysicalAssets.assets)
+        : (placedAssets || []).map((a) => ({
+              asset_code: a.asset_code,
+              name: a.name,
+              icon_emoji: a.icon_emoji,
+              x_pct: a.x_pct,
+              y_pct: a.y_pct,
+              status: a.status,
+              queue: [] as number[],
+          }));
+
+    for (const a of isoAssets) {
+        const st = String(a.status || "AVAILABLE").toUpperCase();
+        const rPt = rotateIsoUV(Number(a.x_pct || 50), Number(a.y_pct || 50), rotation);
+        const sp = proj.project(rPt.u, rPt.v, 0.35);
+
+        ctx.save();
+        if (st === "BROKEN" || st === "UNDER_REPAIR") {
+            const isBroken = st === "BROKEN";
+            const col = isBroken ? "#ef4444" : "#f59e0b";
+            const cyc = (timeSec * 1.4) % 1;
+            const ringR = (10 + cyc * 22) * s;
+
+            // Expanding ground shockwave ring
+            ctx.beginPath();
+            ctx.ellipse(sp.x, sp.y, ringR, ringR * 0.55, 0, 0, Math.PI * 2);
+            ctx.strokeStyle = col;
+            ctx.globalAlpha = Math.max(0.1, 0.9 * (1 - cyc));
+            ctx.lineWidth = 2.4 * s;
+            ctx.stroke();
+            ctx.globalAlpha = 1;
+
+            // High-visibility beacon pin
+            ctx.beginPath();
+            ctx.arc(sp.x, sp.y - 6 * s, 7.5 * s, 0, Math.PI * 2);
+            ctx.fillStyle = col;
+            ctx.fill();
+            ctx.lineWidth = 2 * s;
+            ctx.strokeStyle = "#ffffff";
+            ctx.stroke();
+
+            // Pulsing Vietnamese status pill
+            const tagTxt = isBroken ? `⚠ HỎNG · ${a.asset_code}` : `🔧 SỬA · ${a.asset_code}`;
+            ctx.font = `700 ${Math.round(9.5 * s)}px ${FONT_FAMILY}`;
+            const tw = ctx.measureText(tagTxt).width + 12 * s;
+            drawRoundedRect(ctx, sp.x - tw / 2, sp.y - 30 * s, tw, 16 * s, 5 * s);
+            ctx.fillStyle = isBroken ? "rgba(220, 38, 38, 0.95)" : "rgba(217, 119, 6, 0.95)";
+            ctx.fill();
+            ctx.fillStyle = "#ffffff";
+            ctx.textAlign = "center";
+            ctx.fillText(tagTxt, sp.x, sp.y - 19 * s);
+        } else {
+            // Subtle operational asset dot (green AVAILABLE / cyan IN_USE)
+            ctx.beginPath();
+            ctx.arc(sp.x, sp.y - 2 * s, 4 * s, 0, Math.PI * 2);
+            ctx.fillStyle = st === "IN_USE" ? "#0ea5e9" : "#22c55e";
+            ctx.fill();
+            ctx.lineWidth = 1.2 * s;
+            ctx.strokeStyle = "#ffffff";
+            ctx.stroke();
+        }
+        ctx.restore();
+    }
+
+    // 9b.3 Vehicles in 2.5D
+    const isoVehicles = livePhysicalAssets?.vehicles
+        ? Object.values(livePhysicalAssets.vehicles)
+        : (vehicles || []).map((v) => ({
+              vehicle_code: v.vehicle_code,
+              name: v.name,
+              x_pct: v.x_pct,
+              y_pct: v.y_pct,
+              status: v.status,
+          }));
+    for (const v of isoVehicles) {
+        const rPt = rotateIsoUV(Number(v.x_pct || 50), Number(v.y_pct || 50), rotation);
+        const sp = proj.project(rPt.u, rPt.v, 0.35);
+        ctx.save();
+        drawRoundedRect(ctx, sp.x - 8 * s, sp.y - 6 * s, 16 * s, 10 * s, 3 * s);
+        ctx.fillStyle = String(v.status || "").toUpperCase() === "IN_TRANSIT" ? "#0284c7" : "#475569";
+        ctx.fill();
+        ctx.lineWidth = 1.4 * s;
+        ctx.strokeStyle = "#ffffff";
+        ctx.stroke();
+        ctx.restore();
+    }
+
     // Keep only critical world/incident alert badges on Isometric stage to preserve architectural skyline clarity
     let isoBadgeShown = 0;
     for (const badge of eventBadges) {

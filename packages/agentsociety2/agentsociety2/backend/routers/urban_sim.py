@@ -16,7 +16,7 @@ from typing import Any, Literal
 
 import httpx
 import yaml
-from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, Response
 from pydantic import BaseModel, Field
 from sqlmodel import Session, col, select
@@ -339,6 +339,10 @@ def _serialize_atlas(
             "attach_screenshot_on_ask": False,
             "quota_per_min": 25,
             "max_asks_per_tick": 2,
+            "max_concurrency": 3,
+            "timeout_seconds": 150.0,
+            "qa_protocol_mode": "auto",
+            "bypass_cache": False,
             "guardrail_mode": prof.guardrail_mode if prof else "SAFE_WRITE",
             "record_prefix": prof.record_prefix if prof else "[SIM]",
             "blocked_keywords": list(prof.blocked_keywords) if prof else [],
@@ -359,6 +363,14 @@ def _serialize_atlas(
         "attach_screenshot_on_ask": bool(cfg.attach_screenshot_on_ask),
         "quota_per_min": int(cfg.quota_per_min),
         "max_asks_per_tick": int(cfg.max_asks_per_tick),
+        "max_concurrency": max(1, min(16, int(getattr(cfg, "max_concurrency", 3) or 3))),
+        "timeout_seconds": float(getattr(cfg, "timeout_seconds", 150.0) or 150.0),
+        "qa_protocol_mode": (
+            str(getattr(cfg, "qa_protocol_mode", "auto") or "auto").strip().lower()
+            if str(getattr(cfg, "qa_protocol_mode", "auto") or "auto").strip().lower() in {"auto", "sync", "async_sse"}
+            else "auto"
+        ),
+        "bypass_cache": bool(getattr(cfg, "bypass_cache", False)),
         "guardrail_mode": prof.guardrail_mode if prof else cfg.guardrail_mode,
         "record_prefix": prof.record_prefix if prof else cfg.record_prefix,
         "blocked_keywords": (
@@ -669,8 +681,12 @@ class AtlasConfigUpdateRequest(BaseModel):
     actor_persona: Literal["END_USER", "ADMIN", "OPERATOR"] = "END_USER"
     source_mode: Literal["FEDERATED_AUTO", "LOCAL_ONLY", "HYBRID"] = "FEDERATED_AUTO"
     attach_screenshot_on_ask: bool = False
-    quota_per_min: int = Field(25, ge=1, le=30)
+    quota_per_min: int = Field(25, ge=1, le=5000)
     max_asks_per_tick: int = Field(2, ge=1, le=10)
+    max_concurrency: int = Field(3, ge=1, le=16)
+    timeout_seconds: float = Field(150.0, ge=10.0, le=240.0)
+    qa_protocol_mode: Literal["auto", "sync", "async_sse"] = "auto"
+    bypass_cache: bool = False
     guardrail_mode: Literal["SAFE_WRITE", "READ_ONLY", "FULL_RBAC"] = "SAFE_WRITE"
     record_prefix: str = Field("[SIM-BQL]", max_length=40)
     blocked_keywords: list[str] | None = None
@@ -2009,6 +2025,10 @@ async def update_atlas_config(project_id: str, payload: AtlasConfigUpdateRequest
         cfg.attach_screenshot_on_ask = bool(payload.attach_screenshot_on_ask)
         cfg.quota_per_min = int(payload.quota_per_min)
         cfg.max_asks_per_tick = int(payload.max_asks_per_tick)
+        cfg.max_concurrency = int(payload.max_concurrency)
+        cfg.timeout_seconds = float(payload.timeout_seconds)
+        cfg.qa_protocol_mode = str(payload.qa_protocol_mode or "auto")
+        cfg.bypass_cache = bool(payload.bypass_cache)
         cfg.guardrail_mode = payload.guardrail_mode
         cfg.record_prefix = payload.record_prefix.strip() or "[SIM]"
         if payload.blocked_keywords is not None:
@@ -2114,6 +2134,9 @@ async def test_atlas_connection(
     project_name = str(data.get("project_name") or "")
     scopes = data.get("scopes") if isinstance(data.get("scopes"), list) else []
     isolation_mode = str(data.get("isolation_mode") or "")
+    qa_api_protocol = data.get("qa_api_protocol") if isinstance(data.get("qa_api_protocol"), dict) else None
+    endpoints = data.get("endpoints") if isinstance(data.get("endpoints"), dict) else {}
+    supports_async_qa = bool(qa_api_protocol or endpoints.get("qa_bot_jobs"))
     verified_at = _utcnow_iso()
 
     with Session(engine) as session:
@@ -2135,6 +2158,8 @@ async def test_atlas_connection(
         "project_name": project_name,
         "scopes": scopes,
         "isolation_mode": isolation_mode,
+        "supports_async_qa": supports_async_qa,
+        "qa_api_protocol": qa_api_protocol,
         "verified_at": verified_at,
     }
 
@@ -6027,11 +6052,13 @@ class ConnectorUpsertRequest(BaseModel):
     access_selector: dict[str, Any] | None = None
     mcp_manifest_hash: str | None = None
     feed_config: dict[str, Any] | None = None
-    timeout_seconds: float | None = Field(default=None, ge=1.0, le=180.0)
+    timeout_seconds: float | None = Field(default=None, ge=1.0, le=240.0)
     max_concurrency: int | None = Field(default=None, ge=1, le=16)
-    quota_per_min: int | None = Field(default=None, ge=1, le=120)
+    quota_per_min: int | None = Field(default=None, ge=1, le=5000)
     max_calls_per_sim_hour: int | None = Field(default=None, ge=1, le=120)
     max_response_bytes: int | None = Field(default=None, ge=1024, le=10_485_760)
+    qa_protocol_mode: Literal["auto", "sync", "async_sse"] | None = None
+    bypass_cache: bool | None = None
     enabled: bool | None = None
 
 
@@ -6078,6 +6105,12 @@ def _serialize_connector(row: UrbanSimConnector, ws: Path | None = None) -> dict
         "quota_per_min": int(row.quota_per_min),
         "max_calls_per_sim_hour": int(row.max_calls_per_sim_hour),
         "max_response_bytes": int(row.max_response_bytes),
+        "qa_protocol_mode": (
+            str(getattr(row, "qa_protocol_mode", "auto") or "auto").strip().lower()
+            if str(getattr(row, "qa_protocol_mode", "auto") or "auto").strip().lower() in {"auto", "sync", "async_sse"}
+            else "auto"
+        ),
+        "bypass_cache": bool(getattr(row, "bypass_cache", False)),
         "enabled": bool(row.enabled),
         "created_at": row.created_at,
         "updated_at": row.updated_at,
@@ -6242,6 +6275,8 @@ async def create_project_connector(project_id: str, payload: ConnectorUpsertRequ
             quota_per_min=int(payload.quota_per_min if payload.quota_per_min is not None else (preset.get("quota_per_min") if preset else 25)),
             max_calls_per_sim_hour=int(payload.max_calls_per_sim_hour if payload.max_calls_per_sim_hour is not None else (preset.get("max_calls_per_sim_hour") if preset else 12)),
             max_response_bytes=int(payload.max_response_bytes if payload.max_response_bytes is not None else (preset.get("max_response_bytes") if preset else 2_097_152)),
+            qa_protocol_mode=str(payload.qa_protocol_mode if payload.qa_protocol_mode is not None else (preset.get("qa_protocol_mode") if preset else "auto")),
+            bypass_cache=bool(payload.bypass_cache if payload.bypass_cache is not None else (preset.get("bypass_cache") if preset else False)),
             enabled=bool(payload.enabled if payload.enabled is not None else True),
             created_at=now,
             updated_at=now,
@@ -6349,6 +6384,10 @@ async def update_project_connector(
             row.max_calls_per_sim_hour = int(payload.max_calls_per_sim_hour)
         if payload.max_response_bytes is not None:
             row.max_response_bytes = int(payload.max_response_bytes)
+        if payload.qa_protocol_mode is not None:
+            row.qa_protocol_mode = str(payload.qa_protocol_mode)
+        if payload.bypass_cache is not None:
+            row.bypass_cache = bool(payload.bypass_cache)
         if payload.enabled is not None:
             row.enabled = bool(payload.enabled)
         row.updated_at = _utcnow_iso()
@@ -6398,6 +6437,10 @@ async def migrate_atlas_to_connector(project_id: str):
             existing.enabled = bool(preset_dict["enabled"])
             existing.quota_per_min = int(preset_dict["quota_per_min"])
             existing.max_calls_per_sim_hour = int(preset_dict["max_calls_per_sim_hour"])
+            existing.max_concurrency = int(preset_dict["max_concurrency"])
+            existing.timeout_seconds = float(preset_dict["timeout_seconds"])
+            existing.qa_protocol_mode = str(preset_dict.get("qa_protocol_mode") or "auto")
+            existing.bypass_cache = bool(preset_dict.get("bypass_cache", False))
             existing.operations_json = json.dumps(preset_dict["operations"], ensure_ascii=False)
             if atlas.atlas_api_key_enc:
                 existing.auth_secret_enc = atlas.atlas_api_key_enc
@@ -6426,6 +6469,8 @@ async def migrate_atlas_to_connector(project_id: str):
                 quota_per_min=int(preset_dict["quota_per_min"]),
                 max_calls_per_sim_hour=int(preset_dict["max_calls_per_sim_hour"]),
                 max_response_bytes=int(preset_dict["max_response_bytes"]),
+                qa_protocol_mode=str(preset_dict.get("qa_protocol_mode") or "auto"),
+                bypass_cache=bool(preset_dict.get("bypass_cache", False)),
                 enabled=bool(preset_dict["enabled"]),
                 created_at=now,
                 updated_at=now,
@@ -9649,6 +9694,227 @@ async def undo_project_studio_snapshot(
         )
         session.commit()
         return {"success": True, **res}
+
+
+# =============================================================================
+# Phase 4 (WI-10): Simulation State Stream WebSocket & Ephemeral Pairing Tokens (FND-04)
+# =============================================================================
+
+
+class PairingTokenIssueRequest(BaseModel):
+    role: Literal["kiosk_readonly", "presenter_remote"] = "kiosk_readonly"
+    ttl_seconds: int = Field(default=900, ge=30, le=7200)
+    label: str = Field(default="", max_length=120)
+
+
+class PairingTokenLockRequest(BaseModel):
+    locked: bool = True
+
+
+@router.post("/projects/{project_id}/runs/{run_id}/stream/pairing-tokens")
+async def issue_stream_pairing_token(
+    project_id: str,
+    run_id: str,
+    payload: PairingTokenIssueRequest,
+):
+    """Phát hành ephemeral signed pairing token (TTL, Lock, Revoke, RBAC FND-04) cho Kiosk / Presenter Remote."""
+    from agentsociety2.backend.services.urban_sim.state_stream_protocol import GLOBAL_PAIRING_MANAGER
+
+    ws = _ws_root()
+    init_urban_sim_db(ws)
+    engine = get_engine(ws)
+    with Session(engine) as session:
+        run = session.get(UrbanSimRun, run_id)
+        if run is None or run.project_id != project_id:
+            raise HTTPException(status_code=404, detail=f"Không tìm thấy lượt chạy '{run_id}'.")
+
+    issued = GLOBAL_PAIRING_MANAGER.issue_token(
+        project_id=project_id,
+        run_id=run_id,
+        role=payload.role,
+        ttl_seconds=payload.ttl_seconds,
+        label=payload.label,
+    )
+    return {"success": True, "pairing": issued}
+
+
+@router.get("/projects/{project_id}/runs/{run_id}/stream/pairing-tokens")
+async def list_stream_pairing_tokens(project_id: str, run_id: str):
+    """Liệt kê danh sách ephemeral pairing tokens (không trả lại chữ ký bí mật)."""
+    from agentsociety2.backend.services.urban_sim.state_stream_protocol import GLOBAL_PAIRING_MANAGER
+
+    return {
+        "success": True,
+        "items": GLOBAL_PAIRING_MANAGER.list_tokens(project_id, run_id),
+    }
+
+
+@router.post("/projects/{project_id}/runs/{run_id}/stream/pairing-tokens/{token_id}/lock")
+async def lock_stream_pairing_token(
+    project_id: str,
+    run_id: str,
+    token_id: str,
+    payload: PairingTokenLockRequest | None = None,
+):
+    """Khóa / mở khóa ephemeral pairing token cho đúng 1 thiết bị đang ghép đôi."""
+    from agentsociety2.backend.services.urban_sim.state_stream_protocol import GLOBAL_PAIRING_MANAGER
+
+    rec = GLOBAL_PAIRING_MANAGER.lock_token(token_id, locked=(payload.locked if payload else True))
+    if rec is None or rec["project_id"] != project_id or rec["run_id"] != run_id:
+        raise HTTPException(status_code=404, detail="Không tìm thấy pairing token.")
+    return {"success": True, "pairing": rec}
+
+
+@router.post("/projects/{project_id}/runs/{run_id}/stream/pairing-tokens/{token_id}/revoke")
+async def revoke_stream_pairing_token(project_id: str, run_id: str, token_id: str):
+    """Thu hồi tức thì ephemeral pairing token (FND-04)."""
+    from agentsociety2.backend.services.urban_sim.state_stream_protocol import GLOBAL_PAIRING_MANAGER
+
+    rec = GLOBAL_PAIRING_MANAGER.revoke_token(token_id)
+    if rec is None or rec["project_id"] != project_id or rec["run_id"] != run_id:
+        raise HTTPException(status_code=404, detail="Không tìm thấy pairing token.")
+    return {"success": True, "pairing": rec}
+
+
+@router.websocket("/projects/{project_id}/runs/{run_id}/stream")
+async def stream_urban_sim_run_state(
+    websocket: WebSocket,
+    project_id: str,
+    run_id: str,
+    token: str | None = Query(default=None),
+    hz: float = Query(default=10.0, ge=1.0, le=20.0),
+):
+    """WebSocket State Stream (10-20Hz O(Delta)) + RBAC Remote Control (FND-04, WI-10)."""
+    from agentsociety2.backend.services.urban_sim.state_stream_protocol import (
+        GLOBAL_PAIRING_MANAGER,
+        BoundedFrameQueue,
+        build_state_stream_snapshot,
+        compute_state_delta,
+    )
+
+    client_id = f"ws_{uuid.uuid4().hex[:10]}"
+    pairing_rec = None
+    effective_role = "kiosk_readonly"
+
+    if token:
+        ok, reason, rec = GLOBAL_PAIRING_MANAGER.verify_token(
+            token,
+            project_id=project_id,
+            run_id=run_id,
+            client_id=client_id,
+        )
+        if not ok or rec is None:
+            await websocket.close(code=4401 if reason in {"TOKEN_EXPIRED", "INVALID_SIGNATURE"} else 4403, reason=reason)
+            return
+        pairing_rec = rec
+        effective_role = rec.role
+
+    ws_root = _ws_root()
+    init_urban_sim_db(ws_root)
+    engine = get_engine(ws_root)
+
+    try:
+        with Session(engine) as session:
+            initial_snap = build_state_stream_snapshot(session, ws_root, project_id, run_id)
+    except ValueError as exc:
+        await websocket.close(code=4404, reason=str(exc))
+        return
+
+    await websocket.accept()
+    initial_snap["client_role"] = effective_role
+    await websocket.send_json(initial_snap)
+
+    interval = 1.0 / max(1.0, min(20.0, float(hz)))
+    prev_snap = initial_snap
+    frame_queue = BoundedFrameQueue(maxlen=4)
+    stop_event = asyncio.Event()
+
+    async def _push_loop() -> None:
+        nonlocal prev_snap
+        last_ping = asyncio.get_running_loop().time()
+        while not stop_event.is_set():
+            await asyncio.sleep(interval)
+            if stop_event.is_set():
+                break
+            try:
+                with Session(engine) as session:
+                    curr_snap = build_state_stream_snapshot(session, ws_root, project_id, run_id)
+                delta = compute_state_delta(prev_snap, curr_snap)
+                if delta is not None:
+                    prev_snap = curr_snap
+                    frame_queue.push(delta)
+                    out = frame_queue.pop()
+                    if out is not None:
+                        await websocket.send_json(out)
+                else:
+                    now_t = asyncio.get_running_loop().time()
+                    if now_t - last_ping >= 5.0:
+                        last_ping = now_t
+                        await websocket.send_json(
+                            {
+                                "type": "heartbeat",
+                                "seq": prev_snap.get("seq", 0),
+                                "client_role": effective_role,
+                                "dropped_frames": frame_queue.dropped_count,
+                            }
+                        )
+            except (WebSocketDisconnect, RuntimeError):
+                stop_event.set()
+                break
+            except Exception:
+                # Non-fatal poll hiccup: keep stream alive
+                continue
+
+    push_task = asyncio.create_task(_push_loop())
+    try:
+        while not stop_event.is_set():
+            msg = await websocket.receive_json()
+            if not isinstance(msg, dict):
+                continue
+            mtype = str(msg.get("type") or "").lower()
+            if mtype == "ping":
+                await websocket.send_json({"type": "pong", "client_role": effective_role})
+            elif mtype == "request_snapshot":
+                with Session(engine) as session:
+                    snap = build_state_stream_snapshot(session, ws_root, project_id, run_id)
+                snap["client_role"] = effective_role
+                prev_snap = snap
+                await websocket.send_json(snap)
+            elif mtype == "remote_command":
+                allowed, err_code = GLOBAL_PAIRING_MANAGER.check_write_permission(pairing_rec)
+                if not allowed:
+                    await websocket.send_json(
+                        {
+                            "type": "error",
+                            "code": err_code,
+                            "detail": (
+                                "Kiosk chỉ đọc không được gửi lệnh điều khiển (FND-04)."
+                                if err_code == "FORBIDDEN_READONLY"
+                                else "Vượt giới hạn tốc độ lệnh điều khiển (rate-limit)."
+                            ),
+                        }
+                    )
+                    continue
+                action = str(msg.get("action") or "camera_preset")
+                await websocket.send_json(
+                    {
+                        "type": "control_ack",
+                        "action": action,
+                        "payload": msg.get("payload") or {},
+                        "client_role": effective_role,
+                        "accepted": True,
+                    }
+                )
+    except (WebSocketDisconnect, RuntimeError):
+        pass
+    finally:
+        stop_event.set()
+        push_task.cancel()
+        try:
+            await push_task
+        except asyncio.CancelledError:
+            pass
+
 
 
 

@@ -644,6 +644,10 @@ def compile_run_from_db(
             "quota_per_min": eff_quota,
             "max_calls_per_sim_hour": int(conn.max_calls_per_sim_hour or 12),
             "max_response_bytes": int(conn.max_response_bytes or 2_097_152),
+            "qa_protocol_mode": str(getattr(conn, "qa_protocol_mode", None) or "auto").strip().lower()
+            if str(getattr(conn, "qa_protocol_mode", None) or "auto").strip().lower() in {"auto", "sync", "async_sse"}
+            else "auto",
+            "bypass_cache": bool(getattr(conn, "bypass_cache", False)),
             "enabled": True,
         }
         sec_plain = decrypt_secret(getattr(conn, "auth_secret_enc", None), workspace_root)
@@ -883,6 +887,12 @@ def compile_run_from_db(
                     "attach_screenshot_on_ask": bool(atlas.attach_screenshot_on_ask),
                     "quota_per_min": int(atlas.quota_per_min),
                     "max_asks_per_tick": int(atlas.max_asks_per_tick),
+                    "max_concurrency": max(1, min(16, int(getattr(atlas, "max_concurrency", 3) or 3))),
+                    "timeout_seconds": max(10.0, min(240.0, float(getattr(atlas, "timeout_seconds", 150.0) or 150.0))),
+                    "qa_protocol_mode": str(getattr(atlas, "qa_protocol_mode", None) or "auto").strip().lower()
+                    if str(getattr(atlas, "qa_protocol_mode", None) or "auto").strip().lower() in {"auto", "sync", "async_sse"}
+                    else "auto",
+                    "bypass_cache": bool(getattr(atlas, "bypass_cache", False)),
                     "personas_meta": {
                         str(item["agent_id"]): {
                             "full_name": item["full_name"],

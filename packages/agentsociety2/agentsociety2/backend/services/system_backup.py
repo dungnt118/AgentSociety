@@ -850,6 +850,10 @@ def export_backup_zip(
                         "attach_screenshot_on_ask": bool(a.attach_screenshot_on_ask),
                         "quota_per_min": int(a.quota_per_min),
                         "max_asks_per_tick": int(a.max_asks_per_tick),
+                        "max_concurrency": int(getattr(a, "max_concurrency", 3) or 3),
+                        "timeout_seconds": float(getattr(a, "timeout_seconds", 150.0) or 150.0),
+                        "qa_protocol_mode": str(getattr(a, "qa_protocol_mode", "auto") or "auto"),
+                        "bypass_cache": bool(getattr(a, "bypass_cache", False)),
                         "guardrail_mode": a.guardrail_mode,
                         "record_prefix": a.record_prefix,
                         "blocked_keywords_json": a.blocked_keywords_json,
@@ -909,6 +913,8 @@ def export_backup_zip(
                         "quota_per_min": int(c.quota_per_min),
                         "max_calls_per_sim_hour": int(c.max_calls_per_sim_hour),
                         "max_response_bytes": int(c.max_response_bytes),
+                        "qa_protocol_mode": str(getattr(c, "qa_protocol_mode", "auto") or "auto"),
+                        "bypass_cache": bool(getattr(c, "bypass_cache", False)),
                         "enabled": bool(c.enabled),
                         "has_secret": bool(enc),
                         "secret_ref_key": skey if enc else "",
@@ -2487,6 +2493,10 @@ def execute_restore(
                         )
                         existing_a.quota_per_min = int(ia.get("quota_per_min") or 25)
                         existing_a.max_asks_per_tick = int(ia.get("max_asks_per_tick") or 2)
+                        existing_a.max_concurrency = max(1, min(16, int(ia.get("max_concurrency") or 3)))
+                        existing_a.timeout_seconds = max(10.0, min(240.0, float(ia.get("timeout_seconds") or 150.0)))
+                        existing_a.qa_protocol_mode = str(ia.get("qa_protocol_mode") or "auto")
+                        existing_a.bypass_cache = bool(ia.get("bypass_cache", False))
                         existing_a.guardrail_mode = str(ia.get("guardrail_mode") or "SAFE_WRITE")
                         existing_a.record_prefix = str(ia.get("record_prefix") or "[SIM-BQL]")
                         existing_a.blocked_keywords_json = str(
@@ -2519,6 +2529,10 @@ def execute_restore(
                                 ),
                                 quota_per_min=int(ia.get("quota_per_min") or 25),
                                 max_asks_per_tick=int(ia.get("max_asks_per_tick") or 2),
+                                max_concurrency=max(1, min(16, int(ia.get("max_concurrency") or 3))),
+                                timeout_seconds=max(10.0, min(240.0, float(ia.get("timeout_seconds") or 150.0))),
+                                qa_protocol_mode=str(ia.get("qa_protocol_mode") or "auto"),
+                                bypass_cache=bool(ia.get("bypass_cache", False)),
                                 guardrail_mode=str(ia.get("guardrail_mode") or "SAFE_WRITE"),
                                 record_prefix=str(ia.get("record_prefix") or "[SIM-BQL]"),
                                 blocked_keywords_json=str(
@@ -2635,6 +2649,8 @@ def execute_restore(
                         existing_c.quota_per_min = int(ic.get("quota_per_min") or 25)
                         existing_c.max_calls_per_sim_hour = int(ic.get("max_calls_per_sim_hour") or 12)
                         existing_c.max_response_bytes = int(ic.get("max_response_bytes") or 2_097_152)
+                        existing_c.qa_protocol_mode = str(ic.get("qa_protocol_mode") or "auto")
+                        existing_c.bypass_cache = bool(ic.get("bypass_cache", False))
                         existing_c.enabled = bool(ic.get("enabled", True))
                         existing_c.updated_at = _utcnow_iso()
                         session.add(existing_c)
@@ -2665,6 +2681,8 @@ def execute_restore(
                                 quota_per_min=int(ic.get("quota_per_min") or 25),
                                 max_calls_per_sim_hour=int(ic.get("max_calls_per_sim_hour") or 12),
                                 max_response_bytes=int(ic.get("max_response_bytes") or 2_097_152),
+                                qa_protocol_mode=str(ic.get("qa_protocol_mode") or "auto"),
+                                bypass_cache=bool(ic.get("bypass_cache", False)),
                                 enabled=bool(ic.get("enabled", True)),
                                 created_at=str(ic.get("created_at") or _utcnow_iso()),
                                 updated_at=_utcnow_iso(),

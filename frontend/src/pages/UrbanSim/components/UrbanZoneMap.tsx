@@ -118,6 +118,7 @@ interface UrbanZoneMapProps {
     placedAssets?: UrbanSimPlacedAsset[];
     vehicles?: UrbanSimVehicle[];
     livePhysicalAssets?: PhysicalAssetsLiveSnapshot | null;
+    wsStreamConnected?: boolean;
     staticPersonas?: UrbanSimPersona[];
     agentStatuses?: AgentStatusRow[];
     recentMovements?: RecentMovementEvent[];
@@ -155,6 +156,7 @@ export const UrbanZoneMap: React.FC<UrbanZoneMapProps> = ({
     placedAssets = [],
     vehicles = [],
     livePhysicalAssets = null,
+    wsStreamConnected = false,
     staticPersonas,
     agentStatuses = [],
     recentMovements = [],
@@ -947,6 +949,9 @@ export const UrbanZoneMap: React.FC<UrbanZoneMapProps> = ({
             zones={designerPreviewCards}
             checkpoints={designerPreviewCheckpoints}
             positionedAgents={designerPreviewAgents}
+            placedAssets={placedAssets}
+            vehicles={vehicles}
+            livePhysicalAssets={livePhysicalAssets}
             clockHour={10}
             showAmbience
             showCommArcs={false}
@@ -1201,6 +1206,10 @@ export const UrbanZoneMap: React.FC<UrbanZoneMapProps> = ({
                                         zones={cards}
                                         checkpoints={checkpoints}
                                         positionedAgents={liveIsoPositionedAgents}
+                                        placedAssets={placedAssets}
+                                        vehicles={vehicles}
+                                        livePhysicalAssets={livePhysicalAssets}
+                                        wsStreamConnected={wsStreamConnected}
                                         commArcs={replayCommArcs || []}
                                         eventBadges={replayEventBadges || []}
                                         speechBubbles={speechBubbles || []}
@@ -1228,6 +1237,10 @@ export const UrbanZoneMap: React.FC<UrbanZoneMapProps> = ({
                                         zones={cards}
                                         checkpoints={checkpoints}
                                         positionedAgents={liveIsoPositionedAgents}
+                                        placedAssets={placedAssets}
+                                        vehicles={vehicles}
+                                        livePhysicalAssets={livePhysicalAssets}
+                                        wsStreamConnected={wsStreamConnected}
                                         commArcs={replayCommArcs || []}
                                         eventBadges={replayEventBadges || []}
                                         speechBubbles={speechBubbles || []}

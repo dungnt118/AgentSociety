@@ -1,7 +1,14 @@
 import * as THREE from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { fetchCustom } from "../../../components/fetch";
-import type { AgentStatusRow, ParametricBuilding3DSpec } from "../../../services/urbanSimApi";
+import type {
+    AgentStatusRow,
+    ParametricBuilding3DSpec,
+    PhysicalAssetsLiveSnapshot,
+    UrbanSimPlacedAsset,
+    UrbanSimVehicle,
+} from "../../../services/urbanSimApi";
+import { enforceGlbPolycountAndLodGuard } from "./threePbrPipeline";
 import type {
     CheckpointLandmark,
     CompiledUrbanWorldScene,
@@ -923,7 +930,13 @@ export async function loadGlbBuildingGroup(
             m.receiveShadow = true;
         }
     });
-    wrapper.add(model);
+    const guarded = enforceGlbPolycountAndLodGuard(model, 35000);
+    wrapper.userData = {
+        ...wrapper.userData,
+        glbTriangleCount: guarded.triangleCount,
+        lodWrapped: guarded.lodWrapped,
+    };
+    wrapper.add(guarded.object);
     return wrapper;
 }
 
@@ -1386,19 +1399,78 @@ export function buildDioramaTerrainGroup(
         group.add(padMesh);
     }
 
-    // 4. Trees & Street Lamps
-    for (const tree of scene.trees) {
-        const wp = toWorldXZ(tree.x, tree.y, ar);
-        const tg = buildLowPolyTree3D(tree);
-        tg.position.set(wp.x, 0.08, wp.z);
-        group.add(tg);
+    // 4. InstancedMesh Trees & Street Lamps (WI-09: collapses 100+ draw calls into 4 instanced draw calls)
+    if (scene.trees.length > 0) {
+        const count = scene.trees.length;
+        const trunkInst = new THREE.InstancedMesh(
+            new THREE.CylinderGeometry(0.14, 0.22, 1.3, 6),
+            new THREE.MeshStandardMaterial({ color: "#78350f", roughness: 0.92 }),
+            count
+        );
+        trunkInst.castShadow = true;
+        const crownInst = new THREE.InstancedMesh(
+            new THREE.DodecahedronGeometry(0.95, 0),
+            new THREE.MeshStandardMaterial({ color: "#22c55e", roughness: 0.8 }),
+            count
+        );
+        crownInst.castShadow = true;
+        const dummy = new THREE.Object3D();
+        const col = new THREE.Color();
+        const palette = ["#16a34a", "#22c55e", "#15803d", "#4ade80"];
+        scene.trees.forEach((tree, idx) => {
+            const wp = toWorldXZ(tree.x, tree.y, ar);
+            const sc = Math.max(0.7, Math.min(1.5, Number(tree.radius || 1.0)));
+            dummy.position.set(wp.x, 0.08 + 0.65 * sc, wp.z);
+            dummy.scale.set(sc, sc, sc);
+            dummy.rotation.set(0, (idx * 1.1) % 6.28, 0);
+            dummy.updateMatrix();
+            trunkInst.setMatrixAt(idx, dummy.matrix);
+
+            dummy.position.set(wp.x, 0.08 + 1.85 * sc, wp.z);
+            dummy.scale.set(sc * 1.05, sc * 1.12, sc * 1.05);
+            dummy.updateMatrix();
+            crownInst.setMatrixAt(idx, dummy.matrix);
+            col.set(palette[idx % palette.length]);
+            crownInst.setColorAt(idx, col);
+        });
+        trunkInst.instanceMatrix.needsUpdate = true;
+        crownInst.instanceMatrix.needsUpdate = true;
+        if (crownInst.instanceColor) crownInst.instanceColor.needsUpdate = true;
+        group.add(trunkInst, crownInst);
     }
 
-    for (const lamp of scene.lamps) {
-        const wp = toWorldXZ(lamp.x, lamp.y, ar);
-        const lg = buildStreetLamp3D(lamp, isNight || isDusk);
-        lg.position.set(wp.x, 0.08, wp.z);
-        group.add(lg);
+    if (scene.lamps.length > 0) {
+        const lcount = scene.lamps.length;
+        const poleInst = new THREE.InstancedMesh(
+            new THREE.CylinderGeometry(0.07, 0.1, 3.2, 6),
+            new THREE.MeshStandardMaterial({ color: "#475569", roughness: 0.5, metalness: 0.55 }),
+            lcount
+        );
+        const lampActive = isNight || isDusk;
+        const bulbMat = new THREE.MeshStandardMaterial({
+            color: lampActive ? "#fef08a" : "#e2e8f0",
+            emissive: lampActive ? "#facc15" : "#000000",
+            emissiveIntensity: lampActive ? 1.5 : 0,
+            roughness: 0.25,
+        });
+        bulbMat.userData = { dynamicRole: "lampBulb" };
+        const bulbInst = new THREE.InstancedMesh(new THREE.SphereGeometry(0.24, 8, 8), bulbMat, lcount);
+        const dummy = new THREE.Object3D();
+        scene.lamps.forEach((lamp, idx) => {
+            const wp = toWorldXZ(lamp.x, lamp.y, ar);
+            dummy.position.set(wp.x, 0.08 + 1.6, wp.z);
+            dummy.scale.set(1, 1, 1);
+            dummy.rotation.set(0, 0, 0);
+            dummy.updateMatrix();
+            poleInst.setMatrixAt(idx, dummy.matrix);
+
+            dummy.position.set(wp.x, 0.08 + 3.25, wp.z);
+            dummy.updateMatrix();
+            bulbInst.setMatrixAt(idx, dummy.matrix);
+        });
+        poleInst.instanceMatrix.needsUpdate = true;
+        bulbInst.instanceMatrix.needsUpdate = true;
+        group.add(poleInst, bulbInst);
     }
 
     // 5. Ground Checkpoints
@@ -1510,3 +1582,280 @@ export function buildMiniHumanoid3D(
     group.add(bodyGroup);
     return { group, bodyGroup, legL, legR, ring, shadow };
 }
+
+/**
+ * Phase 4 (WI-09, Phương án B): Dynamic 3D Physical Assets & Vehicle Fleet Layer Controller.
+ * Renders real-time PhysicalAssetEnv state (AVAILABLE / IN_USE / BROKEN / UNDER_REPAIR)
+ * and smoothly interpolated Vehicles in 3D without rebuilding the scene.
+ */
+interface RenderedAsset3DItem {
+    group: THREE.Group;
+    status: string;
+    armMesh?: THREE.Mesh;
+    statusMat: THREE.MeshStandardMaterial;
+}
+
+interface RenderedVehicle3DItem {
+    group: THREE.Group;
+    x: number;
+    z: number;
+    targetX: number;
+    targetZ: number;
+    headlightMat: THREE.MeshStandardMaterial;
+}
+
+const ASSET_STATUS_COLOR: Record<string, string> = {
+    AVAILABLE: "#22c55e",
+    IN_USE: "#0ea5e9",
+    UNDER_REPAIR: "#f59e0b",
+    BROKEN: "#ef4444",
+    DEPLETED: "#64748b",
+};
+
+function buildAssetMesh3D(assetKey: string, status: string): RenderedAsset3DItem {
+    const g = new THREE.Group();
+    const key = assetKey.toLowerCase();
+    const st = status.toUpperCase();
+    const col = ASSET_STATUS_COLOR[st] || "#38bdf8";
+    const statusMat = new THREE.MeshStandardMaterial({
+        color: col,
+        emissive: st === "BROKEN" || st === "UNDER_REPAIR" ? col : "#000000",
+        emissiveIntensity: st === "BROKEN" ? 1.5 : st === "UNDER_REPAIR" ? 0.9 : 0.15,
+        roughness: 0.35,
+        metalness: 0.25,
+    });
+
+    let armMesh: THREE.Mesh | undefined;
+    if (key.includes("barrier") || key.includes("gate") || key.includes("barie")) {
+        const post = new THREE.Mesh(
+            new THREE.BoxGeometry(0.55, 1.45, 0.55),
+            new THREE.MeshStandardMaterial({ color: "#f97316", roughness: 0.5, metalness: 0.3 })
+        );
+        post.position.y = 0.72;
+        post.castShadow = true;
+        armMesh = new THREE.Mesh(new THREE.BoxGeometry(3.2, 0.18, 0.18), statusMat);
+        armMesh.position.set(1.6, st === "BROKEN" ? 0.85 : 1.25, 0);
+        armMesh.rotation.z = st === "BROKEN" ? -0.42 : st === "IN_USE" ? 0.8 : 0.05;
+        armMesh.castShadow = true;
+        g.add(post, armMesh);
+    } else if (key.includes("pump") || key.includes("generator") || key.includes("hvac") || key.includes("chiller")) {
+        const body = new THREE.Mesh(
+            new THREE.BoxGeometry(1.9, 1.35, 1.3),
+            new THREE.MeshStandardMaterial({ color: "#475569", roughness: 0.45, metalness: 0.55 })
+        );
+        body.position.y = 0.68;
+        body.castShadow = true;
+        const indicator = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.32, 0.28, 12), statusMat);
+        indicator.position.y = 1.48;
+        g.add(body, indicator);
+    } else if (key.includes("ev_charger") || key.includes("charger") || key.includes("sac")) {
+        const kiosk = new THREE.Mesh(
+            new THREE.BoxGeometry(0.75, 1.75, 0.55),
+            new THREE.MeshStandardMaterial({ color: "#e2e8f0", roughness: 0.35, metalness: 0.2 })
+        );
+        kiosk.position.y = 0.88;
+        kiosk.castShadow = true;
+        const screen = new THREE.Mesh(new THREE.BoxGeometry(0.52, 0.52, 0.08), statusMat);
+        screen.position.set(0, 1.25, 0.28);
+        g.add(kiosk, screen);
+    } else if (key.includes("elevator") || key.includes("thang_may")) {
+        const cabin = new THREE.Mesh(
+            new THREE.BoxGeometry(1.6, 2.2, 1.6),
+            new THREE.MeshStandardMaterial({ color: "#94a3b8", roughness: 0.3, metalness: 0.65 })
+        );
+        cabin.position.y = 1.1;
+        const crown = new THREE.Mesh(new THREE.BoxGeometry(1.68, 0.24, 1.68), statusMat);
+        crown.position.y = 2.3;
+        g.add(cabin, crown);
+    } else {
+        const plinth = new THREE.Mesh(
+            new THREE.CylinderGeometry(0.65, 0.78, 0.35, 10),
+            new THREE.MeshStandardMaterial({ color: "#334155", roughness: 0.6, metalness: 0.3 })
+        );
+        plinth.position.y = 0.18;
+        const core = new THREE.Mesh(new THREE.BoxGeometry(0.82, 0.85, 0.82), statusMat);
+        core.position.y = 0.78;
+        core.castShadow = true;
+        g.add(plinth, core);
+    }
+
+    return { group: g, status: st, armMesh, statusMat };
+}
+
+function buildVehicleMesh3D(vehicleType: string, isNightOrDusk: boolean): RenderedVehicle3DItem {
+    const g = new THREE.Group();
+    const vt = vehicleType.toLowerCase();
+    const bodyColor = vt.includes("patrol") || vt.includes("security")
+        ? "#1d4ed8"
+        : vt.includes("truck") || vt.includes("maint")
+        ? "#f59e0b"
+        : vt.includes("shuttle")
+        ? "#0f766e"
+        : "#0284c7";
+
+    const chassis = new THREE.Mesh(
+        new THREE.BoxGeometry(1.45, 0.68, 2.65),
+        new THREE.MeshStandardMaterial({ color: bodyColor, roughness: 0.35, metalness: 0.4 })
+    );
+    chassis.position.y = 0.52;
+    chassis.castShadow = true;
+
+    const cabin = new THREE.Mesh(
+        new THREE.BoxGeometry(1.25, 0.56, 1.35),
+        new THREE.MeshStandardMaterial({ color: "#e2e8f0", roughness: 0.2, metalness: 0.3 })
+    );
+    cabin.position.set(0, 1.08, -0.15);
+    cabin.castShadow = true;
+
+    const wheelGeo = new THREE.CylinderGeometry(0.28, 0.28, 0.22, 10);
+    wheelGeo.rotateZ(Math.PI / 2);
+    const wheelMat = new THREE.MeshStandardMaterial({ color: "#0f172a", roughness: 0.85 });
+    for (const [wx, wz] of [
+        [-0.72, 0.82],
+        [0.72, 0.82],
+        [-0.72, -0.82],
+        [0.72, -0.82],
+    ]) {
+        const wh = new THREE.Mesh(wheelGeo, wheelMat);
+        wh.position.set(wx, 0.28, wz);
+        g.add(wh);
+    }
+
+    const headlightMat = new THREE.MeshStandardMaterial({
+        color: "#fef08a",
+        emissive: "#fef08a",
+        emissiveIntensity: isNightOrDusk ? 1.8 : 0.2,
+    });
+    const hlL = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.16, 0.08), headlightMat);
+    hlL.position.set(-0.45, 0.55, 1.34);
+    const hlR = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.16, 0.08), headlightMat);
+    hlR.position.set(0.45, 0.55, 1.34);
+
+    g.add(chassis, cabin, hlL, hlR);
+    return { group: g, x: 0, z: 0, targetX: 0, targetZ: 0, headlightMat };
+}
+
+export class ThreePhysicalAssetsLayerController {
+    readonly root = new THREE.Group();
+    private assetMap = new Map<string, RenderedAsset3DItem>();
+    private vehicleMap = new Map<string, RenderedVehicle3DItem>();
+
+    constructor() {
+        this.root.name = "ThreePhysicalAssetsLayer";
+    }
+
+    update(params: {
+        dt: number;
+        aspectRatio: number;
+        isNightOrDusk: boolean;
+        livePhysicalAssets?: PhysicalAssetsLiveSnapshot | null;
+        staticAssets?: UrbanSimPlacedAsset[];
+        staticVehicles?: UrbanSimVehicle[];
+    }): void {
+        const { dt, aspectRatio, isNightOrDusk, livePhysicalAssets, staticAssets, staticVehicles } = params;
+
+        const assetRows = livePhysicalAssets?.assets
+            ? Object.values(livePhysicalAssets.assets)
+            : (staticAssets || []).map((a) => ({
+                  asset_code: a.asset_code,
+                  asset_key: a.asset_key,
+                  x_pct: a.x_pct,
+                  y_pct: a.y_pct,
+                  status: a.status,
+              }));
+
+        const seenAssets = new Set<string>();
+        for (const a of assetRows) {
+            seenAssets.add(a.asset_code);
+            const wp = toWorldXZ(Number(a.x_pct || 50), Number(a.y_pct || 50), aspectRatio);
+            const st = String(a.status || "AVAILABLE").toUpperCase();
+            let item = this.assetMap.get(a.asset_code);
+            if (!item) {
+                item = buildAssetMesh3D(a.asset_key || a.asset_code, st);
+                item.group.position.set(wp.x, 0.22, wp.z);
+                this.root.add(item.group);
+                this.assetMap.set(a.asset_code, item);
+            } else {
+                item.group.position.set(wp.x, 0.22, wp.z);
+                if (item.status !== st) {
+                    item.status = st;
+                    const col = ASSET_STATUS_COLOR[st] || "#38bdf8";
+                    item.statusMat.color.set(col);
+                    item.statusMat.emissive.set(st === "BROKEN" || st === "UNDER_REPAIR" ? col : "#000000");
+                    item.statusMat.emissiveIntensity = st === "BROKEN" ? 1.5 : st === "UNDER_REPAIR" ? 0.9 : 0.15;
+                    if (item.armMesh) {
+                        item.armMesh.position.y = st === "BROKEN" ? 0.85 : 1.25;
+                        item.armMesh.rotation.z = st === "BROKEN" ? -0.42 : st === "IN_USE" ? 0.8 : 0.05;
+                    }
+                }
+            }
+        }
+        for (const [code, item] of this.assetMap.entries()) {
+            if (!seenAssets.has(code)) {
+                this.root.remove(item.group);
+                disposeThreeObject(item.group);
+                this.assetMap.delete(code);
+            }
+        }
+
+        const vehRows = livePhysicalAssets?.vehicles
+            ? Object.values(livePhysicalAssets.vehicles)
+            : (staticVehicles || []).map((v) => ({
+                  vehicle_code: v.vehicle_code,
+                  vehicle_type: v.vehicle_type,
+                  x_pct: v.x_pct,
+                  y_pct: v.y_pct,
+              }));
+
+        const seenVehs = new Set<string>();
+        for (const v of vehRows) {
+            seenVehs.add(v.vehicle_code);
+            const wp = toWorldXZ(Number(v.x_pct || 50), Number(v.y_pct || 50), aspectRatio);
+            let item = this.vehicleMap.get(v.vehicle_code);
+            if (!item) {
+                item = buildVehicleMesh3D(v.vehicle_type || "service_ev", isNightOrDusk);
+                item.x = wp.x;
+                item.z = wp.z;
+                item.targetX = wp.x;
+                item.targetZ = wp.z;
+                item.group.position.set(wp.x, 0.22, wp.z);
+                this.root.add(item.group);
+                this.vehicleMap.set(v.vehicle_code, item);
+            } else {
+                item.targetX = wp.x;
+                item.targetZ = wp.z;
+                const dx = item.targetX - item.x;
+                const dz = item.targetZ - item.z;
+                if (Math.hypot(dx, dz) > 0.04) {
+                    const step = Math.min(1, dt * 6.0);
+                    item.x += dx * step;
+                    item.z += dz * step;
+                    item.group.rotation.y = Math.atan2(dx, dz);
+                }
+                item.group.position.set(item.x, 0.22, item.z);
+                item.headlightMat.emissiveIntensity = isNightOrDusk ? 1.8 : 0.2;
+            }
+        }
+        for (const [code, item] of this.vehicleMap.entries()) {
+            if (!seenVehs.has(code)) {
+                this.root.remove(item.group);
+                disposeThreeObject(item.group);
+                this.vehicleMap.delete(code);
+            }
+        }
+    }
+
+    dispose(): void {
+        for (const item of this.assetMap.values()) {
+            this.root.remove(item.group);
+            disposeThreeObject(item.group);
+        }
+        this.assetMap.clear();
+        for (const item of this.vehicleMap.values()) {
+            this.root.remove(item.group);
+            disposeThreeObject(item.group);
+        }
+        this.vehicleMap.clear();
+    }
+}
+

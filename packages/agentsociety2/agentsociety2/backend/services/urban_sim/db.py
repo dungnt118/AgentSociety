@@ -154,6 +154,10 @@ class UrbanSimAtlasConfig(SQLModel, table=True):
     attach_screenshot_on_ask: bool = False
     quota_per_min: int = 25
     max_asks_per_tick: int = 2
+    max_concurrency: int = 3
+    timeout_seconds: float = 150.0
+    qa_protocol_mode: str = "auto"  # "auto" | "sync" | "async_sse"
+    bypass_cache: bool = False
     guardrail_mode: str = "SAFE_WRITE"  # "SAFE_WRITE" | "READ_ONLY" | "FULL_RBAC"
     record_prefix: str = "[SIM-BQL]"
     blocked_keywords_json: str = (
@@ -202,6 +206,8 @@ class UrbanSimConnector(SQLModel, table=True):
     quota_per_min: int = 25
     max_calls_per_sim_hour: int = 12
     max_response_bytes: int = 2_097_152
+    qa_protocol_mode: str = "auto"  # "auto" | "sync" | "async_sse"
+    bypass_cache: bool = False
     enabled: bool = True
     created_at: str = Field(default_factory=_utcnow_iso)
     updated_at: str = Field(default_factory=_utcnow_iso)
@@ -717,11 +723,53 @@ def _ensure_urban_sim_migrations(engine) -> None:
             )
             changed = True
 
+        atlas_cols = {
+            row[1]
+            for row in session.exec(text("PRAGMA table_info(urban_sim_atlas_configs)")).all()
+        }
+        if atlas_cols:
+            atlas_migrations = [
+                (
+                    "max_concurrency",
+                    "ALTER TABLE urban_sim_atlas_configs ADD COLUMN max_concurrency INTEGER NOT NULL DEFAULT 3",
+                ),
+                (
+                    "timeout_seconds",
+                    "ALTER TABLE urban_sim_atlas_configs ADD COLUMN timeout_seconds REAL NOT NULL DEFAULT 150.0",
+                ),
+                (
+                    "qa_protocol_mode",
+                    "ALTER TABLE urban_sim_atlas_configs ADD COLUMN qa_protocol_mode TEXT NOT NULL DEFAULT 'auto'",
+                ),
+                (
+                    "bypass_cache",
+                    "ALTER TABLE urban_sim_atlas_configs ADD COLUMN bypass_cache INTEGER NOT NULL DEFAULT 0",
+                ),
+            ]
+            for col_name, ddl in atlas_migrations:
+                if col_name not in atlas_cols:
+                    session.exec(text(ddl))
+                    changed = True
+
         conn_cols = {
             row[1]
             for row in session.exec(text("PRAGMA table_info(urban_sim_connectors)")).all()
         }
         if conn_cols:
+            conn_migrations = [
+                (
+                    "qa_protocol_mode",
+                    "ALTER TABLE urban_sim_connectors ADD COLUMN qa_protocol_mode TEXT NOT NULL DEFAULT 'auto'",
+                ),
+                (
+                    "bypass_cache",
+                    "ALTER TABLE urban_sim_connectors ADD COLUMN bypass_cache INTEGER NOT NULL DEFAULT 0",
+                ),
+            ]
+            for col_name, ddl in conn_migrations:
+                if col_name not in conn_cols:
+                    session.exec(text(ddl))
+                    changed = True
             session.exec(
                 text(
                     "CREATE UNIQUE INDEX IF NOT EXISTS uq_urban_sim_connectors_project_key "

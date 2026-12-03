@@ -23,6 +23,8 @@ import {
     updateBillboardTowardCamera,
 } from "./threeDioramaBuilder";
 import { compileUrbanWorldScene, type ZoneSceneInput } from "./urbanWorldScene";
+import { ThreeEventVfxController } from "./threeEventVfx";
+import { createThreePbrPipeline } from "./threePbrPipeline";
 
 export interface ThreeVideoExportSessionOptions {
     data: RunPlaybackPayload;
@@ -121,6 +123,9 @@ export async function createThreeVideoExportSession(
 
     const scene = new THREE.Scene();
     const camera = new THREE.PerspectiveCamera(40, w / h, 0.5, 650);
+    const pbrPipeline = createThreePbrPipeline(renderer, scene, camera, w, h, "HIGH");
+    const eventVfxCtrl = new ThreeEventVfxController();
+    scene.add(eventVfxCtrl.root);
 
     const compiledScene = compileUrbanWorldScene(
         (data.zones || []).map((z): ZoneSceneInput => ({ ...z })),
@@ -471,7 +476,14 @@ export async function createThreeVideoExportSession(
             scaleHint: Math.max(1, h / 600),
         });
 
-        renderer.render(scene, camera);
+        eventVfxCtrl.update({
+            dt: 1 / 30,
+            timeSec: elapsedSec,
+            compiledScene,
+            worldEvents: frame.worldEvents,
+        });
+
+        pbrPipeline.renderFrame(1 / 30);
 
         // Composite WebGL frame + 2D HUD Labels
         hudCtx.clearRect(0, 0, w, h);
@@ -607,6 +619,8 @@ export async function createThreeVideoExportSession(
 
     const dispose = () => {
         commArcController.dispose();
+        eventVfxCtrl.dispose();
+        pbrPipeline.dispose();
         disposeThreeObject(scene);
         renderer.dispose();
         stampCache.dispose();

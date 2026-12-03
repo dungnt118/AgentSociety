@@ -467,6 +467,78 @@ export default function RunMonitorPage() {
         }
     }, [projectId, runId]);
 
+    // Phase 4 (WI-10): Live 10Hz State Stream WebSocket for instant 2.5D/3D VFX & Asset updates
+    const [wsStreamConnected, setWsStreamConnected] = useState(false);
+    useEffect(() => {
+        if (!projectId || !runId || typeof WebSocket === "undefined") return;
+        let closed = false;
+        let ws: WebSocket | null = null;
+        try {
+            const url = urbanSimApi.buildRunStateStreamWsUrl(projectId, runId, { hz: 10 });
+            ws = new WebSocket(url);
+            ws.onopen = () => {
+                if (!closed) setWsStreamConnected(true);
+            };
+            ws.onmessage = (evt) => {
+                if (closed) return;
+                try {
+                    const frame = JSON.parse(String(evt.data || "{}"));
+                    if (frame.type === "delta" || frame.type === "snapshot") {
+                        setRunState((prev) => {
+                            if (!prev) return prev;
+                            const nextWe = frame.world_events
+                                ? { ...(prev.world_events || {}), ...frame.world_events }
+                                : prev.world_events;
+                            const nextPa =
+                                frame.assets || frame.vehicles
+                                    ? {
+                                          ...(prev.physical_assets || {
+                                              step_idx: prev.run.step_count,
+                                              assets: {},
+                                              vehicles: {},
+                                              agent_inventory: {},
+                                              agent_vehicles: {},
+                                              agent_queue_waits: {},
+                                          }),
+                                          assets: {
+                                              ...(prev.physical_assets?.assets || {}),
+                                              ...(frame.assets || {}),
+                                          },
+                                          vehicles: {
+                                              ...(prev.physical_assets?.vehicles || {}),
+                                              ...(frame.vehicles || {}),
+                                          },
+                                      }
+                                    : prev.physical_assets;
+                            return {
+                                ...prev,
+                                world_events: nextWe,
+                                physical_assets: nextPa,
+                            };
+                        });
+                    }
+                } catch {
+                    // ignore non-JSON frame
+                }
+            };
+            ws.onclose = () => {
+                if (!closed) setWsStreamConnected(false);
+            };
+            ws.onerror = () => {
+                if (!closed) setWsStreamConnected(false);
+            };
+        } catch {
+            // WebSocket unavailable — HTTP polling remains active
+        }
+        return () => {
+            closed = true;
+            setWsStreamConnected(false);
+            if (ws && ws.readyState <= WebSocket.OPEN) {
+                ws.close();
+            }
+        };
+    }, [projectId, runId]);
+
     useEffect(() => {
         let active = true;
         latestSeqRef.current = 0;
@@ -1517,6 +1589,7 @@ export default function RunMonitorPage() {
                                                         recentMovements={recent_movements || []}
                                                         worldEvents={world_events}
                                                         livePhysicalAssets={physical_assets ?? null}
+                                                        wsStreamConnected={wsStreamConnected}
                                                         replayCommArcs={liveCommArcs}
                                                         speechBubbles={liveSpeechBubbles}
                                                         selectedAgentId={liveSelectedAgentId}

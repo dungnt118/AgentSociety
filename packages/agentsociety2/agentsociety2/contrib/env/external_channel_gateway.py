@@ -49,6 +49,10 @@ from agentsociety2.contrib.env._urban_events_sink import (
     effective_caller_agent_id,
     make_vault_accessor,
 )
+from agentsociety2.backend.services.urban_sim.connectors.atlas_protocol import (
+    execute_atlas_qa_ask,
+    parse_retry_after_seconds,
+)
 from agentsociety2.contrib.env.evidence_atlas_support import naturalize_support_question
 from agentsociety2.env import EnvBase, tool
 from agentsociety2.logger import get_logger
@@ -964,22 +968,33 @@ class ExternalChannelGatewayEnv(EnvBase):
         else:
             self._increment_usage(ckey, aid, hour_bucket, is_write=(op.mode == "WRITE"))
             async with self._inflight_sem(spec):
-                await self._acquire_rate_slot(spec)
-                http_res = await execute_connector_http(
-                    method=req_spec["method"],
-                    url=req_spec["url"],
-                    headers=req_spec["headers"],
-                    params=req_spec["params"],
-                    json_body=req_spec["json_body"],
-                    text_body=req_spec["text_body"],
-                    auth_type=spec.auth_type,
-                    auth_header_name=spec.auth_header_name,
-                    auth_secret=secret,
-                    allowed_hosts=spec.allowed_hosts,
-                    timeout_seconds=spec.timeout_seconds,
-                    max_response_bytes=spec.max_response_bytes,
-                    client_factory=self._client_factory,
-                )
+                http_res = None
+                for attempt in range(3):
+                    await self._acquire_rate_slot(spec)
+                    http_res = await execute_connector_http(
+                        method=req_spec["method"],
+                        url=req_spec["url"],
+                        headers=req_spec["headers"],
+                        params=req_spec["params"],
+                        json_body=req_spec["json_body"],
+                        text_body=req_spec["text_body"],
+                        auth_type=spec.auth_type,
+                        auth_header_name=spec.auth_header_name,
+                        auth_secret=secret,
+                        allowed_hosts=spec.allowed_hosts,
+                        timeout_seconds=spec.timeout_seconds,
+                        max_response_bytes=spec.max_response_bytes,
+                        client_factory=self._client_factory,
+                    )
+                    if int(http_res["status_code"]) == 429 and attempt < 2:
+                        self._rate_limit_retries += 1
+                        delay = parse_retry_after_seconds(
+                            http_res.get("headers"), http_res.get("body_json"), default_sec=2.0, max_sec=30.0
+                        )
+                        await asyncio.sleep(min(delay, 0.2) if self._client_factory is not None else delay)
+                        continue
+                    break
+                assert http_res is not None
             status_code = int(http_res["status_code"])
             raw_payload = http_res["body_json"] if http_res["body_json"] is not None else {"text": http_res["body_text"]}
             as_of = sim_iso
@@ -1388,69 +1403,51 @@ class ExternalChannelGatewayEnv(EnvBase):
 
                     resp_data: dict[str, Any] | None = None
                     last_error = ""
-                    drop_attachments_next = False
+                    atlas_transport = "sync"
+                    cache_hit = False
+
+                    def _inc_rl() -> None:
+                        self._rate_limit_retries += 1
+
                     async with self._inflight_sem(spec):
-                        for attempt in range(3):
-                            if drop_attachments_next and "attachments" in payload:
-                                payload.pop("attachments", None)
-                            await self._acquire_rate_slot(spec)
-                            try:
-                                http_res = await execute_connector_http(
-                                    method="POST",
-                                    url=endpoint,
-                                    headers={"Content-Type": "application/json"},
-                                    json_body=payload,
-                                    auth_type=spec.auth_type,
-                                    auth_header_name=spec.auth_header_name,
-                                    auth_secret=secret,
-                                    allowed_hosts=spec.allowed_hosts,
-                                    timeout_seconds=timeout_sec,
-                                    max_response_bytes=spec.max_response_bytes,
-                                    client_factory=self._client_factory,
-                                )
-                            except httpx.TimeoutException:
-                                last_error = f"EvidenceAtlas timeout sau {int(timeout_sec)}s"
-                                drop_attachments_next = True
-                                if attempt < 2:
-                                    await asyncio.sleep(0.2 if self._client_factory else 2.0)
-                                    continue
-                                break
-                            except httpx.RequestError as exc:
-                                last_error = f"Lỗi mạng kết nối EvidenceAtlas: {exc}"
-                                break
-                            except Exception as exc:
-                                last_error = f"Lỗi kết nối EvidenceAtlas: {exc}"
-                                break
+                        ask_res = await execute_atlas_qa_ask(
+                            base_url=spec.base_url,
+                            endpoint=endpoint,
+                            payload=payload,
+                            auth_type=spec.auth_type,
+                            auth_header_name=spec.auth_header_name,
+                            auth_secret=secret,
+                            allowed_hosts=spec.allowed_hosts,
+                            timeout_seconds=timeout_sec,
+                            max_response_bytes=spec.max_response_bytes,
+                            protocol_mode=spec.qa_protocol_mode,
+                            idempotency_key=f"v3_{spec.connector_key}_{ticket_id}_{aid}_{self._step_counter}",
+                            bypass_cache=spec.bypass_cache,
+                            acquire_rate_slot=lambda: self._acquire_rate_slot(spec),
+                            on_rate_limit_retry=_inc_rl,
+                            client_factory=self._client_factory,
+                            use_ssrf_http=True,
+                            max_sync_attempts=3,
+                        )
 
-                            sc = int(http_res["status_code"])
-                            if sc == 429 or sc >= 500:
-                                self._rate_limit_retries += 1
-                                if sc in (502, 504):
-                                    drop_attachments_next = True
-                                retry_after = (http_res.get("headers") or {}).get("Retry-After")
-                                delay = float(retry_after) if (retry_after and str(retry_after).isdigit()) else 1.5
-                                if self._client_factory is not None:
-                                    delay = min(delay, 0.2)
-                                last_error = f"HTTP {sc}: {str(http_res.get('body_text') or '')[:250]}"
-                                if attempt < 2:
-                                    await asyncio.sleep(min(delay, 10.0))
-                                    continue
-                                break
-
-                            if sc >= 400:
-                                err_out = redact_secrets(
-                                    {
-                                        "ok": False,
-                                        "error": f"ATLAS_HTTP_{sc}: {str(http_res.get('body_text') or '')[:300]}",
-                                    },
-                                    all_secrets,
-                                )
-                                if ticket_meta.get("dispatched_async"):
-                                    self._unread_replies[aid].append({"ticket_id": ticket_id, **err_out})
-                                return err_out
-
-                            resp_data = http_res["body_json"] if isinstance(http_res["body_json"], dict) else {}
-                            break
+                    if ask_res.get("ok"):
+                        resp_data = ask_res.get("data") if isinstance(ask_res.get("data"), dict) else {}
+                        atlas_transport = str(ask_res.get("transport") or "sync")
+                        cache_hit = bool(ask_res.get("cache_hit"))
+                    else:
+                        last_error = str(ask_res.get("error") or "EvidenceAtlas QA request thất bại.")
+                        sc = int(ask_res.get("status_code") or 0)
+                        if 400 <= sc < 500 and sc != 429:
+                            err_out = redact_secrets(
+                                {
+                                    "ok": False,
+                                    "error": last_error,
+                                },
+                                all_secrets,
+                            )
+                            if ticket_meta.get("dispatched_async"):
+                                self._unread_replies[aid].append({"ticket_id": ticket_id, **err_out})
+                            return err_out
 
                     if resp_data is None:
                         err_details = redact_secrets(
@@ -1513,6 +1510,8 @@ class ExternalChannelGatewayEnv(EnvBase):
                             "answer": answer_md,
                             "evaluation_target": eval_target,
                             "mcp_used": bool(resp_data.get("mcp_used")),
+                            "atlas_transport": atlas_transport,
+                            "cache_hit": cache_hit,
                             "asked_sim_time": ticket_meta.get("created_sim_time"),
                             "asked_step": ticket_meta.get("asked_step"),
                             "dispatched_async": bool(ticket_meta.get("dispatched_async")),

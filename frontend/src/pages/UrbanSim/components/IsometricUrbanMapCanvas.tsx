@@ -14,8 +14,11 @@ import { Button, Grid, Space, Tag, Tooltip } from "antd";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
     AgentStatusRow,
+    PhysicalAssetsLiveSnapshot,
     RunScientificTruthSummary,
     UrbanSimCheckpoint,
+    UrbanSimPlacedAsset,
+    UrbanSimVehicle,
     WorldEventsState,
 } from "../../../services/urbanSimApi";
 import {
@@ -82,6 +85,10 @@ export interface IsometricUrbanMapCanvasProps {
     onAssignZonePersonas?: (zoneId: string) => void;
     hideTruthBadge?: boolean;
     minHeight?: number;
+    placedAssets?: UrbanSimPlacedAsset[];
+    vehicles?: UrbanSimVehicle[];
+    livePhysicalAssets?: PhysicalAssetsLiveSnapshot | null;
+    wsStreamConnected?: boolean;
 }
 
 export const IsometricUrbanMapCanvas: React.FC<IsometricUrbanMapCanvasProps> = ({
@@ -121,6 +128,10 @@ export const IsometricUrbanMapCanvas: React.FC<IsometricUrbanMapCanvasProps> = (
     onAssignZonePersonas,
     hideTruthBadge = false,
     minHeight,
+    placedAssets,
+    vehicles,
+    livePhysicalAssets = null,
+    wsStreamConnected = false,
 }) => {
     const screens = Grid.useBreakpoint();
     const isMobile = screens.md === false;
@@ -243,6 +254,9 @@ export const IsometricUrbanMapCanvas: React.FC<IsometricUrbanMapCanvasProps> = (
         scientificTruth,
         playing,
         liveEvalRef,
+        placedAssets,
+        vehicles,
+        livePhysicalAssets,
     });
 
     useEffect(() => {
@@ -277,6 +291,9 @@ export const IsometricUrbanMapCanvas: React.FC<IsometricUrbanMapCanvasProps> = (
             scientificTruth,
             playing,
             liveEvalRef,
+            placedAssets,
+            vehicles,
+            livePhysicalAssets,
         };
     });
 
@@ -353,6 +370,9 @@ export const IsometricUrbanMapCanvas: React.FC<IsometricUrbanMapCanvasProps> = (
             activeRotation,
             cameraZoom,
             cameraPan,
+            placedAssets,
+            vehicles,
+            livePhysicalAssets,
         }),
         [
             boxSize,
@@ -384,6 +404,9 @@ export const IsometricUrbanMapCanvas: React.FC<IsometricUrbanMapCanvasProps> = (
             activeRotation,
             cameraZoom,
             cameraPan,
+            placedAssets,
+            vehicles,
+            livePhysicalAssets,
         ]
     );
 
@@ -391,6 +414,7 @@ export const IsometricUrbanMapCanvas: React.FC<IsometricUrbanMapCanvasProps> = (
         const canvas = canvasRef.current;
         if (!canvas) return;
         let rafId = 0;
+        let timerId = 0;
         let cancelled = false;
 
         const renderOne = () => {
@@ -444,6 +468,9 @@ export const IsometricUrbanMapCanvas: React.FC<IsometricUrbanMapCanvasProps> = (
                 cameraZoom: cur.cameraZoom,
                 cameraPanX: cur.cameraPan.x,
                 cameraPanY: cur.cameraPan.y,
+                placedAssets: cur.placedAssets,
+                vehicles: cur.vehicles,
+                livePhysicalAssets: cur.livePhysicalAssets,
                 wallTimeMs: performance.now(),
             });
             ctx.restore();
@@ -480,8 +507,18 @@ export const IsometricUrbanMapCanvas: React.FC<IsometricUrbanMapCanvasProps> = (
 
             const hasAnimatedArcs =
                 cur.showCommArcs && (evalFrame ? evalFrame.activeCommArcs.length : cur.commArcs.length) > 0;
-            if (cur.playing || !res.settled || hasAnimatedArcs) {
+            const curEvents = evalFrame ? evalFrame.worldEvents : cur.worldEvents;
+            const hasActiveWorldEvents = (curEvents?.active_events?.length || 0) > 0;
+            const hasActiveAssetVfx = cur.livePhysicalAssets?.assets
+                ? Object.values(cur.livePhysicalAssets.assets).some((a) => a.status === "BROKEN" || a.status === "UNDER_REPAIR")
+                : (cur.placedAssets || []).some((a) => a.status === "BROKEN" || a.status === "UNDER_REPAIR");
+            if (cur.playing || !res.settled) {
                 rafId = window.requestAnimationFrame(renderOne);
+            } else if (hasAnimatedArcs || hasActiveWorldEvents || hasActiveAssetVfx) {
+                // Smooth 15 FPS idle pulse for active VFX/arcs without saturating CPU when paused
+                timerId = window.setTimeout(() => {
+                    if (!cancelled) rafId = window.requestAnimationFrame(renderOne);
+                }, 66);
             }
         };
 
@@ -489,6 +526,7 @@ export const IsometricUrbanMapCanvas: React.FC<IsometricUrbanMapCanvasProps> = (
         return () => {
             cancelled = true;
             window.cancelAnimationFrame(rafId);
+            window.clearTimeout(timerId);
         };
     }, [boxSize, drawVersion]);
 
@@ -727,6 +765,11 @@ export const IsometricUrbanMapCanvas: React.FC<IsometricUrbanMapCanvasProps> = (
                     zIndex: 18,
                 }}
             >
+                {wsStreamConnected && (
+                    <Tag color="green" data-testid="iso-ws-live-badge" style={{ margin: 0, fontSize: 10, fontWeight: 700, borderRadius: 999 }}>
+                        WS Live
+                    </Tag>
+                )}
                 <Tag
                     color={activeRotation === 0 ? "default" : "geekblue"}
                     data-testid="iso-rotation-badge"

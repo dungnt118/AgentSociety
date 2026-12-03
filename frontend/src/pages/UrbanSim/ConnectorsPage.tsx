@@ -69,6 +69,8 @@ interface ConnectorFormValues {
     quota_per_min: number;
     max_calls_per_sim_hour: number;
     max_response_bytes: number;
+    qa_protocol_mode?: "auto" | "sync" | "async_sse";
+    bypass_cache?: boolean;
     enabled: boolean;
     operations_json: string;
     access_selector_json: string;
@@ -235,6 +237,8 @@ export default function ConnectorsPage() {
             quota_per_min: p?.quota_per_min ?? 25,
             max_calls_per_sim_hour: p?.max_calls_per_sim_hour ?? 12,
             max_response_bytes: p?.max_response_bytes ?? 2_097_152,
+            qa_protocol_mode: p?.qa_protocol_mode ?? "auto",
+            bypass_cache: Boolean(p?.bypass_cache),
             enabled: true,
             operations_json: JSON.stringify(p?.operations || [], null, 2),
             access_selector_json: JSON.stringify(p?.access_selector || {}, null, 2),
@@ -265,6 +269,8 @@ export default function ConnectorsPage() {
             quota_per_min: conn.quota_per_min,
             max_calls_per_sim_hour: conn.max_calls_per_sim_hour,
             max_response_bytes: conn.max_response_bytes,
+            qa_protocol_mode: conn.qa_protocol_mode ?? "auto",
+            bypass_cache: Boolean(conn.bypass_cache),
             enabled: conn.enabled,
             operations_json: JSON.stringify(conn.operations || [], null, 2),
             access_selector_json: JSON.stringify(conn.access_selector || {}, null, 2),
@@ -321,6 +327,8 @@ export default function ConnectorsPage() {
             quota_per_min: values.quota_per_min,
             max_calls_per_sim_hour: values.max_calls_per_sim_hour,
             max_response_bytes: values.max_response_bytes,
+            qa_protocol_mode: values.qa_protocol_mode ?? "auto",
+            bypass_cache: Boolean(values.bypass_cache),
             enabled: values.enabled,
             operations,
             access_selector: accessSelector,
@@ -832,12 +840,17 @@ export default function ConnectorsPage() {
                     <Row gutter={12}>
                         <Col xs={12} sm={6}>
                             <Form.Item name="timeout_seconds" label="Timeout (s)">
-                                <InputNumber min={1} max={180} style={{ width: "100%" }} />
+                                <InputNumber min={1} max={240} style={{ width: "100%" }} />
+                            </Form.Item>
+                        </Col>
+                        <Col xs={12} sm={6}>
+                            <Form.Item name="max_concurrency" label="Luồng song song">
+                                <InputNumber min={1} max={16} style={{ width: "100%" }} />
                             </Form.Item>
                         </Col>
                         <Col xs={12} sm={6}>
                             <Form.Item name="quota_per_min" label="Quota / phút">
-                                <InputNumber min={1} max={120} style={{ width: "100%" }} />
+                                <InputNumber min={1} max={5000} style={{ width: "100%" }} />
                             </Form.Item>
                         </Col>
                         <Col xs={12} sm={6}>
@@ -851,6 +864,31 @@ export default function ConnectorsPage() {
                             </Form.Item>
                         </Col>
                     </Row>
+
+                    <Form.Item noStyle shouldUpdate={(prev, cur) => prev.connector_type !== cur.connector_type}>
+                        {({ getFieldValue }) =>
+                            getFieldValue("connector_type") === "ATLAS_PRESET" ? (
+                                <Row gutter={12}>
+                                    <Col xs={24} sm={16}>
+                                        <Form.Item name="qa_protocol_mode" label="Chế độ giao thức QA API (Atlas)">
+                                            <Select
+                                                options={[
+                                                    { value: "auto", label: "auto — Sync trước, tự chuyển Async SSE khi 429 quá tải" },
+                                                    { value: "async_sse", label: "async_sse — Ưu tiên Async 202 + SSE (/events)" },
+                                                    { value: "sync", label: "sync — Chỉ gọi Sync (/qa-bot/ask)" },
+                                                ]}
+                                            />
+                                        </Form.Item>
+                                    </Col>
+                                    <Col xs={24} sm={8}>
+                                        <Form.Item name="bypass_cache" label="Bỏ qua Cache 15p" valuePropName="checked">
+                                            <Switch />
+                                        </Form.Item>
+                                    </Col>
+                                </Row>
+                            ) : null
+                        }
+                    </Form.Item>
 
                     <Form.Item name="allowed_hosts_text" label="allowed_hosts (mỗi dòng 1 host)">
                         <TextArea rows={2} placeholder="ragflow.example.com" />

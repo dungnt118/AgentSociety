@@ -97,6 +97,8 @@ class ConnectorRuntimeSpec(BaseModel):
     quota_per_min: int = 25
     max_calls_per_sim_hour: int = 12
     max_response_bytes: int = 2_097_152
+    qa_protocol_mode: Literal["auto", "sync", "async_sse"] = "auto"
+    bypass_cache: bool = False
     enabled: bool = True
     actor_persona: str = "END_USER"
     source_mode: str = "FEDERATED_AUTO"
@@ -176,11 +178,13 @@ CONNECTOR_PRESETS: dict[str, dict[str, Any]] = {
         "auth_header_name": "X-API-KEY",
         "trust_level": "TRUSTED_GUIDANCE",
         "cache_mode": "live",
-        "timeout_seconds": 95.0,
+        "timeout_seconds": 150.0,
         "max_concurrency": 3,
         "quota_per_min": 25,
         "max_calls_per_sim_hour": 10,
         "max_response_bytes": 2_097_152,
+        "qa_protocol_mode": "auto",
+        "bypass_cache": False,
         "access_selector": {
             "group_types": [],
             "role_codes": [],
@@ -527,6 +531,11 @@ def build_atlas_connector_dict_from_legacy(atlas_cfg: Any) -> dict[str, Any]:
     base["enabled"] = bool(getattr(atlas_cfg, "enabled", True))
     base["quota_per_min"] = int(getattr(atlas_cfg, "quota_per_min", 25) or 25)
     base["max_calls_per_sim_hour"] = max(2, int(getattr(atlas_cfg, "max_asks_per_tick", 2) or 2) * 4)
+    base["max_concurrency"] = max(1, min(16, int(getattr(atlas_cfg, "max_concurrency", 3) or 3)))
+    base["timeout_seconds"] = max(10.0, min(240.0, float(getattr(atlas_cfg, "timeout_seconds", 150.0) or 150.0)))
+    raw_mode = str(getattr(atlas_cfg, "qa_protocol_mode", None) or "auto").strip().lower()
+    base["qa_protocol_mode"] = raw_mode if raw_mode in {"auto", "sync", "async_sse"} else "auto"
+    base["bypass_cache"] = bool(getattr(atlas_cfg, "bypass_cache", False))
     actor_persona = str(getattr(atlas_cfg, "actor_persona", None) or "END_USER").upper()
     source_mode = str(getattr(atlas_cfg, "source_mode", None) or "FEDERATED_AUTO").upper()
     attach_default = bool(getattr(atlas_cfg, "attach_screenshot_on_ask", False))

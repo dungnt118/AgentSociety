@@ -16,6 +16,11 @@ from urllib.parse import urlparse
 import httpx
 from pydantic import Field
 
+from agentsociety2.backend.services.urban_sim.connectors.atlas_protocol import (
+    execute_atlas_qa_ask,
+    normalize_qa_protocol_mode,
+    parse_retry_after_seconds,
+)
 from agentsociety2.backend.services.urban_sim.crypto import validate_external_url
 from agentsociety2.contrib.env._urban_events_sink import (
     append_urban_event,
@@ -168,8 +173,13 @@ class EvidenceAtlasSupportEnv(EnvBase):
         attach_screenshot_on_ask: bool = False,
         quota_per_min: int = 25,
         max_asks_per_tick: int = 2,
+        max_concurrency: int = 3,
+        timeout_seconds: float = 150.0,
+        qa_protocol_mode: str = "auto",
+        bypass_cache: bool = False,
         async_dispatch_after_sec: float = 6.0,
         personas_meta: dict[str, dict[str, str]] | None = None,
+        client_factory: Any = None,
     ):
         super().__init__()
         self._allowed_ids: set[int] = {int(x) for x in (allowed_agent_ids or [])}
@@ -179,16 +189,21 @@ class EvidenceAtlasSupportEnv(EnvBase):
         self._actor_persona = str(actor_persona or "END_USER").upper()
         self._source_mode = str(source_mode or "FEDERATED_AUTO").upper()
         self._attach_screenshot_on_ask = bool(attach_screenshot_on_ask)
-        self._quota_per_min = max(1, min(int(quota_per_min or 25), 30))
+        self._quota_per_min = max(1, min(int(quota_per_min or 25), 5000))
         self._max_asks_per_tick = max(1, int(max_asks_per_tick or 2))
+        self._max_concurrency = max(1, min(int(max_concurrency or 3), 16))
+        self._timeout_seconds = max(10.0, min(float(timeout_seconds or 150.0), 240.0))
+        self._qa_protocol_mode = normalize_qa_protocol_mode(qa_protocol_mode)
+        self._bypass_cache = bool(bypass_cache)
         self._async_dispatch_after_sec = max(0.05, float(async_dispatch_after_sec))
         self._personas_meta = {int(k): dict(v) for k, v in (personas_meta or {}).items()}
+        self._client_factory = client_factory
 
         # Private secret accessor closure (FND-QA-03)
         self._vault_accessor = make_vault_accessor(secrets_vault_path)
 
         self._rate_lock = asyncio.Lock()
-        self._inflight_sem = asyncio.Semaphore(3)
+        self._inflight_sem = asyncio.Semaphore(self._max_concurrency)
         self._request_timestamps: deque[float] = deque()
         self._agent_locks: dict[int, asyncio.Lock] = {}
 
@@ -535,58 +550,46 @@ class EvidenceAtlasSupportEnv(EnvBase):
 
                     resp_data: dict[str, Any] | None = None
                     last_error: str = ""
-                    drop_attachments_next = False
+                    atlas_transport: str = "sync"
+                    cache_hit: bool = False
+
+                    def _inc_rl() -> None:
+                        self._rate_limit_retries += 1
+
+                    # Evaluate httpx.AsyncClient at call time so monkeypatches on this module keep working
+                    eff_factory = self._client_factory or (lambda **kw: httpx.AsyncClient(**kw))
                     async with self._inflight_sem:
-                        async with httpx.AsyncClient(timeout=95.0) as client:
-                            for attempt in range(2):
-                                if drop_attachments_next and "attachments" in payload:
-                                    # Fallback text-only chỉ khi Atlas gặp 502/504/timeout xử lý ảnh đính kèm
-                                    payload.pop("attachments", None)
-                                await self._acquire_rate_slot()
-                                try:
-                                    resp = await client.post(endpoint, headers=headers, json=payload)
-                                except httpx.TimeoutException:
-                                    last_error = "EvidenceAtlas timeout sau 95s"
-                                    drop_attachments_next = True
-                                    if attempt < 1:
-                                        await asyncio.sleep(2)
-                                        continue
-                                    break
-                                except httpx.RequestError as exc:
-                                    last_error = f"Lỗi mạng kết nối EvidenceAtlas: {exc}"
-                                    break
+                        ask_res = await execute_atlas_qa_ask(
+                            base_url=base_url,
+                            endpoint=endpoint,
+                            payload=payload,
+                            auth_type="API_KEY_HEADER",
+                            auth_header_name="X-API-KEY",
+                            auth_secret=api_key,
+                            timeout_seconds=self._timeout_seconds,
+                            protocol_mode=self._qa_protocol_mode,
+                            idempotency_key=f"v2_{ticket_id}_{aid}_{self._step_counter}",
+                            bypass_cache=self._bypass_cache,
+                            acquire_rate_slot=self._acquire_rate_slot,
+                            on_rate_limit_retry=_inc_rl,
+                            client_factory=eff_factory,
+                            use_ssrf_http=False,
+                            max_sync_attempts=3,
+                            fast_test_mode=bool(self._client_factory is not None),
+                        )
 
-                                if resp.status_code == 429 or resp.status_code >= 500:
-                                    self._rate_limit_retries += 1
-                                    if resp.status_code in (502, 504):
-                                        drop_attachments_next = True
-                                    retry_after = resp.headers.get("Retry-After")
-                                    delay = float(retry_after) if (retry_after and retry_after.isdigit()) else 3.0
-                                    last_error = f"HTTP {resp.status_code}: {resp.text[:250]}"
-                                    if attempt < 1:
-                                        await asyncio.sleep(min(delay, 10.0))
-                                        continue
-                                    break
-
-                                if resp.status_code in (401, 403):
-                                    err_out = {
-                                        "ok": False,
-                                        "error": f"ATLAS_AUTH_ERROR HTTP {resp.status_code}: {resp.text[:300]}",
-                                    }
-                                    if ticket_meta.get("dispatched_async"):
-                                        self._unread_replies[aid].append({"ticket_id": ticket_id, **err_out})
-                                    return err_out
-                                if resp.status_code >= 400:
-                                    err_out = {
-                                        "ok": False,
-                                        "error": f"ATLAS_HTTP_{resp.status_code}: {resp.text[:300]}",
-                                    }
-                                    if ticket_meta.get("dispatched_async"):
-                                        self._unread_replies[aid].append({"ticket_id": ticket_id, **err_out})
-                                    return err_out
-
-                                resp_data = resp.json()
-                                break
+                    if ask_res.get("ok"):
+                        resp_data = ask_res.get("data") if isinstance(ask_res.get("data"), dict) else {}
+                        atlas_transport = str(ask_res.get("transport") or "sync")
+                        cache_hit = bool(ask_res.get("cache_hit"))
+                    else:
+                        last_error = str(ask_res.get("error") or "EvidenceAtlas QA request thất bại.")
+                        sc = int(ask_res.get("status_code") or 0)
+                        if sc in (401, 403) or (400 <= sc < 500 and sc != 429):
+                            err_out = {"ok": False, "error": last_error}
+                            if ticket_meta.get("dispatched_async"):
+                                self._unread_replies[aid].append({"ticket_id": ticket_id, **err_out})
+                            return err_out
 
                     if resp_data is None:
                         append_urban_event(
@@ -645,6 +648,8 @@ class EvidenceAtlasSupportEnv(EnvBase):
                         "answer": answer_md,
                         "evaluation_target": eval_target,
                         "mcp_used": bool(resp_data.get("mcp_used")),
+                        "atlas_transport": atlas_transport,
+                        "cache_hit": cache_hit,
                         "asked_sim_time": ticket_meta.get("created_sim_time"),
                         "asked_step": ticket_meta.get("asked_step"),
                         "dispatched_async": bool(ticket_meta.get("dispatched_async")),
@@ -760,13 +765,23 @@ class EvidenceAtlasSupportEnv(EnvBase):
             "reason": reason.strip(),
             **({"category": category} if v_norm == "DISLIKE" else {}),
         }
-        async with httpx.AsyncClient(timeout=20.0) as client:
-            await self._acquire_rate_slot()
-            resp = await client.post(
-                f"{base_url}/api/v1/project/agent-messages/feedback",
-                headers={"X-API-KEY": api_key, "Content-Type": "application/json"},
-                json=payload,
-            )
+        eff_factory = self._client_factory or (lambda **kw: httpx.AsyncClient(**kw))
+        resp = None
+        async with eff_factory(timeout=20.0) as client:
+            for attempt in range(3):
+                await self._acquire_rate_slot()
+                resp = await client.post(
+                    f"{base_url}/api/v1/project/agent-messages/feedback",
+                    headers={"X-API-KEY": api_key, "Content-Type": "application/json"},
+                    json=payload,
+                )
+                if resp.status_code == 429 and attempt < 2:
+                    self._rate_limit_retries += 1
+                    delay = parse_retry_after_seconds(dict(resp.headers), default_sec=2.0, max_sec=30.0)
+                    await asyncio.sleep(min(delay, 0.2) if self._client_factory is not None else delay)
+                    continue
+                break
+        assert resp is not None
         ok_resp = resp.status_code < 400
         name, role = self._agent_meta(aid)
         append_urban_event(

@@ -35,16 +35,28 @@ import {
     buildBillboardStampGroup,
     buildCheckpointsLayer3D,
     buildDioramaTerrainGroup,
-    buildMiniHumanoid3D,
     buildParametricBuildingGroup,
     disposeThreeObject,
-    type Humanoid3DRig,
     loadGlbBuildingGroup,
     normalizeClient3DSpec,
     setBuildingGroupCutaway,
+    ThreePhysicalAssetsLayerController,
     toWorldXZ,
     updateBillboardTowardCamera,
 } from "../utils/threeDioramaBuilder";
+import { ThreeEventVfxController } from "../utils/threeEventVfx";
+import {
+    type ArticulatedHumanoidRig,
+    buildArticulatedHumanoidRig,
+    resolveHumanoidAnimState,
+    updateHumanoidRigPose,
+} from "../utils/threeHumanoidRig";
+import {
+    createThreePbrPipeline,
+    type ThreePbrPipelineController,
+    type ThreePerfTelemetry,
+    type ThreeQualityTier,
+} from "../utils/threePbrPipeline";
 import { compileUrbanWorldScene, type ZoneSceneInput } from "../utils/urbanWorldScene";
 import type { IsometricUrbanMapCanvasProps } from "./IsometricUrbanMapCanvas";
 
@@ -68,7 +80,7 @@ interface AgentMotion3DState {
     targetX: number;
     targetZ: number;
     phase: number;
-    rig: Humanoid3DRig;
+    rig: ArticulatedHumanoidRig;
     agent: AgentStatusRow;
 }
 
@@ -132,6 +144,10 @@ export const ThreeUrbanDioramaCanvas: React.FC<ThreeUrbanDioramaCanvasProps> = (
     onAssignZonePersonas,
     hideTruthBadge = false,
     minHeight = 460,
+    placedAssets,
+    vehicles,
+    livePhysicalAssets = null,
+    wsStreamConnected = false,
     onFallbackTo25D,
     cameraPoseRef,
 }) => {
@@ -139,11 +155,28 @@ export const ThreeUrbanDioramaCanvas: React.FC<ThreeUrbanDioramaCanvasProps> = (
     const isMobile = !screens.md;
     const containerRef = useRef<HTMLDivElement | null>(null);
     const hudCanvasRef = useRef<HTMLCanvasElement | null>(null);
+    const pbrPipelineRef = useRef<ThreePbrPipelineController | null>(null);
 
     const [webglOk] = useState<boolean>(() => detectWebGLSupported());
     const [webglLost, setWebglLost] = useState<boolean>(false);
     const [tiltMode, setTiltMode] = useState<"perspective" | "birdseye">("perspective");
     const [activeAngleDeg, setActiveAngleDeg] = useState<IsoRotationAngle>(0);
+    const [perfHud, setPerfHud] = useState<ThreePerfTelemetry & { vfxCount: number }>({
+        fps: 60,
+        qualityTier: "HIGH",
+        drawCalls: 0,
+        triangles: 0,
+        autoDowngraded: false,
+        bloomEnabled: true,
+        vfxCount: 0,
+    });
+
+    const handleCycleQuality = useCallback(() => {
+        const order: ThreeQualityTier[] = ["HIGH", "MEDIUM", "LOW"];
+        const next = order[(order.indexOf(perfHud.qualityTier) + 1) % order.length];
+        pbrPipelineRef.current?.setQualityTier(next, true);
+        setPerfHud((prev) => ({ ...prev, qualityTier: next, autoDowngraded: false }));
+    }, [perfHud.qualityTier]);
 
     const compiledScene = useMemo(() => {
         const inputs: ZoneSceneInput[] = (zones || []).map((z) => ({ ...z }));
@@ -197,6 +230,9 @@ export const ThreeUrbanDioramaCanvas: React.FC<ThreeUrbanDioramaCanvasProps> = (
         lightingBucket,
         closedCheckpointKeys,
         closedCheckpointSig,
+        placedAssets,
+        vehicles,
+        livePhysicalAssets,
     });
 
     useEffect(() => {
@@ -222,6 +258,9 @@ export const ThreeUrbanDioramaCanvas: React.FC<ThreeUrbanDioramaCanvasProps> = (
             lightingBucket,
             closedCheckpointKeys,
             closedCheckpointSig,
+            placedAssets,
+            vehicles,
+            livePhysicalAssets,
         };
     });
 
@@ -366,6 +405,10 @@ export const ThreeUrbanDioramaCanvas: React.FC<ThreeUrbanDioramaCanvasProps> = (
         renderer.shadowMap.enabled = true;
         renderer.shadowMap.type = THREE.PCFSoftShadowMap;
         renderer.outputColorSpace = THREE.SRGBColorSpace;
+
+        const pbrPipeline = createThreePbrPipeline(renderer, scene, camera, rectW, rectH, "HIGH");
+        pbrPipeline.applyLightingTier(initLighting, 0);
+        pbrPipelineRef.current = pbrPipeline;
 
         const domEl = renderer.domElement;
         domEl.style.display = "block";
@@ -550,12 +593,15 @@ export const ThreeUrbanDioramaCanvas: React.FC<ThreeUrbanDioramaCanvasProps> = (
         highlightGroupRef.current = highlightGroup;
         scene.add(highlightGroup);
 
-        // Agents & Dynamic COMM Arcs Layers
+        // Agents, Physical Assets/Vehicles, Volumetric Event VFX & Dynamic COMM Arcs Layers
         const agentsLayer = new THREE.Group();
         const commLayer = new THREE.Group();
-        scene.add(agentsLayer, commLayer);
+        const assetsLayerCtrl = new ThreePhysicalAssetsLayerController();
+        const eventVfxCtrl = new ThreeEventVfxController();
+        scene.add(agentsLayer, commLayer, assetsLayerCtrl.root, eventVfxCtrl.root);
         const commArcController = new ThreeCommArcLayerController(commLayer);
         const agentMotionMap = new Map<number, AgentMotion3DState>();
+        let lastPerfPushTs = 0;
 
         // Raycaster click-vs-drag picking
         const raycaster = new THREE.Raycaster();
@@ -617,7 +663,7 @@ export const ThreeUrbanDioramaCanvas: React.FC<ThreeUrbanDioramaCanvasProps> = (
             const nh = Math.max(240, containerRef.current.clientHeight || rectH);
             camera.aspect = nw / nh;
             camera.updateProjectionMatrix();
-            renderer.setSize(nw, nh);
+            pbrPipeline.resize(nw, nh);
         });
         resizeObserver.observe(host);
 
@@ -819,15 +865,22 @@ export const ThreeUrbanDioramaCanvas: React.FC<ThreeUrbanDioramaCanvasProps> = (
             const frameThought = liveFrame ? liveFrame.activeThoughtBubbles : lp.thoughtBubbles;
             const frameEvents = liveFrame ? liveFrame.activeEventBadges : lp.eventBadges;
 
-            // Sync agent meshes
+            // Sync articulated 10-state SkinnedMesh humanoid rigs with live held tools
             const activeIds = new Set<number>();
+            const timeSec = now / 1000;
+            const speechSet = new Set(frameSpeech.map((s) => s.agentId));
+            const invMap = lp.livePhysicalAssets?.agent_inventory || {};
+            const vehMap = lp.livePhysicalAssets?.agent_vehicles || {};
+            const qMap = lp.livePhysicalAssets?.agent_queue_waits || {};
+            const zoneHazards = lp.worldEvents?.zone_hazards || {};
+
             for (const pa of frameAgents) {
                 const aid = pa.agent.agent_id;
                 activeIds.add(aid);
                 const wp = toWorldXZ(pa.renderX, pa.renderY, ar);
                 let st = agentMotionMap.get(aid);
                 if (!st) {
-                    const rig = buildMiniHumanoid3D(pa.agent, lp.selectedAgentId === aid);
+                    const rig = buildArticulatedHumanoidRig(pa.agent, lp.selectedAgentId === aid);
                     rig.group.position.set(wp.x, 0.22, wp.z);
                     agentsLayer.add(rig.group);
                     st = { x: wp.x, z: wp.z, targetX: wp.x, targetZ: wp.z, phase: (aid * 1.3) % 6.28, rig, agent: pa.agent };
@@ -841,23 +894,32 @@ export const ThreeUrbanDioramaCanvas: React.FC<ThreeUrbanDioramaCanvasProps> = (
                 const dx = st.targetX - st.x;
                 const dz = st.targetZ - st.z;
                 const dist = Math.hypot(dx, dz);
-                if (dist > 0.04) {
+                const inMotion = dist > 0.04;
+                if (inMotion) {
                     const step = Math.min(1, dt * 7.5);
                     st.x += dx * step;
                     st.z += dz * step;
                     st.phase += dt * 11;
                     st.rig.bodyGroup.rotation.y = Math.atan2(dx, dz);
-                    st.rig.bodyGroup.position.y = Math.abs(Math.sin(st.phase)) * 0.24;
-                    st.rig.legL.rotation.x = Math.sin(st.phase) * 0.45;
-                    st.rig.legR.rotation.x = -Math.sin(st.phase) * 0.45;
                 } else {
                     st.x = st.targetX;
                     st.z = st.targetZ;
-                    st.rig.bodyGroup.position.y = 0;
-                    st.rig.legL.rotation.x = 0;
-                    st.rig.legR.rotation.x = 0;
                 }
                 st.rig.group.position.set(st.x, 0.22, st.z);
+
+                const aidKey = String(aid);
+                const inv = invMap[aidKey] || [];
+                const hzLevel = Number(zoneHazards[pa.agent.current_zone || ""]?.hazard_level || 0);
+                const animState = resolveHumanoidAnimState({
+                    lifeState: pa.agent.life_state,
+                    inMotion,
+                    inventory: inv,
+                    hasVehicle: Boolean(vehMap[aidKey]),
+                    hasQueueWait: Boolean(qMap[aidKey]),
+                    zoneHazardLevel: hzLevel,
+                    hasSpeech: speechSet.has(aid),
+                });
+                updateHumanoidRigPose(st.rig, animState, st.phase, timeSec, inv[0] || null);
 
                 const isSel = lp.selectedAgentId === aid || lp.followAgentId === aid;
                 const ringMat = st.rig.ring.material as THREE.MeshBasicMaterial;
@@ -873,6 +935,25 @@ export const ThreeUrbanDioramaCanvas: React.FC<ThreeUrbanDioramaCanvasProps> = (
                 }
             }
 
+            // Update live 3D Physical Assets/Vehicles & Volumetric Event VFX
+            assetsLayerCtrl.update({
+                dt,
+                aspectRatio: ar,
+                isNightOrDusk: lp.lightingBucket !== "day",
+                livePhysicalAssets: lp.livePhysicalAssets,
+                staticAssets: lp.placedAssets,
+                staticVehicles: lp.vehicles,
+            });
+            const vfxSummary = eventVfxCtrl.update({
+                dt,
+                timeSec,
+                compiledScene,
+                worldEvents: liveFrame ? liveFrame.worldEvents : lp.worldEvents,
+                livePhysicalAssets: lp.livePhysicalAssets,
+                staticAssets: lp.placedAssets,
+                staticVehicles: lp.vehicles,
+            });
+
             // Update lighting & checkpoints in-place without recreating camera/renderer!
             if (lp.lightingBucket !== lastAppliedLighting) {
                 lastAppliedLighting = lp.lightingBucket;
@@ -883,6 +964,7 @@ export const ThreeUrbanDioramaCanvas: React.FC<ThreeUrbanDioramaCanvasProps> = (
                     lp.lightingBucket === "night",
                     lp.lightingBucket === "dusk"
                 );
+                pbrPipeline.applyLightingTier(lp.lightingBucket, vfxSummary.maxHazardIntensity);
             }
 
             if (lp.closedCheckpointSig !== lastAppliedClosedSig) {
@@ -986,7 +1068,14 @@ export const ThreeUrbanDioramaCanvas: React.FC<ThreeUrbanDioramaCanvasProps> = (
                 };
             }
 
-            renderer.render(scene, camera);
+            const telemetry = pbrPipeline.renderFrame(dt);
+            if (now - lastPerfPushTs > 450) {
+                lastPerfPushTs = now;
+                setPerfHud({
+                    ...telemetry,
+                    vfxCount: vfxSummary.activeCount,
+                });
+            }
 
             renderHudOverlay({
                 agents: frameAgents,
@@ -1010,6 +1099,10 @@ export const ThreeUrbanDioramaCanvas: React.FC<ThreeUrbanDioramaCanvasProps> = (
             domEl.removeEventListener("pointerup", onPointerUp);
             controls.dispose();
             commArcController.dispose();
+            assetsLayerCtrl.dispose();
+            eventVfxCtrl.dispose();
+            pbrPipeline.dispose();
+            pbrPipelineRef.current = null;
             disposeThreeObject(scene);
             renderer.dispose();
             if (domEl.parentNode === host) {
@@ -1099,6 +1192,64 @@ export const ThreeUrbanDioramaCanvas: React.FC<ThreeUrbanDioramaCanvasProps> = (
                         {scientificTruth.calibration_label || "Mô phỏng 3D Tự do"}
                     </Tag>
                 )}
+                {/* Phase 4 (WI-09): Live 3D PBR Performance & Volumetric VFX HUD */}
+                <div
+                    data-testid="three-perf-hud"
+                    style={{
+                        pointerEvents: "auto",
+                        display: "flex",
+                        alignItems: "center",
+                        flexWrap: "wrap",
+                        gap: 4,
+                        padding: "3px 8px",
+                        borderRadius: 8,
+                        background: "rgba(15, 23, 42, 0.86)",
+                        color: "#f8fafc",
+                        border: "1px solid rgba(56, 189, 248, 0.45)",
+                        fontSize: 11,
+                        fontWeight: 600,
+                    }}
+                >
+                    <span style={{ color: perfHud.fps >= 45 ? "#4ade80" : perfHud.fps >= 30 ? "#fbbf24" : "#f87171" }}>
+                        {perfHud.fps} FPS
+                    </span>
+                    <span style={{ opacity: 0.45 }}>·</span>
+                    <Tooltip title="Bấm để chuyển mức chất lượng PBR (HIGH / MEDIUM / LOW)">
+                        <button
+                            type="button"
+                            data-testid="three-quality-tier-btn"
+                            onClick={handleCycleQuality}
+                            style={{
+                                background: "rgba(56, 189, 248, 0.2)",
+                                color: "#7dd3fc",
+                                border: "1px solid rgba(56, 189, 248, 0.5)",
+                                borderRadius: 4,
+                                padding: "0 5px",
+                                fontSize: 10,
+                                fontWeight: 700,
+                                cursor: "pointer",
+                            }}
+                        >
+                            PBR {perfHud.qualityTier}
+                        </button>
+                    </Tooltip>
+                    <span style={{ opacity: 0.45 }}>·</span>
+                    <span>DC {perfHud.drawCalls}</span>
+                    <span style={{ opacity: 0.45 }}>·</span>
+                    <span>{(perfHud.triangles / 1000).toFixed(1)}k tris</span>
+                    {perfHud.vfxCount > 0 && (
+                        <>
+                            <span style={{ opacity: 0.45 }}>·</span>
+                            <span style={{ color: "#fb923c" }}>VFX {perfHud.vfxCount}</span>
+                        </>
+                    )}
+                    {wsStreamConnected && (
+                        <>
+                            <span style={{ opacity: 0.45 }}>·</span>
+                            <span data-testid="three-ws-live-badge" style={{ color: "#4ade80" }}>● WS Live</span>
+                        </>
+                    )}
+                </div>
                 {interactionMode === "monitor" && followAgentId != null && (
                     <div
                         data-testid="three-follow-banner"
